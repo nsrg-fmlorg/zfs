@@ -203,6 +203,7 @@ int zfs_getacl(struct znode *, vsecattr_t *, boolean_t, cred_t *);
 int zfs_setacl(struct znode *, vsecattr_t *, boolean_t, cred_t *);
 int zfs_zaccess(struct znode *, int, int, boolean_t, cred_t *);
 int zfs_zaccess_rwx(struct znode *, mode_t, int, cred_t *);
+int zfs_stripacl(struct znode *, cred_t *);
 uint64_t zfs_external_acl(struct znode *);
 void zfs_acl_xform(struct znode *, zfs_acl_t *, cred_t *);
 void zfs_acl_data_locator(void **, uint32_t *, uint32_t, boolean_t, void *);
