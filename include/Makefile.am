@@ -184,7 +184,8 @@ USER_H = \
 	libzfs_core.h \
 	libzfsbootenv.h \
 	libzpool.h \
-	libzutil.h
+	libzutil.h \
+	zfsacl.h
 
 if ZCP_ENABLED
 ZCP_H = \
@@ -201,6 +202,9 @@ ZCP_H = \
 endif
 
 
+if BUILD_LINUX
+USER_H += sunacl.h
+endif
 
 if CONFIG_USER
 libzfsdir = $(includedir)/libzfs
