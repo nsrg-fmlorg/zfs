@@ -22,6 +22,7 @@ dist_scripts_runfiles_DATA = \
 	%D%/runfiles/common.run \
 	%D%/runfiles/freebsd.run \
 	%D%/runfiles/hygiene.run \
+	%D%/runfiles/iolimit.run \
 	%D%/runfiles/linux.run \
 	%D%/runfiles/longevity.run \
 	%D%/runfiles/perf-regression.run \

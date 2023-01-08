@@ -18,6 +18,7 @@
 /file_trunc
 /file_uncached
 /file_write
+/fsop
 /get_diff
 /getfsuuid
 /getversion
