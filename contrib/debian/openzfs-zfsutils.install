@@ -31,6 +31,8 @@ usr/sbin/zinject
 usr/sbin/zpool
 usr/sbin/zstream
 usr/sbin/zstreamdump
+usr/bin/zfs_getnfs4facl
+usr/bin/zfs_setnfs4facl
 usr/bin/zvol_wait
 usr/lib/modules-load.d/
 usr/lib/zfs-linux/zpool.d/
