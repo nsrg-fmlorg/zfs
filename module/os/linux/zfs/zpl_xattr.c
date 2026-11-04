@@ -80,25 +80,7 @@
 
 #define	NFS41ACL_XATTR		"system.nfs4_acl_xdr"
 
-static const struct {
-	int kmask;
-	int zfsperm;
-} mask2zfs[] = {
-	{ MAY_READ, ACE_READ_DATA },
-	{ MAY_WRITE, ACE_WRITE_DATA },
-	{ MAY_EXEC, ACE_EXECUTE },
-#ifdef SB_NFSV4ACL
-	{ MAY_DELETE, ACE_DELETE },
-	{ MAY_DELETE_CHILD, ACE_DELETE_CHILD },
-	{ MAY_WRITE_ATTRS, ACE_WRITE_ATTRIBUTES },
-	{ MAY_WRITE_NAMED_ATTRS, ACE_WRITE_NAMED_ATTRS },
-	{ MAY_WRITE_ACL, ACE_WRITE_ACL },
-	{ MAY_WRITE_OWNER, ACE_WRITE_OWNER },
-#endif
-};
-
-#define	POSIX_MASKS	(MAY_READ|MAY_WRITE|MAY_EXEC|MAY_OPEN)
-#define	GENERIC_MASK(mask) ((mask & ~POSIX_MASKS) == 0)
+#define	NFS4ACL_XATTR		"system.nfs4_acl"
 
 enum xattr_permission {
 	XAPERM_DENY,
@@ -271,6 +253,10 @@ zpl_xattr_list(struct dentry *dentry, char *buffer, size_t buffer_size)
 	    ((zp->z_pflags & ZFS_ACL_TRIVIAL) == 0)) {
 		error = zpl_xattr_filldir(&xf, NFS41ACL_XATTR,
 		    sizeof (NFS41ACL_XATTR) - 1);
+		if (error)
+			goto out;
+		error = zpl_xattr_filldir(&xf, NFS4ACL_XATTR,
+		    sizeof (NFS4ACL_XATTR) - 1);
 		if (error)
 			goto out;
 	}
@@ -1700,157 +1686,6 @@ static xattr_handler_t zpl_xattr_acl_default_handler = {
 
 #endif /* CONFIG_FS_POSIX_ACL */
 
-/*
- * zpl_permission() gets called by linux kernel whenever it checks
- * inode_permission via inode->i_op->permission. The general preference
- * is to defer to the standard in-kernel permission check (generic_permission)
- * wherever possible.
- *
- * https://www.kernel.org/doc/Documentation/filesystems/vfs.txt
- */
-int
-#if defined(HAVE_IDMAP_USERNS)
-zpl_permission(struct user_namespace *userns, struct inode *ip, int mask)
-#elif defined(HAVE_IDMAP_MNTIDMAP)
-zpl_permission(MNTIDMAP_CONST struct mnt_idmap *idmap, struct inode *ip,
-    int mask)
-#else
-zpl_permission(struct inode *ip, int mask)
-#endif
-{
-	int to_check = 0, i, ret;
-	cred_t *cr = NULL;
-	zfsvfs_t *zfsvfs = NULL;
-
-	for (i = 0; i < ARRAY_SIZE(mask2zfs); i++) {
-		if (mask & mask2zfs[i].kmask)
-			to_check |= mask2zfs[i].zfsperm;
-	}
-
-	/*
-	 * If NFSv4 ACLs are not being used, go back to
-	 * generic_permission(). If ACL is trivial and the
-	 * mask is representable by POSIX permissions, then
-	 * also go back to generic_permission().
-	 */
-	if ((ITOZSB(ip)->z_acl_type != ZFS_ACLTYPE_NFSV4) ||
-	    ((ITOZ(ip)->z_pflags & ZFS_ACL_TRIVIAL &&
-	    GENERIC_MASK(mask))) || to_check == 0) {
-#if defined(HAVE_IDMAP_USERNS)
-		return (zpl_generic_permission((zidmap_t *)userns, ip, mask));
-#elif defined(HAVE_IDMAP_MNTIDMAP)
-		return (zpl_generic_permission((zidmap_t *)idmap, ip, mask));
-#else
-		return (generic_permission(ip, mask));
-#endif
-	}
-
-	/*
-	 * We're being asked to check something that doesn't contain an
-	 * NFSv4 ACE. Pass back to default kernel permissions check.
-	 */
-	if (to_check == 0) {
-#if defined(HAVE_IDMAP_USERNS)
-		return (zpl_generic_permission((zidmap_t *)userns, ip, mask));
-#elif defined(HAVE_IDMAP_MNTIDMAP)
-		return (zpl_generic_permission((zidmap_t *)idmap, ip, mask));
-#else
-		return (generic_permission(ip, mask));
-#endif
-	}
-
-	/*
-	 * Fast path for execute checks. Do not use zfs_fastaccesschk_execute
-	 * since it may end up granting execute access in presence of explicit
-	 * deny entry for user / group, and it also read the ZFS ACL
-	 * (non-cached) which we wish to avoid in RCU.
-	 */
-	if ((to_check == ACE_EXECUTE) &&
-	    (ITOZ(ip)->z_pflags & ZFS_NO_EXECS_DENIED))
-			return (0);
-
-	/*
-	 * inode permission operation may be called in rcu-walk mode
-	 * (mask & MAY_NOT_BLOCK). If in rcu-walk mode, the filesystem must
-	 * check the permission without blocking or storing to the inode.
-	 *
-	 * If a situation is encountered that rcu-walk cannot handle,
-	 * return -ECHILD and it will be called again in ref-walk mode.
-	 */
-	cr = CRED();
-	crhold(cr);
-
-	/*
-	 * There are some situations in which capabilities may allow overriding
-	 * the DACL. Skip reading ACL if requested permissions are fully
-	 * satisfied by capabilities.
-	 */
-
-	/*
-	 * CAP_DAC_OVERRIDE may override RWX on directories, and RW on other
-	 * files. Execute may also be overriden if at least one execute bit is
-	 * set. This behavior is not formally documented, but is covered in
-	 * commit messages and code comments in namei.c.
-	 *
-	 * CAP_DAC_READ_SEARCH may bypass file read permission checks and
-	 * directory read and execute permission checks.
-	 */
-	if (S_ISDIR(ip->i_mode)) {
-#ifdef SB_NFSV4ACL
-		if (!(mask & (MAY_WRITE | NFS41ACL_WRITE_ALL))) {
-#else
-		if (!(mask & MAY_WRITE)) {
-#endif
-			if (capable(CAP_DAC_READ_SEARCH)) {
-				crfree(cr);
-				return (0);
-			}
-		}
-		if (capable(CAP_DAC_OVERRIDE)) {
-			crfree(cr);
-			return (0);
-		}
-	}
-
-	if (!(mask & MAY_EXEC) || (ip->i_mode & S_IXUGO)) {
-		if (capable(CAP_DAC_OVERRIDE)) {
-			crfree(cr);
-			return (0);
-		}
-	}
-
-	if ((to_check == ACE_READ_DATA) &&
-	    capable(CAP_DAC_READ_SEARCH)) {
-		crfree(cr);
-		return (0);
-	}
-
-	if (mask & MAY_NOT_BLOCK) {
-		crfree(cr);
-		return (-ECHILD);
-	}
-
-	zfsvfs = ZTOZSB(ITOZ(ip));
-
-	if ((ret = -zfs_enter_verify_zp(zfsvfs, ITOZ(ip), FTAG)) != 0)
-		return (ret);
-
-#if defined(HAVE_IDMAP_USERNS)
-	ret = -zfs_zaccess_idmap(ITOZ(ip), to_check, V_ACE_MASK, B_FALSE, cr,
-	    (zidmap_t *)userns);
-#elif defined(HAVE_IDMAP_MNTIDMAP)
-	ret = -zfs_zaccess_idmap(ITOZ(ip), to_check, V_ACE_MASK, B_FALSE, cr,
-	    (zidmap_t *)idmap);
-#else
-	ret = -zfs_zaccess(ITOZ(ip), to_check, V_ACE_MASK, B_FALSE, cr);
-#endif
-
-	zfs_exit(zfsvfs, FTAG);
-
-	crfree(cr);
-	return (ret);
-}
-
 #define	ACEI4_SPECIAL_WHO	1
 #define	ACE4_SPECIAL_OWNER	1
 #define	ACE4_SPECIAL_GROUP	2
@@ -2148,6 +1983,277 @@ xattr_handler_t zpl_xattr_nfs41acl_handler =
 	.set	= zpl_xattr_nfs41acl_set,
 };
 
+/*
+ * system.nfs4_acl is the name and the format the NFS client gives the same
+ * ACL (an XDR array of nfsace4, RFC 8881 section 6.2.1), so nfs4_getfacl(1)
+ * and nfs4_setfacl(1) work on both.  The type, flag and mask values of ace_t
+ * are those of nfsace4 (6.2.1.1, 6.2.1.3, 6.2.1.4), less the retention bits
+ * ZFS has no place for.  There is no idmapper here: who is OWNER@, GROUP@,
+ * EVERYONE@ or a number in the caller's user namespace; the other special
+ * identifiers of 6.2.1.5 cannot be stored.  A mount's idmapping
+ * does not reach the get handler, so ids read on an idmapped mount are those
+ * of the file system, and setting is refused rather than storing the wrong
+ * id.
+ */
+#define	NFS4ACL_FLAGS		0xff
+#define	NFS4ACL_WHO_MAX		16
+
+static int
+__zpl_xattr_nfs4acl_list(struct inode *ip, char *list, size_t list_size,
+    const char *name, size_t name_len)
+{
+	(void) list, (void) list_size, (void) name, (void) name_len;
+	return (ITOZSB(ip)->z_acl_type == ZFS_ACLTYPE_NFSV4);
+}
+ZPL_XATTR_LIST_WRAPPER(zpl_xattr_nfs4acl_list);
+
+static int
+nfs4acl_who(const ace_t *ace, char *who)
+{
+	switch (ace->a_flags & ACE_TYPE_FLAGS) {
+	case ACE_OWNER:
+		return (scnprintf(who, NFS4ACL_WHO_MAX, "OWNER@"));
+	case ACE_GROUP | ACE_IDENTIFIER_GROUP:
+		return (scnprintf(who, NFS4ACL_WHO_MAX, "GROUP@"));
+	case ACE_EVERYONE:
+		return (scnprintf(who, NFS4ACL_WHO_MAX, "EVERYONE@"));
+	case ACE_IDENTIFIER_GROUP:
+		return (scnprintf(who, NFS4ACL_WHO_MAX, "%u",
+		    from_kgid_munged(current_user_ns(),
+		    SGID_TO_KGID(ace->a_who))));
+	case 0:
+		return (scnprintf(who, NFS4ACL_WHO_MAX, "%u",
+		    from_kuid_munged(current_user_ns(),
+		    SUID_TO_KUID(ace->a_who))));
+	default:
+		return (-EINVAL);
+	}
+}
+
+/* RFC 8881 6.2.1.5: ACE4_IDENTIFIER_GROUP is zero on special identifiers. */
+static uint32_t
+nfs4acl_flags(const ace_t *ace)
+{
+	uint32_t flags = ace->a_flags & NFS4ACL_FLAGS;
+
+	if (ace->a_flags & (ACE_OWNER | ACE_GROUP | ACE_EVERYONE))
+		flags &= ~ACE_IDENTIFIER_GROUP;
+	return (flags);
+}
+
+static void
+nfs4acl_put(char **p, uint32_t val)
+{
+	__be32 be = cpu_to_be32(val);
+
+	memcpy(*p, &be, sizeof (be));
+	*p += sizeof (be);
+}
+
+static uint32_t
+nfs4acl_get(const char **p)
+{
+	__be32 be;
+
+	memcpy(&be, *p, sizeof (be));
+	*p += sizeof (be);
+	return (be32_to_cpu(be));
+}
+
+static int
+__zpl_xattr_nfs4acl_get(struct inode *ip, const char *name, void *buffer,
+    size_t size)
+{
+	vsecattr_t vsec = {
+		.vsa_mask = VSA_ACE | VSA_ACECNT | VSA_ACE_ALLTYPES
+	};
+	char who[NFS4ACL_WHO_MAX];
+	fstrans_cookie_t cookie;
+	cred_t *cr = CRED();
+	const ace_t *aces;
+	size_t len = 4;
+	char *p = buffer;
+	int error, n;
+
+	if (strcmp(name, "") != 0)
+		return (-EINVAL);
+	if (ITOZSB(ip)->z_acl_type != ZFS_ACLTYPE_NFSV4)
+		return (-EOPNOTSUPP);
+
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	error = -zfs_getsecattr(ITOZ(ip), &vsec, 0, cr);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+	if (error != 0)
+		return (error);
+
+	aces = vsec.vsa_aclentp;
+	for (int i = 0; i < vsec.vsa_aclcnt; i++) {
+		if ((n = nfs4acl_who(&aces[i], who)) < 0) {
+			error = n;
+			goto out;
+		}
+		len += 4 * sizeof (uint32_t) + roundup(n, 4);
+	}
+
+	if (size == 0) {
+		error = len;
+		goto out;
+	}
+	if (len > size) {
+		error = -ERANGE;
+		goto out;
+	}
+
+	nfs4acl_put(&p, vsec.vsa_aclcnt);
+	for (int i = 0; i < vsec.vsa_aclcnt; i++) {
+		n = nfs4acl_who(&aces[i], who);
+		nfs4acl_put(&p, aces[i].a_type);
+		nfs4acl_put(&p, nfs4acl_flags(&aces[i]));
+		nfs4acl_put(&p, aces[i].a_access_mask);
+		nfs4acl_put(&p, n);
+		memset(p, 0, roundup(n, 4));
+		memcpy(p, who, n);
+		p += roundup(n, 4);
+	}
+	error = len;
+out:
+	kmem_free(vsec.vsa_aclentp, vsec.vsa_aclentsz);
+	return (error);
+}
+ZPL_XATTR_GET_WRAPPER(zpl_xattr_nfs4acl_get);
+
+static int
+nfs4acl_parse_who(const char *who, uint32_t len, ace_t *ace)
+{
+	char num[NFS4ACL_WHO_MAX];
+	uint32_t id;
+
+	if (len == 6 && memcmp(who, "OWNER@", 6) == 0) {
+		ace->a_flags = (ace->a_flags & ~ACE_IDENTIFIER_GROUP) |
+		    ACE_OWNER;
+		ace->a_who = -1;
+		return (0);
+	}
+	if (len == 6 && memcmp(who, "GROUP@", 6) == 0) {
+		ace->a_flags |= ACE_GROUP | ACE_IDENTIFIER_GROUP;
+		ace->a_who = -1;
+		return (0);
+	}
+	if (len == 9 && memcmp(who, "EVERYONE@", 9) == 0) {
+		ace->a_flags = (ace->a_flags & ~ACE_IDENTIFIER_GROUP) |
+		    ACE_EVERYONE;
+		ace->a_who = -1;
+		return (0);
+	}
+
+	if (len == 0 || len >= sizeof (num))
+		return (-EINVAL);
+	memcpy(num, who, len);
+	num[len] = '\0';
+	if (kstrtou32(num, 10, &id) != 0)
+		return (-EINVAL);
+
+	if (ace->a_flags & ACE_IDENTIFIER_GROUP) {
+		kgid_t gid = make_kgid(current_user_ns(), id);
+
+		if (!gid_valid(gid))
+			return (-EINVAL);
+		ace->a_who = KGID_TO_SGID(gid);
+	} else {
+		kuid_t uid = make_kuid(current_user_ns(), id);
+
+		if (!uid_valid(uid))
+			return (-EINVAL);
+		ace->a_who = KUID_TO_SUID(uid);
+	}
+	return (0);
+}
+
+static int
+nfs4acl_parse(const char *p, size_t size, ace_t *aces, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t len, pad;
+		int error;
+
+		if (size < 4 * sizeof (uint32_t))
+			return (-EINVAL);
+		aces[i].a_type = nfs4acl_get(&p);
+		aces[i].a_flags = nfs4acl_get(&p);
+		aces[i].a_access_mask = nfs4acl_get(&p);
+		len = nfs4acl_get(&p);
+		size -= 4 * sizeof (uint32_t);
+
+		if (aces[i].a_type > ACE_SYSTEM_ALARM_ACE_TYPE ||
+		    (aces[i].a_flags & ~NFS4ACL_FLAGS) != 0 ||
+		    (aces[i].a_access_mask & ~ACE_ALL_PERMS) != 0 ||
+		    len >= NFS4ACL_WHO_MAX)
+			return (-EINVAL);
+		pad = roundup(len, 4);
+		if (size < pad)
+			return (-EINVAL);
+		if ((error = nfs4acl_parse_who(p, len, &aces[i])) != 0)
+			return (error);
+		p += pad;
+		size -= pad;
+	}
+	return (size == 0 ? 0 : -EINVAL);
+}
+
+static int
+__zpl_xattr_nfs4acl_set(zidmap_t *idmap, struct inode *ip, const char *name,
+    const void *value, size_t size, int flags)
+{
+	(void) flags;
+	vsecattr_t vsec = { .vsa_mask = VSA_ACE };
+	fstrans_cookie_t cookie;
+	cred_t *cr = CRED();
+	const char *p = value;
+	uint32_t count;
+	int error;
+
+	if (strcmp(name, "") != 0)
+		return (-EINVAL);
+	if (ITOZSB(ip)->z_acl_type != ZFS_ACLTYPE_NFSV4 || value == NULL ||
+	    idmap != zfs_init_idmap)
+		return (-EOPNOTSUPP);
+	if (size < sizeof (uint32_t))
+		return (-EINVAL);
+
+	count = nfs4acl_get(&p);
+	if (count == 0)
+		return (-EINVAL);
+	if (count > MAX_ACL_ENTRIES)
+		return (-E2BIG);
+
+	vsec.vsa_aclcnt = count;
+	vsec.vsa_aclentsz = count * sizeof (ace_t);
+	vsec.vsa_aclentp = kmem_zalloc(vsec.vsa_aclentsz, KM_SLEEP);
+
+	error = nfs4acl_parse(p, size - sizeof (uint32_t), vsec.vsa_aclentp,
+	    count);
+	if (error == 0) {
+		crhold(cr);
+		cookie = spl_fstrans_mark();
+		error = -zfs_setsecattr(ITOZ(ip), &vsec, 0, cr);
+		spl_fstrans_unmark(cookie);
+		crfree(cr);
+	}
+
+	kmem_free(vsec.vsa_aclentp, vsec.vsa_aclentsz);
+	return (error);
+}
+ZPL_XATTR_SET_WRAPPER(zpl_xattr_nfs4acl_set);
+
+static xattr_handler_t zpl_xattr_nfs4acl_handler = {
+	.name	= NFS4ACL_XATTR,
+	.list	= zpl_xattr_nfs4acl_list,
+	.get	= zpl_xattr_nfs4acl_get,
+	.set	= zpl_xattr_nfs4acl_set,
+};
+
 xattr_handler_t *zpl_xattr_handlers[] = {
 	&zpl_xattr_security_handler,
 	&zpl_xattr_trusted_handler,
@@ -2157,6 +2263,7 @@ xattr_handler_t *zpl_xattr_handlers[] = {
 	&zpl_xattr_acl_default_handler,
 #endif /* CONFIG_FS_POSIX_ACL */
 	&zpl_xattr_nfs41acl_handler,
+	&zpl_xattr_nfs4acl_handler,
 	NULL
 };
 
@@ -2188,6 +2295,8 @@ zpl_xattr_handler(const char *name)
 	if (strncmp(name, NFS41ACL_XATTR,
 	    sizeof (NFS41ACL_XATTR)) == 0)
 		return (&zpl_xattr_nfs41acl_handler);
+	if (strcmp(name, NFS4ACL_XATTR) == 0)
+		return (&zpl_xattr_nfs4acl_handler);
 
 	return (NULL);
 }

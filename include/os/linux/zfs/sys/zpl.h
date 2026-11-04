@@ -104,16 +104,6 @@ zpl_chmod_acl(struct inode *ip, const zidmap_t *idmap)
 }
 #endif /* CONFIG_FS_POSIX_ACL */
 
-#if defined(HAVE_IDMAP_USERNS)
-extern int zpl_permission(struct user_namespace *userns, struct inode *ip,
-    int mask);
-#elif defined(HAVE_IDMAP_MNTIDMAP)
-extern int zpl_permission(MNTIDMAP_CONST struct mnt_idmap *idmap,
-    struct inode *ip, int mask);
-#else
-extern int zpl_permission(struct inode *ip, int mask);
-#endif
-
 extern xattr_handler_t *zpl_xattr_handlers[];
 
 /* zpl_ctldir.c */
