@@ -533,6 +533,12 @@ ZTS_SCRIPT_FILES = \
 	functional/acl/aclscope/aclscope_009_pos.ksh \
 	functional/acl/aclscope/cleanup.ksh \
 	functional/acl/aclscope/setup.ksh \
+	functional/acl/nfs4acl/cleanup.ksh \
+	functional/acl/nfs4acl/nfs4acl_001_pos.ksh \
+	functional/acl/nfs4acl/nfs4acl_002_pos.ksh \
+	functional/acl/nfs4acl/nfs4acl_003_pos.ksh \
+	functional/acl/nfs4acl/nfs4acl_004_pos.ksh \
+	functional/acl/nfs4acl/setup.ksh \
 	functional/acl/off/cleanup.ksh \
 	functional/acl/off/dosmode.ksh \
 	functional/acl/off/posixmode.ksh \
