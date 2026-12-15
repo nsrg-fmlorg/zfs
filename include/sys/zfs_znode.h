@@ -220,6 +220,11 @@ typedef struct znode {
 	mode_t		z_mode;		/* mode (cached) */
 	kmutex_t	z_acl_lock;	/* acl data lock */
 	zfs_acl_t	*z_acl_cached;	/* cached acl */
+	uint64_t	z_acl_gen;	/* changes whenever the acl may have */
+	zfs_acl_t	*z_dirscope_acl; /* aclscope=directory acl */
+	uint64_t	z_dirscope_pobj; /* parent it was made from */
+	uint64_t	z_dirscope_pgen; /* parent's z_acl_gen then */
+	uint_t		z_dirscope_inherit; /* aclinherit then */
 	krwlock_t	z_xattr_lock;	/* xattr data lock */
 	nvlist_t	*z_xattr_cached; /* cached xattrs */
 	uint64_t	z_xattr_parent;	/* parent obj for this xattr */
