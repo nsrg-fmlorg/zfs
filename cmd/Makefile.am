@@ -19,8 +19,12 @@ sbin_PROGRAMS   += zfs_ids_to_path
 CPPCHECKTARGETS += zfs_ids_to_path
 
 
-dist_bin_SCRIPTS  += %D%/zfs_aclscope_links
+bin_SCRIPTS       += zfs_aclscope_links
+CLEANFILES        += zfs_aclscope_links
+dist_noinst_DATA  += %D%/zfs_aclscope_links
 SHELLCHECKSCRIPTS += %D%/zfs_aclscope_links
+zfs_aclscope_links: %D%/zfs_aclscope_links
+	$(AM_V_at)cp $< $@
 
 zfs_ids_to_path_SOURCES = \
 	%D%/zfs_ids_to_path.c
