@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki
+#
+
+. $STF_SUITE/include/libtest.shlib
+. $STF_SUITE/tests/functional/acl/acl_common.kshlib
+
+#
+# Give a directory an ACL in the shape AFS would: rights on the
+# directory itself, and rights for the files in it as inherit-only
+# entries.  owner@, group@ and everyone@ are left with nothing that
+# matters, so only the named users count.
+#
+# aclscope_dir <dir> <user> <dir perms> <file perms> [<user> ...]
+#
+function aclscope_dir
+{
+	typeset dir=$1
+	shift
+
+	log_must chmod 0700 $dir
+	log_must setfacl -b $dir
+	while (($# >= 3)); do
+		log_must setfacl -a 0 user:$1:$3:fdi:allow $dir
+		log_must setfacl -a 0 user:$1:$2:d:allow $dir
+		shift 3
+	done
+}
+
+#
+# aclscope_eperm <user> <command ...>
+#
+# The command run as the user fails with EPERM.
+#
+function aclscope_eperm
+{
+	user_run "$@" && log_fail "$* succeeded"
+	grep -q "Operation not permitted" $TEST_BASE_DIR/err || \
+	    log_fail "$* did not fail with EPERM"
+}
+
+function aclscope_on
+{
+	log_must zfs set aclscope=directory $TESTPOOL/$TESTFS
+}
+
+function aclscope_cleanup
+{
+	log_must zfs inherit aclscope $TESTPOOL/$TESTFS
+	rm -rf $TESTDIR/*
+}
+
+# Read, write and stat as AFS rlidwk would allow
+DIRRW="rwxpDaRcs"
+FILERW="rwpdaARWcs"
+FILER="raRcs"

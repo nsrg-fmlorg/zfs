@@ -1,0 +1,61 @@
+#!/bin/ksh -p
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki
+#
+
+. $STF_SUITE/tests/functional/acl/aclscope/aclscope.kshlib
+
+#
+# DESCRIPTION:
+#	zfs_aclscope_links lists the files with names in more than one
+#	directory, made before aclscope=directory was set, and names the
+#	directory that decides for them.
+#
+# STRATEGY:
+#	1. With aclscope=file, link one file into a second directory and
+#	   another twice within one directory.
+#	2. Verify the tool exits 1 and lists only the first, decided by
+#	   the directory it was linked into last.
+#	3. Remove the second name and verify the tool exits 0.
+#
+
+verify_runnable "both"
+
+log_assert "zfs_aclscope_links lists files linked across directories"
+log_onexit aclscope_cleanup
+
+d=$TESTDIR/d
+e=$TESTDIR/e
+log_must mkdir $d $e
+log_must eval "echo one > $d/f"
+log_must eval "echo two > $d/h"
+log_must ln $d/f $e/g
+log_must ln $d/h $d/h2
+ino=$(ls -i $d/f | awk '{print $1}')
+
+out=$(zfs_aclscope_links $TESTDIR)
+rc=$?
+log_note "$out"
+log_must test $rc -eq 1
+echo "$out" | grep -q "^inode $ino: 2 links, 2 found in 2 directories" || \
+    log_fail "the cross-directory link is not listed"
+echo "$out" | grep -q "$d/h" && log_fail "a same-directory link is listed"
+echo "$out" | grep -q "decided by the directory of $e/g" || \
+    log_fail "the deciding directory is not $e"
+
+log_must rm $e/g
+log_must zfs_aclscope_links $TESTDIR
+
+log_pass "zfs_aclscope_links lists files linked across directories"
