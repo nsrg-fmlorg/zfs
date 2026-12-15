@@ -49,7 +49,8 @@ jobs:
       - name: Style
         if: matrix.what == 'after'
         run: |
-          F=$(git diff --name-only origin/aclscope-upstream-v1 HEAD -- '*.c' '*.h')
+          git fetch -q --depth 30 origin aclscope-upstream-v1
+          F=$(git diff --name-only FETCH_HEAD HEAD -- '*.c' '*.h')
           ./scripts/cstyle.pl -cpP $F
       - name: ZTS
         id: zts
@@ -85,14 +86,14 @@ jobs:
           name: local-${{ matrix.what }}
           path: ${{ runner.temp }}/out
 
-  # The property is new, so lib/libzfs/libzfs.abi changes; make it with
-  # the image checkstyle uses for checkabi.
+  # The property is new, so lib/libzfs/libzfs.abi changes; check it with
+  # the image checkstyle uses.
   abi:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: StoreABI
+      - name: CheckABI
         run: |
           sudo apt-get update -qq
           ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22 > /dev/null
@@ -101,13 +102,4 @@ jobs:
           ./configure > /dev/null
           make -j$(nproc) --no-print-directory --silent
           docker run -v $PWD:/source ghcr.io/openzfs/libabigail \
-            make -j$(nproc) --no-print-directory --silent checkabi || \
-          docker run -v $PWD:/source ghcr.io/openzfs/libabigail \
-            make -j$(nproc) --no-print-directory --silent storeabi
-          git diff --stat -- lib
-          mkdir -p abi && cp lib/libzfs/libzfs.abi lib/libzfs_core/libzfs_core.abi abi/
-          git diff -- lib > abi/abi.diff || true
-      - uses: actions/upload-artifact@v4
-        with:
-          name: abi
-          path: abi
+            make -j$(nproc) --no-print-directory --silent checkabi

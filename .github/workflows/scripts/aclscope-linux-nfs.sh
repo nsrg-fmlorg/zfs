@@ -46,9 +46,12 @@ for p in /sys/module/nfsd/parameters/nfs4_disable_idmapping \
 	[ -e $p ] && echo Y > $p
 done
 opts=rw,sync,no_root_squash,no_subtree_check
-exportfs -o $opts,fsid=0,crossmnt 127.0.0.1:$B/tank
-exportfs -o $opts,fsid=1 127.0.0.1:$S
+cat > /etc/exports << EOX
+$B/tank 127.0.0.1($opts,fsid=0,crossmnt)
+$S 127.0.0.1($opts,fsid=1)
+EOX
 systemctl restart nfs-server
+exportfs -ra
 exportfs -v
 M=/mnt/afs
 mkdir -p $M
