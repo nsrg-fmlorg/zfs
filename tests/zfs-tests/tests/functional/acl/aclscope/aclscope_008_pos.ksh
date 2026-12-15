@@ -34,7 +34,7 @@ function dirace
 {
 	log_must chmod 0700 $d
 	aclscope_reset $d
-	aclscope_add $d $ZFS_ACL_STAFF1 $1 "" allow
+	aclscope_add $d $ZFS_ACL_STAFF1 $1$FLAGOPEN "" allow
 }
 
 aclscope_on

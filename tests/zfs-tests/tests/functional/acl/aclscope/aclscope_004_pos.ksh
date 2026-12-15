@@ -47,6 +47,8 @@ aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW $FILERW
 
 log_must user_run $ZFS_ACL_STAFF1 "echo hello > $f"
 log_must test "$(aclscope_stat owner $f)" = "$ZFS_ACL_STAFF1"
+# A new file takes the creator's group on Linux, the directory's on FreeBSD.
+log_must chgrp 0 $f
 log_mustnot user_run $ZFS_ACL_STAFF1 chmod 04755 $f
 grp=$(aclscope_stat group $f)
 log_must test "$grp" != "$ZFS_ACL_STAFF_GROUP"

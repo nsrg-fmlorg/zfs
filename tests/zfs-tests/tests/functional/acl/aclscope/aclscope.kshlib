@@ -193,6 +193,17 @@ function aclscope_cleanup
 	rm -rf $TESTDIR/*
 }
 
+#
+# Linux sets file flags through an open descriptor (FS_IOC_SETFLAGS), so
+# whoever sets them must be able to open the file or directory too.
+# FreeBSD's chflags(2) takes a path.
+#
+if is_linux; then
+	FLAGOPEN=r
+else
+	FLAGOPEN=
+fi
+
 # Read, write and stat as AFS rlidwk would allow
 DIRRW="rwxpDaRcs"
 FILERW="rwpdaARWcs"
