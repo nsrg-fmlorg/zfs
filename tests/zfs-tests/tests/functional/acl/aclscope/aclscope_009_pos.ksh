@@ -36,7 +36,7 @@
 
 verify_runnable "both"
 
-owner=$(stat -f %u $TESTDIR)
+owner=$(aclscope_stat uid $TESTDIR)
 
 function cleanup
 {
@@ -56,11 +56,11 @@ aclscope_dir $d $ZFS_ACL_STAFF2 x s
 log_must eval "echo hello > $f"
 
 log_must user_run $ZFS_ACL_STAFF1 ls $d
-log_mustnot user_run $ZFS_ACL_STAFF2 setfacl -a 0 \
-    user:$ZFS_ACL_STAFF2:$FILER:fdi:allow $d
+log_mustnot user_run $ZFS_ACL_STAFF2 \
+    "$(aclscope_setcmd $d $ZFS_ACL_STAFF2 $FILER fdi allow)"
 log_mustnot user_run $ZFS_ACL_STAFF2 cat $f
-log_must user_run $ZFS_ACL_STAFF1 setfacl -a 0 \
-    user:$ZFS_ACL_STAFF2:$FILER:fdi:allow $d
+log_must user_run $ZFS_ACL_STAFF1 \
+    "$(aclscope_setcmd $d $ZFS_ACL_STAFF2 $FILER fdi allow)"
 log_must user_run $ZFS_ACL_STAFF2 cat $f
 log_mustnot user_run $ZFS_ACL_STAFF1 cat $f
 

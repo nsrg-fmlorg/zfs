@@ -33,8 +33,8 @@ log_onexit aclscope_cleanup
 function dirace
 {
 	log_must chmod 0700 $d
-	log_must setfacl -b $d
-	log_must setfacl -a 0 user:$ZFS_ACL_STAFF1:$1::allow $d
+	aclscope_reset $d
+	aclscope_add $d $ZFS_ACL_STAFF1 $1$FLAGOPEN "" allow
 }
 
 aclscope_on
@@ -42,14 +42,14 @@ d=$TESTDIR/d2
 log_must mkdir $d
 dirace aAs
 log_mustnot user_run $ZFS_ACL_STAFF1 chmod 0750 $d
-log_mustnot user_run $ZFS_ACL_STAFF1 chflags nodump $d
+log_mustnot user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $d)"
 dirace aDs
 log_must user_run $ZFS_ACL_STAFF1 chmod 0750 $d
-log_must user_run $ZFS_ACL_STAFF1 chflags nodump $d
-log_must chflags dump $d
+log_must user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $d)"
+log_must eval "$(aclscope_nodump off $d)"
 dirace aws
 log_must user_run $ZFS_ACL_STAFF1 chmod 0755 $d
-log_must user_run $ZFS_ACL_STAFF1 chflags nodump $d
+log_must user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $d)"
 dirace as
 log_mustnot user_run $ZFS_ACL_STAFF1 chmod 0700 $d
 log_must chmod 0700 $d
