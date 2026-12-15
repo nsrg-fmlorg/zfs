@@ -37,7 +37,7 @@ verify_runnable "both"
 
 function cleanup
 {
-	log_must sysctl vfs.zfs.aclscope_cache=1
+	aclscope_set_cache 1
 	aclscope_cleanup
 }
 
@@ -49,25 +49,25 @@ d=$TESTDIR/d
 f=$d/f
 log_must mkdir $d
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW $FILERW $ZFS_ACL_STAFF2 x s
-log_must setfacl -a 0 owner@:rw:fdi:allow $d
-log_must setfacl -a 0 group@:r:fdi:allow $d
+aclscope_add $d owner@ rw fdi allow
+aclscope_add $d group@ r fdi allow
 
 log_must user_run $ZFS_ACL_STAFF1 "echo hello > $f"
-acl=$(getfacl -q $f)
+acl=$(aclscope_getacl $f)
 log_note "$acl"
-echo "$acl" | grep -q "user:$ZFS_ACL_STAFF1:" || \
+echo "$acl" | grep -q "$(aclscope_who $ZFS_ACL_STAFF1)" || \
     log_fail "staff1's entry is missing from the file's ACL"
-echo "$acl" | grep -qE "owner@|group@" && \
+echo "$acl" | grep -qiE "owner@|group@" && \
     log_fail "owner@ or group@ shown in the file's ACL"
 
 for c in 1 0; do
-	log_must sysctl vfs.zfs.aclscope_cache=$c
+	aclscope_set_cache $c
 	log_mustnot user_run $ZFS_ACL_STAFF2 cat $f
-	log_must setfacl -a 0 user:$ZFS_ACL_STAFF2:$FILER:fdi:allow $d
+	aclscope_add $d $ZFS_ACL_STAFF2 $FILER fdi allow
 	log_must user_run $ZFS_ACL_STAFF2 cat $f
-	getfacl -q $f | grep -q "user:$ZFS_ACL_STAFF2:r" || \
+	aclscope_getacl $f | grep -q "$(aclscope_who $ZFS_ACL_STAFF2)r" || \
 	    log_fail "staff2's new entry not shown with aclscope_cache=$c"
-	log_must setfacl -x 0 $d
+	aclscope_del0 $d
 done
 
 log_pass "aclscope=directory: getfacl shows the ACL that decides"

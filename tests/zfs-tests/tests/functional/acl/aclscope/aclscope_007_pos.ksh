@@ -36,16 +36,16 @@ f=$d/f
 log_must mkdir $d
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW $FILERW $ZFS_ACL_STAFF2 x s
 log_must user_run $ZFS_ACL_STAFF1 "echo hello > $f"
-log_must user_run $ZFS_ACL_STAFF1 chflags nodump $f
-log_must user_run $ZFS_ACL_STAFF1 chflags dump $f
+log_must user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $f)"
+log_must user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump off $f)"
 
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW s $ZFS_ACL_STAFF2 x aAs
-log_mustnot user_run $ZFS_ACL_STAFF1 chflags nodump $f
-log_must user_run $ZFS_ACL_STAFF2 chflags nodump $f
-log_must eval "ls -lo $f | grep -q nodump"
+log_mustnot user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $f)"
+log_must user_run $ZFS_ACL_STAFF2 "$(aclscope_nodump on $f)"
+log_must aclscope_has_nodump $f
 
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW s $ZFS_ACL_STAFF2 x s
-log_mustnot user_run $ZFS_ACL_STAFF2 chflags dump $f
-log_must chflags dump $f
+log_mustnot user_run $ZFS_ACL_STAFF2 "$(aclscope_nodump off $f)"
+log_must eval "$(aclscope_nodump off $f)"
 
 log_pass "aclscope=directory: chflags needs write_attributes, not ownership"
