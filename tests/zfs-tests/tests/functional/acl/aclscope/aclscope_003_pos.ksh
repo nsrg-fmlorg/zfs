@@ -45,7 +45,7 @@ aclscope_dir $e $ZFS_ACL_STAFF2 $DIRRW $FILERW $ZFS_ACL_STAFF1 x s
 log_must user_run $ZFS_ACL_STAFF1 "echo hello > $d/f"
 log_must ln $d/f $d/g
 log_mustnot ln $d/f $e/g
-ln $d/f $e/g 2>&1 | grep -q "Cross-device" || \
+ln $d/f $e/g 2>&1 | grep -qi "cross-device" || \
     log_fail "cross-directory link did not fail with EXDEV"
 
 log_must rm $d/g

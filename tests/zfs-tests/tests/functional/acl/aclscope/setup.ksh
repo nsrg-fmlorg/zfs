@@ -20,6 +20,10 @@
 
 DISK=${DISKS%% *}
 
+if is_linux && ! command -v nfs4_getfacl > /dev/null; then
+	log_unsupported "nfs4_getfacl is not installed"
+fi
+
 cleanup_user_group
 
 log_must add_group $ZFS_ACL_STAFF_GROUP

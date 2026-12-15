@@ -18,6 +18,137 @@
 . $STF_SUITE/tests/functional/acl/acl_common.kshlib
 
 #
+# The tests name rights with the letters of FreeBSD's setfacl(1).  On
+# Linux nfs4_setfacl(1) takes other letters for some of them, and names
+# a user by number.
+#
+# aclscope_setcmd <path> <user|owner@|group@> <perms> <flags> <allow|deny>
+#
+# Prints the command that puts the entry first in the ACL of <path>, for
+# user_run as well as for eval.
+#
+function aclscope_setcmd
+{
+	typeset path=$1 user=$2 perms=$3 flags=$4 type=$5
+
+	if is_linux; then
+		typeset t=A who
+		[[ $type == deny ]] && t=D
+		case $user in
+		owner@)	who=OWNER@ ;;
+		group@)	who=GROUP@ flags=${flags}g ;;
+		*)	who=$(id -u $user) ;;
+		esac
+		echo "nfs4_setfacl -a $t:$flags:$who:$(echo $perms |
+		    tr 'paARWs' 'atTnNy') $path"
+	else
+		[[ $user == *@ ]] || user=user:$user
+		echo "setfacl -a 0 $user:$perms:$flags:$type $path"
+	fi
+}
+
+function aclscope_add
+{
+	log_must eval "$(aclscope_setcmd "$@")"
+}
+
+# Put back the ACL a 0700 mode makes, which grants others nothing.
+function aclscope_reset
+{
+	if is_linux; then
+		log_must nfs4_setfacl -s A::OWNER@:rwaDdxtTnNcCoy $1
+	else
+		log_must setfacl -b $1
+	fi
+}
+
+# Take the first entry out of the ACL of a directory.
+function aclscope_del0
+{
+	if is_linux; then
+		typeset acl=$TEST_BASE_DIR/aclscope.acl.$$
+		nfs4_getfacl $1 | grep -v '^#' | grep -v '^$' | sed 1d > $acl
+		log_must nfs4_setfacl -S $acl $1
+		rm -f $acl
+	else
+		log_must setfacl -x 0 $1
+	fi
+}
+
+function aclscope_getacl
+{
+	if is_linux; then
+		nfs4_getfacl $1
+	else
+		getfacl -q $1
+	fi
+}
+
+# What a user's entry looks like in aclscope_getacl's output
+function aclscope_who
+{
+	if is_linux; then
+		echo ":$(id -u $1):"
+	else
+		echo "user:$1:"
+	fi
+}
+
+#
+# aclscope_stat <mode|uid|owner|group> <path>
+#
+function aclscope_stat
+{
+	typeset fmt
+
+	if is_linux; then
+		case $1 in
+		mode)	fmt=%a ;;
+		uid)	fmt=%u ;;
+		owner)	fmt=%U ;;
+		group)	fmt=%G ;;
+		esac
+	else
+		case $1 in
+		mode)	fmt=%Lp ;;
+		uid)	fmt=%u ;;
+		owner)	fmt=%Su ;;
+		group)	fmt=%Sg ;;
+		esac
+	fi
+	stat $(is_linux && echo -c || echo -f) $fmt $2
+}
+
+#
+# aclscope_nodump <on|off> <path>
+#
+# Prints the command that sets or clears the nodump flag, for user_run
+# as well as for eval.
+#
+function aclscope_nodump
+{
+	if is_linux; then
+		[[ $1 == on ]] && echo "chattr +d $2" || echo "chattr -d $2"
+	else
+		[[ $1 == on ]] && echo "chflags nodump $2" || echo "chflags dump $2"
+	fi
+}
+
+function aclscope_has_nodump
+{
+	if is_linux; then
+		lsattr -d $1 | awk '{print $1}' | grep -q d
+	else
+		ls -lod $1 | grep -q nodump
+	fi
+}
+
+function aclscope_set_cache
+{
+	log_must set_tunable32 ACLSCOPE_CACHE $1
+}
+
+#
 # Give a directory an ACL in the shape AFS would: rights on the
 # directory itself, and rights for the files in it as inherit-only
 # entries.  owner@, group@ and everyone@ are left with nothing that
@@ -31,10 +162,10 @@ function aclscope_dir
 	shift
 
 	log_must chmod 0700 $dir
-	log_must setfacl -b $dir
+	aclscope_reset $dir
 	while (($# >= 3)); do
-		log_must setfacl -a 0 user:$1:$3:fdi:allow $dir
-		log_must setfacl -a 0 user:$1:$2:d:allow $dir
+		aclscope_add $dir $1 $3 fdi allow
+		aclscope_add $dir $1 $2 d allow
 		shift 3
 	done
 }
@@ -61,6 +192,17 @@ function aclscope_cleanup
 	log_must zfs inherit aclscope $TESTPOOL/$TESTFS
 	rm -rf $TESTDIR/*
 }
+
+#
+# Linux sets file flags through an open descriptor (FS_IOC_SETFLAGS), so
+# whoever sets them must be able to open the file or directory too.
+# FreeBSD's chflags(2) takes a path.
+#
+if is_linux; then
+	FLAGOPEN=r
+else
+	FLAGOPEN=
+fi
 
 # Read, write and stat as AFS rlidwk would allow
 DIRRW="rwxpDaRcs"
