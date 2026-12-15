@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: CDDL-1.0
+#
+# Under aclscope=directory a file is judged by the one directory that
+# its SA_ZPL_PARENT names, which is the directory it was last linked
+# into.  List the files of a mounted file system that have names in more
+# than one directory, or more links than this walk finds, with the
+# directory that decides for each, so that they can be moved or relinked
+# before the property is set.  Names containing a newline are not
+# handled.
+#
+# Exits 0 when there is none, 1 when some were listed, 2 on error.
+#
+
+usage()
+{
+	echo "usage: $0 <mountpoint>" >&2
+	exit 2
+}
+
+[ $# -eq 1 ] || usage
+mnt=$1
+ds=$(zfs list -H -o name "$mnt" 2>/dev/null) || {
+	echo "$0: $mnt is not a mounted ZFS file system" >&2
+	exit 2
+}
+
+list=$(find "$mnt" -xdev -type f -links +1 -exec ls -lid -- {} + |
+    awk -v mnt="$mnt" '{
+	ino = $1; nl = $3
+	p = index($0, mnt "/")
+	path = substr($0, p)
+	dir = path; sub("/[^/]*$", "", dir)
+	print ino "\t" nl "\t" dir "\t" path
+    }' | sort -n | awk -F '\t' '
+	function flush() {
+		if (cur != "" && (ndir > 1 || nname < nlink))
+			print cur "\t" nlink "\t" nname "\t" ndir "\t" names
+	}
+	$1 != cur {
+		flush(); cur = $1; nlink = $2; nname = 0; ndir = 0
+		names = ""; split("", seen)
+	}
+	{
+		nname++
+		names = names (names == "" ? "" : " ") $4
+		if (!($3 in seen)) { seen[$3] = 1; ndir++ }
+	}
+	END { flush() }')
+
+[ -z "$list" ] && exit 0
+pool=${ds%%/*}
+osid=$(zfs get -H -o value objsetid "$ds")
+
+echo "$list" | while IFS='	' read -r ino nlink nname ndir names; do
+	# zfs_ids_to_path follows SA_ZPL_PARENT, as the access check does
+	parent=$(zfs_ids_to_path "$pool" "$osid" "$ino" 2>/dev/null)
+	echo "inode $ino: $nlink links, $nname found in $ndir directories"
+	for n in $names; do
+		echo "	$n"
+	done
+	if [ -n "$parent" ]; then
+		echo "	decided by the directory of ${parent}"
+	else
+		echo "	deciding directory unknown"
+	fi
+done
+exit 1

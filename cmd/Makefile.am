@@ -18,6 +18,10 @@ $(call SUBST,fsck.zfs,%D%/)
 sbin_PROGRAMS   += zfs_ids_to_path
 CPPCHECKTARGETS += zfs_ids_to_path
 
+
+dist_bin_SCRIPTS  += %D%/zfs_aclscope_links
+SHELLCHECKSCRIPTS += %D%/zfs_aclscope_links
+
 zfs_ids_to_path_SOURCES = \
 	%D%/zfs_ids_to_path.c
 
@@ -89,6 +93,7 @@ zgenhostid_SOURCES = \
 
 dist_bin_SCRIPTS  += %D%/zvol_wait
 SHELLCHECKSCRIPTS += %D%/zvol_wait
+
 
 
 include $(srcdir)/%D%/zed/Makefile.am
