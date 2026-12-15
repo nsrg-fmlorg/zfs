@@ -37,7 +37,8 @@ verify_runnable "both"
 
 function cleanup
 {
-	aclscope_set_cache 1
+	# Clean up even where the tunable is missing.
+	set_tunable32 ACLSCOPE_CACHE 1
 	aclscope_cleanup
 }
 
