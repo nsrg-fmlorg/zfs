@@ -720,6 +720,58 @@ is set to
 .Sy restricted ,
 you must first remove all ACL entries which do not represent the current mode.
 .El
+.It Sy aclscope Ns = Ns Sy file Ns | Ns Sy directory
+Controls which NFSv4 ACL decides access to a file.
+.Bl -tag -compact -offset 4n -width "directory"
+.It Sy file
+default, each file and directory is judged by its own ACL.
+.It Sy directory
+only directories carry ACLs, as in AFS.
+Anything that is not a directory is judged by the ACL it would inherit
+from its directory now, following
+.Sy aclinherit ,
+so a change to a directory's inheritable entries applies at once to the
+files already in it, and a file renamed into another directory follows
+that directory.
+Setting an ACL on a file fails with
+.Er EOPNOTSUPP ,
+and a hard link to a file in another directory fails with
+.Er EXDEV .
+.Xr chmod 2
+changes the mode bits and leaves every ACL alone.
+The owner bits of a file's mode restrict what the ACL grants, for everyone
+the owner included, as in AFS:
+reading needs 0400, writing 0200, and executing 0100 and the read right.
+The group and other bits, and the mode of a directory, are not looked at.
+Changing the mode or the user file flags of a file needs
+.Sy write_attributes
+from its directory rather than
+.Sy write_acl ,
+and of a directory
+.Sy delete_child ,
+.Sy add_file
+or
+.Sy add_subdirectory
+on its own ACL, as AFS lets the holder of write, or of delete or insert,
+store a status.
+The owner of a file holds no rights beyond what the ACL grants,
+.Sy owner@
+and
+.Sy group@
+entries grant and deny nothing, and only a privileged user may set the
+set user ID or set group ID bits or change the owner or the group.
+The owner of the file system's root directory may look up and change the
+ACL of every directory in it, as the owner of an AFS volume may.
+.Fx Ns 's
+.Xr nfsd 8
+does not recall the delegations of the files in a directory when the
+directory's ACL changes, so leave
+.Va vfs.nfsd.issue_delegations
+at 0 when exporting such a file system over NFSv4.
+This value is supported on
+.Fx
+only.
+.El
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.
 When this property is set to a type of ACL not supported by the current
