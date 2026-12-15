@@ -1,0 +1,113 @@
+name: aclscope-linux
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: aclscope-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # after: the branch.  before: the same tree with the Linux module and
+  # headers taken from the commit before "Linux: add aclscope=directory",
+  # to show the tests failing without it.
+  local:
+    name: local-${{ matrix.what }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [after, before]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted nfs-kernel-server nfs-common
+          chmod a+rx $HOME
+      - name: Take the Linux side from before
+        if: matrix.what == 'before'
+        run: |
+          B=$(git log --format=%H -1 --grep='^Linux: add aclscope=directory')
+          git checkout $B~1 -- module/os/linux include/os/linux
+          git status --short
+      - name: Build
+        id: build
+        run: |
+          git log -1 --format='%H %s'
+          ./autogen.sh > /dev/null
+          ./configure --enable-debug --with-config=all > configure.log
+          make -s -j$(nproc) 2>&1 | tee build.log
+          ! grep -E 'os/linux/zfs/.*\.c:.*(warning|error):' build.log
+      - name: Style
+        if: matrix.what == 'after'
+        run: |
+          F=$(git diff --name-only origin/aclscope-upstream-v1 HEAD -- '*.c' '*.h')
+          ./scripts/cstyle.pl -cpP $F
+      - name: ZTS
+        id: zts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          mkdir -p $RUNNER_TEMP/out
+          sudo ./scripts/zfs-helpers.sh -i
+          sudo ./scripts/zfs.sh
+          rc=0
+          ./scripts/zfs-tests.sh -v -T aclscope,nfsv4 > $RUNNER_TEMP/out/zts.log 2>&1 || rc=$?
+          grep -E '^Test.*(PASS|FAIL|SKIP|KILLED)' $RUNNER_TEMP/out/zts.log || true
+          tail -25 $RUNNER_TEMP/out/zts.log
+          (cd /var/tmp/test_results/current && tar -czf $RUNNER_TEMP/out/zts-results.tgz .) || true
+          if [ ${{ matrix.what }} = after ]; then exit $rc; fi
+          # Without the Linux side the scope-dependent tests must fail.
+          L=$RUNNER_TEMP/out/zts.log
+          res() { grep -F "/${1} (run as root)" $L | awk '{print $NF}'; }
+          for t in 001 002 003 004 005 007 008 009; do
+            echo "aclscope_$t before: $(res aclscope_${t}_pos)"
+            [ "$(res aclscope_${t}_pos)" = "[FAIL]" ] || exit 1
+          done
+      - name: NFS
+        if: ${{ !cancelled() && matrix.what == 'after' && steps.zts.outcome != 'skipped' }}
+        timeout-minutes: 15
+        run: |
+          sudo bash .github/workflows/scripts/aclscope-linux-nfs.sh $PWD $RUNNER_TEMP/out
+      - name: Kernel log
+        if: always()
+        run: sudo dmesg | tail -60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-${{ matrix.what }}
+          path: ${{ runner.temp }}/out
+
+  # The property is new, so lib/libzfs/libzfs.abi changes; make it with
+  # the image checkstyle uses for checkabi.
+  abi:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: StoreABI
+        run: |
+          sudo apt-get update -qq
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22 > /dev/null
+          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          docker run -v $PWD:/source ghcr.io/openzfs/libabigail \
+            make -j$(nproc) --no-print-directory --silent checkabi || \
+          docker run -v $PWD:/source ghcr.io/openzfs/libabigail \
+            make -j$(nproc) --no-print-directory --silent storeabi
+          git diff --stat -- lib
+          mkdir -p abi && cp lib/libzfs/libzfs.abi lib/libzfs_core/libzfs_core.abi abi/
+          git diff -- lib > abi/abi.diff || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abi
+          path: abi
