@@ -73,8 +73,14 @@ ls -ln $f
 nfs4_getfacl $f
 as 5001 nfs4_getfacl $f
 nfs4_getfacl $M/d
-ck no "the file's ACL shows no OWNER@ or GROUP@" \
-    sh -c "nfs4_getfacl $f | grep -E 'OWNER@|GROUP@'"
+# nfsd hands out NFSv4 ACLs only where the kernel has the NFSv4 ACL
+# inode operations; without them the client gets NFS4ERR_ATTRNOTSUPP.
+if nfs4_getfacl $f > /dev/null 2>&1; then
+	ck no "the file's ACL shows no OWNER@ or GROUP@" \
+	    sh -c "nfs4_getfacl $f | grep -E 'OWNER@|GROUP@'"
+else
+	echo "SKIP: this nfsd does not carry NFSv4 ACLs"
+fi
 
 echo "== chmod from the client"
 before=$(nfs4_getfacl $d; nfs4_getfacl $d/f)
@@ -134,7 +140,7 @@ nfs4_setfacl -s A::OWNER@:rwaDdxtTnNcCoy $e
 nfs4_setfacl -a A:fdi:5002:rtncy $e
 nfs4_setfacl -a A:d:5002:xtncy $e
 nfs4_setfacl -a A:d:5001:wxatncy $e
-ck no "nu2 reads d/f before the rename" as 5002 cat $f
+ck no "nu2 cannot read d/f before the rename" as 5002 cat $f
 ck ok "nu1 mv d/f e/f" as 5001 mv $f $M/e/f
 ck ok "nu2 reads e/f right after" as 5002 cat $M/e/f
 as 5001 sh -c ": > $M/d/g"
@@ -145,7 +151,7 @@ echo "== a drop box: nu2 may insert only"
 x=$S/x
 mkdir $x; chmod 0700 $x
 nfs4_setfacl -s A::OWNER@:rwaDdxtTnNcCoy $x
-nfs4_setfacl -a A:d:5002:wpxtncy $x
+nfs4_setfacl -a A:d:5002:waxtncy $x
 nfs4_setfacl -a A:fdi:5002:tncy $x
 ck ok "nu2 puts a file in the drop box" as 5002 sh -c "echo mine > $M/x/m"
 ck no "nu2 cannot read it back" as 5002 cat $M/x/m
