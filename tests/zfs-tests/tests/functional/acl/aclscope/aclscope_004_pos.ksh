@@ -68,7 +68,8 @@ log_mustnot user_run $ZFS_ACL_STAFF1 \
 
 out=$(eval "$(aclscope_setcmd $f $ZFS_ACL_STAFF2 r "" allow)" 2>&1)
 log_note "$out"
-echo "$out" | grep -q "Operation not supported" || \
+# nfs4_setfacl(1) words EOPNOTSUPP as "Operation to set ACL not supported".
+echo "$out" | grep -qE "Operation (to set ACL )?not supported" || \
     log_fail "setting an ACL on a file did not fail with EOPNOTSUPP"
 log_must cat $f
 log_must chmod 0600 $f
