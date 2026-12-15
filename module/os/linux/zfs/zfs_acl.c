@@ -3160,8 +3160,8 @@ zfs_zaccess_idmap(znode_t *zp, int mode, int flags, boolean_t skipaclchk,
  * delete, insert and lookup on a directory; this follows the source.
  */
 int
-zfs_zaccess_dirscope_status_idmap(znode_t *zp, boolean_t skipaclchk, cred_t *cr,
-    zidmap_t *mnt_ns)
+zfs_zaccess_dirscope_status_idmap(znode_t *zp, boolean_t skipaclchk,
+    cred_t *cr, const zidmap_t *mnt_ns)
 {
 	if (!S_ISDIR(ZTOI(zp)->i_mode))
 		return (zfs_zaccess_idmap(zp, ACE_WRITE_ATTRIBUTES, 0,
