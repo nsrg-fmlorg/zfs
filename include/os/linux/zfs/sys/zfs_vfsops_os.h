@@ -84,6 +84,7 @@ struct zfsvfs {
 	zilog_t		*z_log;		/* intent log pointer */
 	uint_t		z_acl_mode;	/* acl chmod/mode behavior */
 	uint_t		z_acl_inherit;	/* acl inheritance behavior */
+	uint_t		z_acl_scope;	/* where the deciding acl lives */
 	uint_t		z_acl_type;	/* type of ACL usable on this FS */
 	zfs_case_t	z_case;		/* case-sense */
 	boolean_t	z_utf8;		/* utf8-only */
@@ -163,6 +164,14 @@ struct zfsvfs {
 	RRM_LOCK_HELD(&(zfsvfs)->z_teardown_lock)
 
 #define	ZSB_XATTR	0x0001		/* Enable user xattrs */
+
+/*
+ * aclscope=directory acts only where NFSv4 ACLs decide access, which on
+ * Linux is acltype=nfsv4.
+ */
+#define	ZFS_ACLSCOPE_DIR(zfsvfs)				\
+	((zfsvfs)->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY &&	\
+	(zfsvfs)->z_acl_type == ZFS_ACLTYPE_NFSV4)
 
 /*
  * Allow a maximum number of links.  While ZFS does not internally limit

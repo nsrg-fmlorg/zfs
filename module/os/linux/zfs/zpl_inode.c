@@ -31,6 +31,8 @@
 #include <sys/file.h>
 #include <sys/u8_textprep.h>
 
+#define	ZPL_ATTR_TIMES	(ATTR_ATIME_SET | ATTR_MTIME_SET | ATTR_TIMES_SET)
+
 static struct dentry *
 zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
@@ -540,7 +542,23 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_setattr, 2,
 	int error;
 	fstrans_cookie_t cookie;
 
-	error = zpl_setattr_prepare(idmap, dentry, ia);
+	/*
+	 * setattr_prepare() lets only the owner change the mode or set the
+	 * times.  Under aclscope=directory the owner has no such right and
+	 * others may hold it, so zfs_setattr() decides those alone.  An
+	 * explicit time is flagged by ATTR_ATIME_SET or ATTR_MTIME_SET as
+	 * well as ATTR_TIMES_SET, and setattr_prepare() checks each.
+	 */
+	if (ZFS_ACLSCOPE_DIR(ITOZSB(ip)) &&
+	    (ia->ia_valid & (ATTR_MODE | ZPL_ATTR_TIMES))) {
+		unsigned int valid = ia->ia_valid;
+
+		ia->ia_valid &= ~(ATTR_MODE | ZPL_ATTR_TIMES);
+		error = zpl_setattr_prepare(idmap, dentry, ia);
+		ia->ia_valid = valid;
+	} else {
+		error = zpl_setattr_prepare(idmap, dentry, ia);
+	}
 	if (error)
 		return (error);
 
@@ -828,6 +846,8 @@ zpl_permission(struct inode *ip, int mask)
 #ifdef HAVE_IOPS_NFS4_ACL
 	/* setattr_prepare() asks when it would otherwise refuse. */
 	if (mask & (MAY_WRITE_ACL | MAY_WRITE_OWNER | MAY_WRITE_TIMES)) {
+		boolean_t dirscope;
+
 		if (zfsvfs->z_acl_type != ZFS_ACLTYPE_NFSV4)
 			return (-EACCES);
 		if (mask & MAY_NOT_BLOCK)
@@ -835,10 +855,19 @@ zpl_permission(struct inode *ip, int mask)
 		need = (mask & MAY_WRITE_ACL) ? ACE_WRITE_ACL :
 		    (mask & MAY_WRITE_OWNER) ? ACE_WRITE_OWNER :
 		    ACE_WRITE_ATTRIBUTES;
+		/*
+		 * The VFS asks MAY_WRITE_ACL for a chmod only.  Under
+		 * aclscope=directory the mode is a status as in AFS; see
+		 * zfs_setattr().
+		 */
+		dirscope = (need == ACE_WRITE_ACL && ZFS_ACLSCOPE_DIR(zfsvfs));
 		crhold(cr);
 		cookie = spl_fstrans_mark();
 		if ((error = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) == 0) {
-			error = -zfs_zaccess_idmap(zp, need, 0, B_FALSE, cr,
+			error = dirscope ?
+			    -zfs_zaccess_dirscope_status_idmap(zp, B_FALSE, cr,
+			    (zidmap_t *)idmap) :
+			    -zfs_zaccess_idmap(zp, need, 0, B_FALSE, cr,
 			    (zidmap_t *)idmap);
 			zpl_exit(zfsvfs, FTAG);
 		}
@@ -855,13 +884,29 @@ zpl_permission(struct inode *ip, int mask)
 	if ((mask & MAY_WRITE) && !dirw)
 		need |= ACE_WRITE_DATA;
 
-	if (zfsvfs->z_acl_type != ZFS_ACLTYPE_NFSV4 ||
-	    (zp->z_pflags & ZFS_ACL_TRIVIAL) || (need == 0 && !dirw))
-		return (zpl_generic_permission((zidmap_t *)idmap, ip, mask));
+	/*
+	 * Under aclscope=directory neither the mode nor, for a file, its own
+	 * ACL decides, so the shortcuts below do not apply, except that
+	 * ZFS_NO_EXECS_DENIED on a directory needs everyone@ to allow
+	 * execute.  The owner's rights that generic_permission() would give
+	 * are not there to give.
+	 */
+	if (ZFS_ACLSCOPE_DIR(zfsvfs)) {
+		if (need == 0 && !dirw)
+			return (0);
+		if (need == ACE_EXECUTE && !dirw && S_ISDIR(ip->i_mode) &&
+		    (zp->z_pflags & ZFS_NO_EXECS_DENIED))
+			return (0);
+	} else {
+		if (zfsvfs->z_acl_type != ZFS_ACLTYPE_NFSV4 ||
+		    (zp->z_pflags & ZFS_ACL_TRIVIAL) || (need == 0 && !dirw))
+			return (zpl_generic_permission((zidmap_t *)idmap, ip,
+			    mask));
 
-	if (need == ACE_EXECUTE && !dirw &&
-	    (zp->z_pflags & ZFS_NO_EXECS_DENIED))
-		return (0);
+		if (need == ACE_EXECUTE && !dirw &&
+		    (zp->z_pflags & ZFS_NO_EXECS_DENIED))
+			return (0);
+	}
 
 	if (mask & MAY_NOT_BLOCK)
 		return (-ECHILD);

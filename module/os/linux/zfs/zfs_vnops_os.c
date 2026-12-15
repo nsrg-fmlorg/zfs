@@ -1796,6 +1796,23 @@ zfs_getattr_fast(const zidmap_t *idmap, u32 request_mask, struct inode *ip,
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
 
+#ifdef STATX_CHANGE_COOKIE
+	/*
+	 * Under aclscope=directory a change to the directory's ACL changes
+	 * access to the file, so it must move the file's change cookie,
+	 * which NFSv4 clients key their cached access answers on.  Both
+	 * terms only grow, so the sum moves whenever either does.  getattr
+	 * makes no access check on Linux to have left the generation on
+	 * zp, so look the directory up.  It is done before z_lock, which
+	 * zfs_zget() of the directory must not be taken under.
+	 */
+	uint64_t pgen = 0;
+
+	if ((request_mask & STATX_CHANGE_COOKIE) &&
+	    ZFS_ACLSCOPE_DIR(zfsvfs) && !S_ISDIR(ip->i_mode))
+		(void) zfs_acl_dirscope_gen(zp, &pgen);
+#endif
+
 	mutex_enter(&zp->z_lock);
 
 	zpl_generic_fillattr(idmap, request_mask, ip, sp);
@@ -1845,7 +1862,7 @@ zfs_getattr_fast(const zidmap_t *idmap, u32 request_mask, struct inode *ip,
 		 * changes and bump z_seq under z_lock, so the cookie
 		 * returned always matches the attributes returned with it.
 		 */
-		sp->change_cookie = atomic_load_64(&zp->z_seq);
+		sp->change_cookie = atomic_load_64(&zp->z_seq) + pgen;
 		sp->attributes |= STATX_ATTR_CHANGE_MONOTONIC;
 		sp->result_mask |= STATX_CHANGE_COOKIE;
 	}
@@ -2071,6 +2088,7 @@ zfs_setattr_idmap(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 	boolean_t skipaclchk = (flags & ATTR_NOACLCHECK) ? B_TRUE : B_FALSE;
 	boolean_t	fuid_dirtied = B_FALSE;
 	boolean_t	handle_eadir = B_FALSE;
+	boolean_t	mode_only = B_FALSE;
 	sa_bulk_attr_t	*bulk, *xattr_bulk;
 	int		count = 0, xattr_count = 0, bulks = 9;
 
@@ -2235,6 +2253,22 @@ top:
 		gid_t	group;
 
 		/*
+		 * Under aclscope=directory only the privileged change the
+		 * owner or the group, the owner too, as
+		 * Check_PermissionRights() answers EPERM to CHOWN and CHGRP
+		 * from a VanillaUser (src/viced/afsfileprocs.c).  Setting
+		 * the owner or the group a file already has is no change.
+		 */
+		if (ZFS_ACLSCOPE_DIR(zfsvfs) &&
+		    (((mask & ATTR_UID) &&
+		    vap->va_uid != KUID_TO_SUID(ip->i_uid)) ||
+		    ((mask & ATTR_GID) &&
+		    vap->va_gid != KGID_TO_SGID(ip->i_gid))) &&
+		    (err = secpolicy_vnode_setdac_priv(cr,
+		    KUID_TO_SUID(ip->i_uid))) != 0)
+			goto out3;
+
+		/*
 		 * NOTE: even if a new mode is being set,
 		 * we may clear S_ISUID/S_ISGID bits.
 		 */
@@ -2380,7 +2414,22 @@ top:
 
 	mutex_exit(&zp->z_lock);
 
-	if (mask & ATTR_MODE) {
+	/*
+	 * Under aclscope=directory the mode does not change the ACL, and
+	 * changing it needs what storing a status needs in AFS; see
+	 * zfs_zaccess_dirscope_status().  The set-id bits stay with the
+	 * privileged.
+	 */
+	if ((mask & ATTR_MODE) && ZFS_ACLSCOPE_DIR(zfsvfs)) {
+		if ((vap->va_mode & (S_ISUID | S_ISGID)) &&
+		    (err = secpolicy_vnode_setdac_priv(cr,
+		    KUID_TO_SUID(ip->i_uid))) != 0)
+			goto out3;
+		if ((err = zfs_zaccess_dirscope_status_idmap(zp, skipaclchk,
+		    cr, idmap)) != 0)
+			goto out3;
+		trim_mask |= ATTR_MODE;
+	} else if (mask & ATTR_MODE) {
 		if (zfs_zaccess_idmap(zp, ACE_WRITE_ACL, 0, skipaclchk, cr,
 		    idmap) == 0) {
 			if (!(flags & ATTR_NOSETIDCHECK)) {
@@ -2469,7 +2518,12 @@ top:
 	}
 	tx = dmu_tx_create(os);
 
-	if (mask & ATTR_MODE) {
+	if ((mask & ATTR_MODE) && ZFS_ACLSCOPE_DIR(zfsvfs)) {
+		/* Change the mode and leave the ACL alone. */
+		new_mode = (zp->z_mode & S_IFMT) | (vap->va_mode & ~S_IFMT);
+		mode_only = B_TRUE;
+		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_TRUE);
+	} else if (mask & ATTR_MODE) {
 		uint64_t pmode = zp->z_mode;
 		uint64_t acl_obj;
 		new_mode = (pmode & S_IFMT) | (vap->va_mode & ~S_IFMT);
@@ -2631,13 +2685,16 @@ top:
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MODE(zfsvfs), NULL,
 		    &new_mode, sizeof (new_mode));
 		zp->z_mode = ZTOI(zp)->i_mode = new_mode;
-		ASSERT3P(aclp, !=, NULL);
-		err = zfs_aclset_common(zp, aclp, cr, tx);
-		ASSERT0(err);
-		if (zp->z_acl_cached)
-			zfs_acl_free(zp->z_acl_cached);
-		zp->z_acl_cached = aclp;
-		aclp = NULL;
+		/* No ACL was made when only the mode changes; see above. */
+		if (aclp != NULL) {
+			err = zfs_aclset_common(zp, aclp, cr, tx);
+			ASSERT0(err);
+			if (zp->z_acl_cached)
+				zfs_acl_free(zp->z_acl_cached);
+			zp->z_acl_cached = aclp;
+			atomic_store_64(&zp->z_acl_gen, zfs_acl_gen_new());
+			aclp = NULL;
+		}
 	}
 
 	if ((mask & ATTR_ATIME) || zp->z_atime_dirty) {
@@ -2736,8 +2793,9 @@ top:
 		}
 		/*
 		 * ATTR_MODE bumps via zfs_aclset_common -> tstamp_update_setup.
+		 * Under aclscope=directory ATTR_MODE sets no ACL.
 		 */
-		if (!(mask & ATTR_MODE))
+		if (!(mask & ATTR_MODE) || mode_only)
 			atomic_inc_64(&zp->z_seq);
 		ZFS_PERSIST_SEQ(zp, bulk, count);
 	}
@@ -3758,6 +3816,15 @@ zfs_link(znode_t *tdzp, znode_t *szp, char *name, cred_t *cr,
 	if (parent == zfsvfs->z_shares_dir) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EPERM));
+	}
+
+	/*
+	 * Under aclscope=directory a file is judged by the ACL of the one
+	 * directory SA_ZPL_PARENT names, so all its names must be there.
+	 */
+	if (ZFS_ACLSCOPE_DIR(zfsvfs) && parent != tdzp->z_id) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EXDEV));
 	}
 
 	if (zfsvfs->z_utf8 && u8_validate(name,

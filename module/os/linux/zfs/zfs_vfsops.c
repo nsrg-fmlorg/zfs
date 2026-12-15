@@ -290,6 +290,12 @@ acl_inherit_changed_cb(void *arg, uint64_t newval)
 }
 
 static void
+acl_scope_changed_cb(void *arg, uint64_t newval)
+{
+	((zfsvfs_t *)arg)->z_acl_scope = newval;
+}
+
+static void
 longname_changed_cb(void *arg, uint64_t newval)
 {
 	((zfsvfs_t *)arg)->z_longname = newval;
@@ -352,6 +358,8 @@ zfs_register_callbacks(vfs_t *vfsp)
 	    zfs_prop_to_name(ZFS_PROP_ACLTYPE), acltype_changed_cb, zfsvfs);
 	error = error ? error : dsl_prop_register(ds,
 	    zfs_prop_to_name(ZFS_PROP_ACLMODE), acl_mode_changed_cb, zfsvfs);
+	error = error ? error : dsl_prop_register(ds,
+	    zfs_prop_to_name(ZFS_PROP_ACLSCOPE), acl_scope_changed_cb, zfsvfs);
 	error = error ? error : dsl_prop_register(ds,
 	    zfs_prop_to_name(ZFS_PROP_ACLINHERIT), acl_inherit_changed_cb,
 	    zfsvfs);
