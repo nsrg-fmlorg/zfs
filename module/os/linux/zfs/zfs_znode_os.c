@@ -134,6 +134,7 @@ zfs_znode_cache_constructor(void *buf, void *arg, int kmflags)
 
 	zp->z_dirlocks = NULL;
 	zp->z_acl_cached = NULL;
+	zp->z_dirscope_acl = NULL;
 	zp->z_xattr_cached = NULL;
 	zp->z_xattr_parent = 0;
 	zp->z_has_seq = B_FALSE;
@@ -157,6 +158,7 @@ zfs_znode_cache_destructor(void *buf, void *arg)
 
 	ASSERT0P(zp->z_dirlocks);
 	ASSERT0P(zp->z_acl_cached);
+	ASSERT0P(zp->z_dirscope_acl);
 	ASSERT0P(zp->z_xattr_cached);
 }
 
@@ -341,6 +343,7 @@ zfs_znode_sa_init(zfsvfs_t *zfsvfs, znode_t *zp,
 
 	ASSERT0P(zp->z_sa_hdl);
 	ASSERT0P(zp->z_acl_cached);
+	ASSERT0P(zp->z_dirscope_acl);
 	if (sa_hdl == NULL) {
 		VERIFY0(sa_handle_get_from_db(zfsvfs->z_os, db, zp,
 		    SA_HDL_SHARED, &zp->z_sa_hdl));
@@ -402,6 +405,10 @@ zfs_inode_destroy(struct inode *ip)
 	if (zp->z_acl_cached) {
 		zfs_acl_free(zp->z_acl_cached);
 		zp->z_acl_cached = NULL;
+	}
+	if (zp->z_dirscope_acl) {
+		zfs_acl_free(zp->z_dirscope_acl);
+		zp->z_dirscope_acl = NULL;
 	}
 
 	if (zp->z_xattr_cached) {
@@ -544,9 +551,11 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	zp = ITOZ(ip);
 	ASSERT0P(zp->z_dirlocks);
 	ASSERT0P(zp->z_acl_cached);
+	ASSERT0P(zp->z_dirscope_acl);
 	ASSERT0P(zp->z_xattr_cached);
 	zp->z_unlinked = B_FALSE;
 	zp->z_atime_dirty = B_FALSE;
+	zp->z_acl_gen = zfs_acl_gen_new();
 	zp->z_is_ctldir = B_FALSE;
 	zp->z_suspended = B_FALSE;
 	zp->z_xattr_dir_absent = B_FALSE;
@@ -1239,6 +1248,11 @@ zfs_rezget(znode_t *zp)
 		zfs_acl_free(zp->z_acl_cached);
 		zp->z_acl_cached = NULL;
 	}
+	if (zp->z_dirscope_acl) {
+		zfs_acl_free(zp->z_dirscope_acl);
+		zp->z_dirscope_acl = NULL;
+	}
+	zp->z_acl_gen = zfs_acl_gen_new();
 	mutex_exit(&zp->z_acl_lock);
 
 #ifdef CONFIG_FS_POSIX_ACL
