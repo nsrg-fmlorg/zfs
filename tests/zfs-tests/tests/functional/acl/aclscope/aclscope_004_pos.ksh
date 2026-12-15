@@ -46,13 +46,16 @@ log_must mkdir $d
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW $FILERW
 
 log_must user_run $ZFS_ACL_STAFF1 "echo hello > $f"
-log_must test "$(stat -f %Su $f)" = "$ZFS_ACL_STAFF1"
+log_must test "$(aclscope_stat owner $f)" = "$ZFS_ACL_STAFF1"
+# A new file takes the creator's group on Linux, the directory's on FreeBSD.
+log_must chgrp 0 $f
 log_mustnot user_run $ZFS_ACL_STAFF1 chmod 04755 $f
-grp=$(stat -f %Sg $f)
+grp=$(aclscope_stat group $f)
 log_must test "$grp" != "$ZFS_ACL_STAFF_GROUP"
 aclscope_eperm $ZFS_ACL_STAFF1 chgrp $ZFS_ACL_STAFF_GROUP $f
 aclscope_eperm $ZFS_ACL_STAFF1 chown $ZFS_ACL_STAFF2 $f
-log_must test "$(stat -f %Su:%Sg $f)" = "$ZFS_ACL_STAFF1:$grp"
+log_must test "$(aclscope_stat owner $f):$(aclscope_stat group $f)" = \
+    "$ZFS_ACL_STAFF1:$grp"
 log_must chgrp $ZFS_ACL_STAFF_GROUP $f
 log_must chown $ZFS_ACL_STAFF2 $f
 log_must chown $ZFS_ACL_STAFF1 $f
@@ -60,11 +63,13 @@ log_must chown $ZFS_ACL_STAFF1 $f
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW "s"
 log_mustnot user_run $ZFS_ACL_STAFF1 cat $f
 log_mustnot user_run $ZFS_ACL_STAFF1 chmod 0600 $f
-log_mustnot user_run $ZFS_ACL_STAFF1 setfacl -a 0 \
-    user:$ZFS_ACL_STAFF1:r::allow $f
+log_mustnot user_run $ZFS_ACL_STAFF1 \
+    "$(aclscope_setcmd $f $ZFS_ACL_STAFF1 r "" allow)"
 
-setfacl -a 0 user:$ZFS_ACL_STAFF2:r::allow $f 2>&1 | \
-    grep -q "Operation not supported" || \
+out=$(eval "$(aclscope_setcmd $f $ZFS_ACL_STAFF2 r "" allow)" 2>&1)
+log_note "$out"
+# nfs4_setfacl(1) words EOPNOTSUPP as "Operation to set ACL not supported".
+echo "$out" | grep -qE "Operation (to set ACL )?not supported" || \
     log_fail "setting an ACL on a file did not fail with EOPNOTSUPP"
 log_must cat $f
 log_must chmod 0600 $f
