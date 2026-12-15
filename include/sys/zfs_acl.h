@@ -193,6 +193,16 @@ typedef struct zfs_acl_ids {
 #define	ZFS_ACL_RESTRICTED	4
 #define	ZFS_ACL_PASSTHROUGH_X	5
 
+/*
+ * aclscope: where the ACL that decides access to a file lives.
+ * With ZFS_ACLSCOPE_DIRECTORY only directories carry ACLs that count;
+ * a file is judged by what it would inherit from its directory now,
+ * the mode takes no part in access, and the owner has no implicit
+ * rights.  This is how AFS evaluates its per-directory ACLs.
+ */
+#define	ZFS_ACLSCOPE_FILE	0
+#define	ZFS_ACLSCOPE_DIRECTORY	1
+
 struct znode;
 struct zfsvfs;
 
@@ -210,6 +220,9 @@ void zfs_acl_data_locator(void **, uint32_t *, uint32_t, boolean_t, void *);
 uint64_t zfs_mode_compute(uint64_t, zfs_acl_t *,
     uint64_t *, uint64_t, uint64_t);
 int zfs_acl_node_read(struct znode *, boolean_t, zfs_acl_t **, boolean_t);
+uint64_t zfs_acl_gen_new(void);
+int zfs_acl_dirscope_gen(struct znode *, uint64_t *);
+int zfs_zaccess_dirscope_status(struct znode *, boolean_t, cred_t *);
 int zfs_acl_chown_setattr(struct znode *);
 
 /* Shared core implementations. */
