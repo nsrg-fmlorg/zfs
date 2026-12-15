@@ -234,6 +234,22 @@ secpolicy_vnode_setdac(const cred_t *cr, uid_t owner)
 }
 
 /*
+ * As secpolicy_vnode_setdac(), but the owner gets no pass: only a caller
+ * with CAP_FOWNER over the owner may.  For where owning a file gives no
+ * rights, as under aclscope=directory.
+ */
+int
+secpolicy_vnode_setdac_priv(const cred_t *cr, uid_t owner)
+{
+#if defined(CONFIG_USER_NS)
+	if (!kuid_has_mapping(cr->user_ns, SUID_TO_KUID(owner)))
+		return (EPERM);
+#endif
+
+	return (priv_policy_user(cr, CAP_FOWNER, EPERM));
+}
+
+/*
  * Are we allowed to retain the set-uid/set-gid bits when
  * changing ownership or when writing to a file?
  * "issuid" should be true when set-uid; only in that case

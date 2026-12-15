@@ -29,6 +29,8 @@
 #include <sys/zfs_vnops.h>
 #include <sys/zfs_project.h>
 #include <linux/mm_compat.h>
+#include <sys/zfs_acl.h>
+#include <sys/zfs_acl_impl.h>
 #include <linux/pagemap_compat.h>
 #include <linux/fadvise.h>
 #ifdef HAVE_VFS_FILEMAP_DIRTY_FOLIO
@@ -1016,6 +1018,22 @@ zpl_ioctl_getflags(struct file *filp, void __user *arg)
 
 #define	fchange(f0, f1, b0, b1) (!((f0) & (b0)) != !((f1) & (b1)))
 
+/*
+ * Under aclscope=directory the owner has no rights of its own.  AFS has
+ * no file flags; the nearest it has is the status of a file or
+ * directory, so the user flags need what chmod needs there; see
+ * zfs_zaccess_dirscope_status().  The system flags stay with
+ * CAP_LINUX_IMMUTABLE above.
+ */
+static boolean_t
+zpl_may_setflags(struct inode *ip)
+{
+	if (ZFS_ACLSCOPE_DIR(ITOZSB(ip)))
+		return (zfs_zaccess_dirscope_status(ITOZ(ip), B_FALSE,
+		    CRED()) == 0);
+	return (zpl_inode_owner_or_capable(zfs_init_idmap, ip));
+}
+
 static int
 __zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 {
@@ -1034,7 +1052,7 @@ __zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 	    !capable(CAP_LINUX_IMMUTABLE))
 		return (-EPERM);
 
-	if (!zpl_inode_owner_or_capable(zfs_init_idmap, ip))
+	if (!zpl_may_setflags(ip))
 		return (-EACCES);
 
 	xva_init(xva);
@@ -1208,7 +1226,7 @@ __zpl_ioctl_setdosflags(struct inode *ip, uint64_t ioctl_flags, xvattr_t *xva)
 	    !capable(CAP_LINUX_IMMUTABLE))
 		return (-EPERM);
 
-	if (!zpl_inode_owner_or_capable(zfs_init_idmap, ip))
+	if (!zpl_may_setflags(ip))
 		return (-EACCES);
 
 	xva_init(xva);
