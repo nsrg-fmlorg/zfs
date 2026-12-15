@@ -75,7 +75,7 @@ as 5001 nfs4_getfacl $f
 nfs4_getfacl $M/d
 # nfsd hands out NFSv4 ACLs only where the kernel has the NFSv4 ACL
 # inode operations; without them the client gets NFS4ERR_ATTRNOTSUPP.
-if nfs4_getfacl $f > /dev/null 2>&1; then
+if ! nfs4_getfacl $f 2>&1 | grep -q "not supported"; then
 	ck no "the file's ACL shows no OWNER@ or GROUP@" \
 	    sh -c "nfs4_getfacl $f | grep -E 'OWNER@|GROUP@'"
 else
