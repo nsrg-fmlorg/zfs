@@ -52,10 +52,35 @@ log_must test $rc -eq 1
 echo "$out" | grep -q "^inode $ino: 2 links, 2 found in 2 directories" || \
     log_fail "the cross-directory link is not listed"
 echo "$out" | grep -q "$d/h" && log_fail "a same-directory link is listed"
-echo "$out" | grep -q "decided by the directory of $e/g" || \
+echo "$out" | grep -q "decided by the directory $e\$" || \
     log_fail "the deciding directory is not $e"
 
+# A fifo, and names with a space and a newline, linked across.
+log_must mkfifo $d/p
+log_must ln $d/p $e/q
+log_must eval "echo three > '$d/a b'"
+log_must ln "$d/a b" "$e/c
+d"
+out=$(zfs_aclscope_links $TESTDIR)
+log_note "$out"
+echo "$out" | grep -q "^	$e/q\$" || log_fail "the linked fifo is not listed"
+echo "$out" | grep -q "^	$d/a b\$" || log_fail "a name with a space is lost"
+echo "$out" | grep -q "^	$e/c?d\$" || log_fail "a name with a newline is lost"
+log_must rm $e/q "$e/c
+d"
+
+# Removing the other name leaves the file judged by the other directory.
 log_must rm $e/g
+out=$(zfs_aclscope_links $TESTDIR)
+rc=$?
+log_note "$out"
+log_must test $rc -eq 1
+echo "$out" | grep -q "^inode $ino: 1 links, 1 found in 1 directories" || \
+    log_fail "a file left judged by another directory is not listed"
+
+# Linking it back in its own directory sets the parent again.
+log_must ln $d/f $d/f2
+log_must rm $d/f2
 log_must zfs_aclscope_links $TESTDIR
 
 log_pass "zfs_aclscope_links lists files linked across directories"
