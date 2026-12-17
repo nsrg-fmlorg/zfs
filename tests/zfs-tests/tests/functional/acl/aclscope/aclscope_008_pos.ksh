@@ -33,7 +33,7 @@ log_onexit aclscope_cleanup
 function dirace
 {
 	log_must chmod 0700 $d
-	aclscope_reset $d
+	aclscope_bare $d
 	aclscope_add $d $ZFS_ACL_STAFF1 $1$FLAGOPEN "" allow
 }
 

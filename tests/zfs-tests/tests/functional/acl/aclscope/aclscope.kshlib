@@ -162,12 +162,42 @@ function aclscope_dir
 	shift
 
 	log_must chmod 0700 $dir
-	aclscope_reset $dir
+	aclscope_bare $dir
 	while (($# >= 3)); do
 		aclscope_add $dir $1 $3 fdi allow
 		aclscope_add $dir $1 $2 d allow
 		shift 3
 	done
+}
+
+#
+# Leave a directory an ACL that gives nobody anything.  setfacl -b makes
+# the trivial ACL of the mode the ACL itself implies, and under
+# aclscope=directory chmod leaves the ACL alone, so a chmod before it
+# does not close the directory.  Take group@ and everyone@ out by
+# position instead; owner@ grants nothing under aclscope=directory.
+#
+function aclscope_bare
+{
+	if is_linux; then
+		log_must nfs4_setfacl -s A::OWNER@:rwaDdxtTnNcCoy $1
+	else
+		log_must setfacl -b $1
+		log_must setfacl -x 2 $1
+		log_must setfacl -x 1 $1
+	fi
+}
+
+#
+# aclscope_eacces <user> <command ...>
+#
+# The command run as the user fails with EACCES.
+#
+function aclscope_eacces
+{
+	user_run "$@" && log_fail "$* succeeded"
+	grep -q "Permission denied" $TEST_BASE_DIR/err || \
+	    log_fail "$* did not fail with EACCES"
 }
 
 #
