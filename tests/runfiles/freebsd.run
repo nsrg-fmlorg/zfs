@@ -26,7 +26,8 @@ tags = ['functional']
 tests = ['aclscope_001_pos', 'aclscope_002_pos', 'aclscope_003_pos',
     'aclscope_004_pos', 'aclscope_005_pos', 'aclscope_006_pos',
     'aclscope_007_pos', 'aclscope_008_pos', 'aclscope_009_pos',
-    'aclscope_010_pos', 'aclscope_011_pos', 'aclscope_013_pos']
+    'aclscope_010_pos', 'aclscope_011_pos', 'aclscope_013_pos',
+    'aclscope_014_pos']
 tags = ['functional', 'acl', 'aclscope']
 
 [tests/functional/block_cloning:FreeBSD]
