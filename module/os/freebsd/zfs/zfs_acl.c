@@ -1343,6 +1343,13 @@ zfs_acl_chown_setattr(znode_t *zp)
 	}
 	ASSERT(MUTEX_HELD(&zp->z_acl_lock));
 
+	/*
+	 * Under aclscope=directory chmod leaves the ACL alone, so the mode
+	 * is not the ACL's to give back; computing it here undid the last
+	 * chmod.
+	 */
+	if (zp->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY)
+		return (0);
 	if ((error = zfs_acl_node_read(zp, B_TRUE, &aclp, B_FALSE)) == 0)
 		zp->z_mode = zfs_mode_compute(zp->z_mode, aclp,
 		    &zp->z_pflags, zp->z_uid, zp->z_gid);
@@ -2292,39 +2299,16 @@ zfs_zaccess_dataset_check(znode_t *zp, uint32_t v4_mode)
 }
 
 /*
- * The primary usage of this function is to loop through all of the
- * ACEs in the znode, determining what accesses of interest (AoI) to
- * the caller are allowed or denied.  The AoI are expressed as bits in
- * the working_mode parameter.  As each ACE is processed, bits covered
- * by that ACE are removed from the working_mode.  This removal
- * facilitates two things.  The first is that when the working mode is
- * empty (= 0), we know we've looked at all the AoI. The second is
- * that the ACE interpretation rules don't allow a later ACE to undo
- * something granted or denied by an earlier ACE.  Removing the
- * discovered access or denial enforces this rule.  At the end of
- * processing the ACEs, all AoI that were found to be denied are
- * placed into the working_mode, giving the caller a mask of denied
- * accesses.  Returns:
- *	0		if all AoI granted
- *	EACCESS 	if the denied mask is non-zero
- *	other error	if abnormal failure (e.g., IO error)
- *
- * A secondary usage of the function is to determine if any of the
- * AoI are granted.  If an ACE grants any access in
- * the working_mode, we immediately short circuit out of the function.
- * This mode is chosen by setting anyaccess to B_TRUE.  The
- * working_mode is not a denied access mask upon exit if the function
- * is used in this manner.
+ * The walk of zfs_zaccess_aces_check() over an ACL the caller has read
+ * and whose z_acl_lock it holds.  isdir says the ACL is a directory's
+ * own, whose inherit-only entries do not apply to it.
  */
 static int
-zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
+zfs_zaccess_aces_walk(znode_t *zp, zfs_acl_t *aclp, boolean_t isdir,
+    boolean_t dirscope, uid_t fowner, uid_t gowner, uint32_t *working_mode,
     boolean_t anyaccess, cred_t *cr)
 {
 	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
-	zfs_acl_t	*aclp;
-	zfs_acl_t	*daclp = NULL;
-	boolean_t	freeit = B_FALSE;
-	int		error;
 	uid_t		uid = crgetuid(cr);
 	uint64_t 	who;
 	uint16_t	type, iflags;
@@ -2333,36 +2317,6 @@ zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
 	uint32_t	deny_mask = 0;
 	zfs_ace_hdr_t	*acep = NULL;
 	boolean_t	checkit;
-	boolean_t	dirscope;
-	uid_t		gowner;
-	uid_t		fowner;
-
-	zfs_fuid_map_ids(zp, cr, &fowner, &gowner);
-
-	/*
-	 * Under aclscope=directory owner@ and group@ grant and deny
-	 * nothing: who created an object does not change who may use it.
-	 */
-	dirscope = (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY);
-	if (dirscope && ZTOV(zp)->v_type != VDIR) {
-		if ((error = zfs_acl_dirscope(zp, &daclp, &freeit)) != 0)
-			return (error);
-	} else {
-		mutex_enter(&zp->z_acl_lock);
-	}
-
-	if (zp->z_zfsvfs->z_replay == B_FALSE)
-		ASSERT_VOP_LOCKED(ZTOV(zp), __func__);
-	if (daclp != NULL) {
-		aclp = daclp;
-	} else {
-		error = zfs_acl_node_read(zp, B_TRUE, &aclp, B_FALSE);
-		if (error != 0) {
-			mutex_exit(&zp->z_acl_lock);
-			return (error);
-		}
-		ASSERT3P(zp->z_acl_cached, !=, NULL);
-	}
 
 	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
 	    &iflags, &type))) {
@@ -2371,7 +2325,7 @@ zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
 		if (!zfs_acl_valid_ace_type(type, iflags))
 			continue;
 
-		if (ZTOV(zp)->v_type == VDIR && (iflags & ACE_INHERIT_ONLY_ACE))
+		if (isdir && (iflags & ACE_INHERIT_ONLY_ACE))
 			continue;
 
 		/* Skip ACE if it does not affect any AoI */
@@ -2412,9 +2366,6 @@ zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
 					checkit = B_TRUE;
 				break;
 			} else {
-				mutex_exit(&zp->z_acl_lock);
-				if (freeit)
-					zfs_acl_free(daclp);
 				return (SET_ERROR(EIO));
 			}
 		}
@@ -2431,12 +2382,8 @@ zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
 				    znode_t *, zp,
 				    zfs_ace_hdr_t *, acep,
 				    uint32_t, mask_matched);
-				if (anyaccess) {
-					mutex_exit(&zp->z_acl_lock);
-					if (freeit)
-						zfs_acl_free(daclp);
+				if (anyaccess)
 					return (0);
-				}
 			}
 			*working_mode &= ~mask_matched;
 		}
@@ -2446,9 +2393,6 @@ zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
 			break;
 	}
 
-	mutex_exit(&zp->z_acl_lock);
-	if (freeit)
-		zfs_acl_free(daclp);
 
 	/* Put the found 'denies' back on the working mode */
 	if (deny_mask) {
@@ -2459,6 +2403,79 @@ zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
 	}
 
 	return (0);
+}
+
+/*
+ * The primary usage of this function is to loop through all of the
+ * ACEs in the znode, determining what accesses of interest (AoI) to
+ * the caller are allowed or denied.  The AoI are expressed as bits in
+ * the working_mode parameter.  As each ACE is processed, bits covered
+ * by that ACE are removed from the working_mode.  This removal
+ * facilitates two things.  The first is that when the working mode is
+ * empty (= 0), we know we've looked at all the AoI. The second is
+ * that the ACE interpretation rules don't allow a later ACE to undo
+ * something granted or denied by an earlier ACE.  Removing the
+ * discovered access or denial enforces this rule.  At the end of
+ * processing the ACEs, all AoI that were found to be denied are
+ * placed into the working_mode, giving the caller a mask of denied
+ * accesses.  Returns:
+ *	0		if all AoI granted
+ *	EACCESS 	if the denied mask is non-zero
+ *	other error	if abnormal failure (e.g., IO error)
+ *
+ * A secondary usage of the function is to determine if any of the
+ * AoI are granted.  If an ACE grants any access in
+ * the working_mode, we immediately short circuit out of the function.
+ * This mode is chosen by setting anyaccess to B_TRUE.  The
+ * working_mode is not a denied access mask upon exit if the function
+ * is used in this manner.
+ */
+static int
+zfs_zaccess_aces_check(znode_t *zp, uint32_t *working_mode,
+    boolean_t anyaccess, cred_t *cr)
+{
+	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
+	zfs_acl_t	*aclp;
+	zfs_acl_t	*daclp = NULL;
+	boolean_t	freeit = B_FALSE;
+	int		error;
+	boolean_t	dirscope;
+	uid_t		gowner;
+	uid_t		fowner;
+
+	zfs_fuid_map_ids(zp, cr, &fowner, &gowner);
+
+	/*
+	 * Under aclscope=directory owner@ and group@ grant and deny
+	 * nothing: who created an object does not change who may use it.
+	 */
+	dirscope = (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY);
+	if (dirscope && ZTOV(zp)->v_type != VDIR) {
+		if ((error = zfs_acl_dirscope(zp, &daclp, &freeit)) != 0)
+			return (error);
+	} else {
+		mutex_enter(&zp->z_acl_lock);
+	}
+
+	if (zp->z_zfsvfs->z_replay == B_FALSE)
+		ASSERT_VOP_LOCKED(ZTOV(zp), __func__);
+	if (daclp != NULL) {
+		aclp = daclp;
+	} else {
+		error = zfs_acl_node_read(zp, B_TRUE, &aclp, B_FALSE);
+		if (error != 0) {
+			mutex_exit(&zp->z_acl_lock);
+			return (error);
+		}
+		ASSERT3P(zp->z_acl_cached, !=, NULL);
+	}
+
+	error = zfs_zaccess_aces_walk(zp, aclp, ZTOV(zp)->v_type == VDIR,
+	    dirscope, fowner, gowner, working_mode, anyaccess, cr);
+	mutex_exit(&zp->z_acl_lock);
+	if (freeit)
+		zfs_acl_free(daclp);
+	return (error);
 }
 
 static int
@@ -2591,6 +2608,121 @@ zfs_zaccess_dirscope_status(znode_t *zp, boolean_t skipaclchk, cred_t *cr)
 }
 
 /*
+ * Under aclscope=directory, is cr the owner of the file zp, with
+ * add_file (AFS's insert right) from the ACL of its directory?  AFS lets
+ * such an owner past the checks on storing a status, and lets it take
+ * either lock, so that the creator of a file can finish making it:
+ * Check_PermissionRights() bypasses its protection checks for an owner
+ * with PRSFS_INSERT, and HandleLocking() grants a lock the same way
+ * (src/viced/afsfileprocs.c).  It does not reach the data: the cache
+ * manager asks for the read or the write right for those.  The
+ * privileges take no part here.  The directory's vnode is not locked,
+ * as in zfs_acl_dirscope().
+ */
+static boolean_t
+zfs_dirscope_owner_inserts(znode_t *zp, cred_t *cr)
+{
+	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
+	znode_t		*dzp;
+	zfs_acl_t	*aclp;
+	uid_t		downer, dgowner;
+	uint32_t	working_mode = ACE_ADD_FILE;
+	int		error;
+
+	if (zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY ||
+	    ZTOV(zp)->v_type == VDIR ||
+	    zfs_fuid_map_id(zfsvfs, zp->z_uid, cr, ZFS_OWNER) != crgetuid(cr))
+		return (B_FALSE);
+	if (zfs_acl_dirscope_parent(zp, &dzp) != 0)
+		return (B_FALSE);
+	zfs_fuid_map_ids(dzp, cr, &downer, &dgowner);
+	mutex_enter(&dzp->z_acl_lock);
+	error = zfs_acl_node_read_impl(dzp, &aclp, B_FALSE);
+	if (error == 0)
+		error = zfs_zaccess_aces_walk(dzp, aclp, B_TRUE, B_TRUE,
+		    downer, dgowner, &working_mode, B_FALSE, cr);
+	mutex_exit(&dzp->z_acl_lock);
+	vrele(ZTOV(dzp));
+	return (error == 0);
+}
+
+/*
+ * What the owner with insert holds on a file under aclscope=directory:
+ * its status, to fetch and to store, and execution.  Executing takes
+ * the read right otherwise (see zfs_zaccess()), which execread says was
+ * asked for only on execution's behalf.
+ */
+#define	ZFS_DIRSCOPE_OWNERINS	(ACE_READ_ATTRIBUTES | \
+	ACE_WRITE_ATTRIBUTES | ACE_EXECUTE | ACE_READ_ACL | ACE_SYNCHRONIZE)
+
+static int
+zfs_zaccess_dirscope_ownerins(znode_t *zp, uint32_t *working_mode,
+    boolean_t execread, int error, cred_t *cr)
+{
+	uint32_t	allowed = ZFS_DIRSCOPE_OWNERINS;
+
+	if (execread)
+		allowed |= ACE_READ_DATA;
+	if ((*working_mode & ~allowed) != 0 ||
+	    !zfs_dirscope_owner_inserts(zp, cr))
+		return (error);
+	*working_mode = 0;
+	return (0);
+}
+
+/*
+ * Under aclscope=directory, may cr set the set-user-ID or set-group-ID
+ * bit of zp?  AFS lets only system:administrators, and the owner with
+ * insert, whose store skips the check, and refuses others with EACCES
+ * (Check_PermissionRights(), src/viced/afsfileprocs.c).
+ */
+int
+zfs_zaccess_dirscope_setid(znode_t *zp, cred_t *cr)
+{
+	if (zfs_dirscope_owner_inserts(zp, cr) ||
+	    secpolicy_vnode_setdac(ZTOV(zp), cr, (uid_t)-1) == 0)
+		return (0);
+	return (SET_ERROR(EACCES));
+}
+
+/*
+ * Under aclscope=directory, may cr take a read lock (wrlock false) or a
+ * write lock on zp?  As AFS's HandleLocking() has it
+ * (src/viced/afsfileprocs.c, OpenAFS 1.4.5 and later): a read lock
+ * takes the lock right or the write right, a write lock the write
+ * right, and the owner with insert takes either.  The mode takes no
+ * part, as HandleLocking() does not look at it.  AFS's lock right k has
+ * no place in an ACE yet, so a read lock is judged by the write right
+ * alone.  What is refused here is left to the privilege checks.
+ *
+ * Called with zp's vnode unlocked.
+ */
+int
+zfs_zaccess_dirscope_lock(znode_t *zp, boolean_t wrlock, cred_t *cr)
+{
+	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
+	vnode_t		*vp = ZTOV(zp);
+	uint32_t	working_mode;
+	int		error;
+
+	(void) wrlock;
+	if (zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY ||
+	    vp->v_type == VDIR)
+		return (0);
+
+	vn_lock(vp, LK_SHARED | LK_RETRY);
+	working_mode = ACE_WRITE_DATA;
+	error = zfs_zaccess_aces_check(zp, &working_mode, B_FALSE, cr);
+	if (error != 0 && zfs_dirscope_owner_inserts(zp, cr))
+		error = 0;
+	VOP_UNLOCK(vp);
+	if (error == 0)
+		return (0);
+	return (secpolicy_vnode_access2(cr, vp, (uid_t)-1, 0,
+	    wrlock ? VWRITE : VREAD));
+}
+
+/*
  * The rights AFS gives the owner of a volume on every directory in it,
  * whatever the ACL says, under aclscope=directory: lookup, as
  * Check_PermissionRights() grants a fetch to VolumeOwner(), and
@@ -2675,6 +2807,7 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 	int		error;
 	int		is_attr;
 	boolean_t 	check_privs;
+	boolean_t	execread = B_FALSE;
 	znode_t		*xzp = NULL;
 	znode_t 	*check_zp = zp;
 	mode_t		needed_bits;
@@ -2723,12 +2856,24 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 	}
 
 	/*
-	 * Under aclscope=directory executing a file takes the read right
-	 * too; see zfs_zaccess_dirscope_mode().
+	 * Under aclscope=directory anything done to a file first takes its
+	 * status, which AFS gives to the read right, or to the owner with
+	 * insert (see zfs_dirscope_owner_inserts()): the cache manager
+	 * fetches the status before it reads, stores, removes or links, and
+	 * Check_PermissionRights() refuses CHK_FETCHSTATUS of a file to a
+	 * VanillaUser without either (src/viced/afsfileprocs.c).  The
+	 * directory gives read_attributes on a file only with the read
+	 * right.  Executing a file takes the read right too; see
+	 * zfs_zaccess_dirscope_mode().
 	 */
 	if (zp->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY &&
-	    ZTOV(zp)->v_type != VDIR && (mode & ACE_EXECUTE))
-		mode |= ACE_READ_DATA;
+	    ZTOV(zp)->v_type != VDIR && mode != 0) {
+		mode |= ACE_READ_ATTRIBUTES;
+		if ((mode & (ACE_EXECUTE | ACE_READ_DATA)) == ACE_EXECUTE) {
+			mode |= ACE_READ_DATA;
+			execread = B_TRUE;
+		}
+	}
 
 	owner = zfs_fuid_map_id(zp->z_zfsvfs, zp->z_uid, cr, ZFS_OWNER);
 
@@ -2767,6 +2912,9 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 	if (error != 0 && check_privs)
 		error = zfs_zaccess_dirscope_volowner(check_zp, &working_mode,
 		    error, cr);
+	if (error != 0 && check_privs)
+		error = zfs_zaccess_dirscope_ownerins(check_zp, &working_mode,
+		    execread, error, cr);
 	if (error == 0 && !skipaclchk)
 		error = zfs_zaccess_dirscope_mode(check_zp, mode,
 		    &working_mode, &check_privs);
@@ -2819,12 +2967,25 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 
 		if (error == 0 && (working_mode & ACE_WRITE_OWNER))
 			error = secpolicy_vnode_chown(check_vp, cr, owner);
-		if (error == 0 && (working_mode & ACE_WRITE_ACL))
+		/*
+		 * AFS refuses to store an ACL with EACCES
+		 * (Check_PermissionRights(), CHK_STOREACL).
+		 */
+		if (error == 0 && (working_mode & ACE_WRITE_ACL)) {
 			error = secpolicy_vnode_setdac(check_vp, cr, owner);
+			if (error != 0 && zp->z_zfsvfs->z_acl_scope ==
+			    ZFS_ACLSCOPE_DIRECTORY)
+				error = SET_ERROR(EACCES);
+		}
 
 		if (error == 0 && (working_mode &
-		    (ACE_DELETE|ACE_DELETE_CHILD)))
+		    (ACE_DELETE|ACE_DELETE_CHILD))) {
 			error = secpolicy_vnode_remove(check_vp, cr);
+			/* CheckWriteMode() refuses PRSFS_DELETE with EACCES. */
+			if (error != 0 && zp->z_zfsvfs->z_acl_scope ==
+			    ZFS_ACLSCOPE_DIRECTORY)
+				error = SET_ERROR(EACCES);
+		}
 
 		if (error == 0 && (working_mode & ACE_SYNCHRONIZE)) {
 			error = secpolicy_vnode_chown(check_vp, cr, owner);
@@ -2954,6 +3115,24 @@ zfs_zaccess_delete(znode_t *dzp, znode_t *zp, cred_t *cr)
 	if ((zp->z_pflags & (ZFS_IMMUTABLE | ZFS_NOUNLINK | ZFS_APPENDONLY)) ||
 	    (dzp->z_pflags & ZFS_APPENDONLY))
 		return (SET_ERROR(EPERM));
+
+	/*
+	 * Under aclscope=directory removing takes AFS's delete right on the
+	 * directory and nothing else (SAFSS_RemoveFile(), SAFSS_RemoveDir()
+	 * and SAFSS_Rename() ask CheckWriteMode() for PRSFS_DELETE,
+	 * src/viced/afsfileprocs.c), after the file's status; write and
+	 * execute on the directory, which the rows below accept, give AFS's
+	 * insert and lookup.
+	 */
+	if (dzp->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+		int error;
+
+		if (ZTOV(zp)->v_type != VDIR &&
+		    (error = zfs_zaccess(zp, ACE_READ_ATTRIBUTES, 0, B_FALSE,
+		    cr)) != 0)
+			return (error);
+		return (zfs_zaccess(dzp, ACE_DELETE_CHILD, 0, B_FALSE, cr));
+	}
 
 	/*
 	 * First row
