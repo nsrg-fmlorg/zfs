@@ -1386,6 +1386,12 @@ static xattr_handler_t zpl_xattr_acl_default_handler = {
  * id.
  */
 #define	NFS4ACL_FLAGS		0xff
+/*
+ * The AFS rights are bits of the access mask, so system.nfs4_acl and the
+ * NFSv4 ACL inode operations, which nfsd uses, give and take them with
+ * the rest; zfs_setacl() refuses them where aclscope is not directory.
+ */
+#define	NFS4ACL_PERMS		(ACE_ALL_PERMS | ACE_AFS_RIGHTS)
 #define	NFS4ACL_WHO_MAX		16
 
 #ifndef HAVE_IOPS_NFS4_ACL
@@ -1582,7 +1588,7 @@ nfs4acl_parse(const char *p, size_t size, ace_t *aces, uint32_t count)
 
 		if (aces[i].a_type > ACE_SYSTEM_ALARM_ACE_TYPE ||
 		    (aces[i].a_flags & ~NFS4ACL_FLAGS) != 0 ||
-		    (aces[i].a_access_mask & ~ACE_ALL_PERMS) != 0 ||
+		    (aces[i].a_access_mask & ~NFS4ACL_PERMS) != 0 ||
 		    len >= NFS4ACL_WHO_MAX)
 			return (-EINVAL);
 		pad = roundup(len, 4);
@@ -1740,7 +1746,7 @@ zpl_set_nfs4_acl(struct dentry *dentry, enum nfs4_acl_type type,
 		aces[i].a_who = -1;
 		if (ace->type > ACE_SYSTEM_ALARM_ACE_TYPE ||
 		    (ace->flag & ~NFS4ACL_FLAGS) != 0 ||
-		    (ace->access_mask & ~ACE_ALL_PERMS) != 0) {
+		    (ace->access_mask & ~NFS4ACL_PERMS) != 0) {
 			error = -EINVAL;
 			break;
 		}

@@ -434,7 +434,12 @@ zfs_inode_set_ops(zfsvfs_t *zfsvfs, struct inode *ip)
 	switch (ip->i_mode & S_IFMT) {
 	case S_IFREG:
 		ip->i_op = &zpl_inode_operations;
-		ip->i_fop = &zpl_file_operations;
+		/*
+		 * Chosen once per inode: a file cached before aclscope is
+		 * changed keeps the operations it was given until evicted.
+		 */
+		ip->i_fop = ZFS_ACLSCOPE_DIR(zfsvfs) ?
+		    &zpl_dirscope_file_operations : &zpl_file_operations;
 		ip->i_mapping->a_ops = &zpl_address_space_operations;
 		break;
 
