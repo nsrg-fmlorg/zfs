@@ -9,8 +9,8 @@ concurrency:
 
 jobs:
   # after: the branch.  before: the same tree with the Linux module and
-  # headers taken from the commit before "Linux: add aclscope=directory",
-  # to show the tests failing without it.
+  # headers taken from the commit before "Linux: keep the AFS rights",
+  # to show their tests failing without it.
   local:
     name: local-${{ matrix.what }}
     runs-on: ubuntu-24.04
@@ -35,7 +35,7 @@ jobs:
       - name: Take the Linux side from before
         if: matrix.what == 'before'
         run: |
-          B=$(git log --format=%H -1 --grep='^Linux: add aclscope=directory')
+          B=$(git log --format=%H -1 --grep='^Linux: keep the AFS rights')
           git checkout $B~1 -- module/os/linux include/os/linux
           git status --short
       - name: Build
@@ -46,6 +46,30 @@ jobs:
           ./configure --enable-debug --with-config=all > configure.log
           make -s -j$(nproc) 2>&1 | tee build.log
           ! grep -E 'os/linux/zfs/.*\.c:.*(warning|error):' build.log
+      - name: W=1
+        if: matrix.what == 'after'
+        run: |
+          # New warnings at W=1 in the files the AFS rights touched:
+          # build them at W=1 as they were before and as they are.
+          B=$(git log --format=%H -1 --grep='^Linux: keep the AFS rights')
+          F=$(git diff --name-only $B~1 $B -- module include)
+          C=$(echo "$F" | grep '\.c$')
+          pat=$(echo $F | sed 's/ /|/g')
+          w1() {
+            touch $C
+            make -C module W=1 -j$(nproc) 2>&1 |
+              grep -E "($pat):[0-9]+:[0-9]+: warning" |
+              sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u
+          }
+          git checkout $B~1 -- $F
+          w1 > w1-before.txt
+          git checkout HEAD -- $F
+          w1 > w1-after.txt
+          make -C module -j$(nproc) > /dev/null
+          echo "W=1 warnings in $(echo $F | wc -w) files: before $(wc -l < w1-before.txt), after $(wc -l < w1-after.txt)"
+          echo "== new at W=1:"
+          comm -13 w1-before.txt w1-after.txt | tee w1-new.txt
+          mkdir -p $RUNNER_TEMP/out && cp w1-*.txt $RUNNER_TEMP/out/
       - name: Style
         if: matrix.what == 'after'
         run: |
@@ -65,13 +89,19 @@ jobs:
           tail -25 $RUNNER_TEMP/out/zts.log
           (cd /var/tmp/test_results/current && tar -czf $RUNNER_TEMP/out/zts-results.tgz .) || true
           if [ ${{ matrix.what }} = after ]; then exit $rc; fi
-          # Without the Linux side the scope-dependent tests must fail.
+          # Without the Linux side of the AFS rights only their tests fail.
           L=$RUNNER_TEMP/out/zts.log
           res() { grep -F "/${1} (run as root)" $L | awk '{print $NF}'; }
-          for t in 001 002 003 004 005 007 008 009; do
+          bad=0
+          for t in 001 002 003 004 005 006 007 008 009; do
             echo "aclscope_$t before: $(res aclscope_${t}_pos)"
-            [ "$(res aclscope_${t}_pos)" = "[FAIL]" ] || exit 1
+            [ "$(res aclscope_${t}_pos)" = "[PASS]" ] || bad=1
           done
+          for t in 010 011; do
+            echo "aclscope_$t before: $(res aclscope_${t}_pos)"
+            [ "$(res aclscope_${t}_pos)" = "[FAIL]" ] || bad=1
+          done
+          exit $bad
       - name: NFS
         if: ${{ !cancelled() && matrix.what == 'after' && steps.zts.outcome != 'skipped' }}
         timeout-minutes: 15
