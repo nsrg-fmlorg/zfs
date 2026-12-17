@@ -39,13 +39,13 @@ log_must user_run $ZFS_ACL_STAFF1 "echo hello > $f"
 log_must user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $f)"
 log_must user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump off $f)"
 
-aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW s$FLAGOPEN \
+aclscope_dir $d $ZFS_ACL_STAFF1 x s$FLAGOPEN \
     $ZFS_ACL_STAFF2 x aAs$FLAGOPEN
 log_mustnot user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $f)"
 log_must user_run $ZFS_ACL_STAFF2 "$(aclscope_nodump on $f)"
 log_must aclscope_has_nodump $f
 
-aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW s$FLAGOPEN \
+aclscope_dir $d $ZFS_ACL_STAFF1 x s$FLAGOPEN \
     $ZFS_ACL_STAFF2 x s$FLAGOPEN
 log_mustnot user_run $ZFS_ACL_STAFF2 "$(aclscope_nodump off $f)"
 log_must eval "$(aclscope_nodump off $f)"
