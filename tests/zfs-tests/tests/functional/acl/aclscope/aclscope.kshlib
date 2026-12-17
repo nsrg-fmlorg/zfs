@@ -204,6 +204,73 @@ else
 	FLAGOPEN=
 fi
 
+AFSLOCK=$STF_SUITE/tests/functional/acl/aclscope/aclscope_lock.py
+NFS4ACL=$STF_SUITE/tests/functional/acl/aclscope/aclscope_nfs4acl.py
+
+#
+# aclscope_afscmd <path> <user> <perms+afs> <flags>
+#
+# Prints the command that puts an allow entry with AFS rights first in
+# the ACL of <path>.  nfs4_setfacl(1) has no letters for them, so on
+# Linux system.nfs4_acl is written directly.
+#
+function aclscope_afscmd
+{
+	typeset path=$1 user=$2 perms=$3 flags=$4
+
+	if is_linux; then
+		echo "python3 $NFS4ACL add $path $(id -u $user) $perms $flags"
+	else
+		echo "setfacl -a 0 user:$user:$perms:$flags:allow $path"
+	fi
+}
+
+function aclscope_add_afs
+{
+	log_must eval "$(aclscope_afscmd "$@")"
+}
+
+# The ACL of <path>, AFS rights included, in setfacl's short form
+function aclscope_showacl
+{
+	if is_linux; then
+		python3 $NFS4ACL show $1
+	else
+		getfacl -q $1
+	fi
+}
+
+#
+# aclscope_lock <user|root> <r|w> <fcntl|flock> <path>
+#
+# Opens <path> as the user and takes a read (r) or write (w) lock on it
+# without waiting.  Returns 0 with the lock taken, 1 when the lock is
+# refused, 2 when the open is.
+#
+function aclscope_lock
+{
+	typeset user=$1
+	shift
+
+	if [[ $user == root ]]; then
+		python3 $AFSLOCK "$@"
+	else
+		user_run $user python3 $AFSLOCK "$@"
+	fi
+}
+
+# aclscope_lock_is <0|1> <user|root> <r|w> <fcntl|flock> <path>
+function aclscope_lock_is
+{
+	typeset want=$1 rc
+	shift
+
+	aclscope_lock "$@"
+	rc=$?
+	((rc == want)) || log_fail "lock $* returned $rc, not $want"
+	log_note "lock $*: $rc"
+}
+
 # Read, write and stat as AFS rlidwk would allow
 DIRRW="rwxpDaRcs"
 FILERW="rwpdaARWcs"
