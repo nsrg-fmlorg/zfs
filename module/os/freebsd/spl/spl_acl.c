@@ -52,6 +52,17 @@ static const struct zfs2bsd perms[] = {{ACE_READ_DATA, ACL_READ_DATA},
 			{ACE_WRITE_ACL, ACL_WRITE_ACL},
 			{ACE_WRITE_OWNER, ACL_WRITE_OWNER},
 			{ACE_SYNCHRONIZE, ACL_SYNCHRONIZE},
+#ifdef ACL_AFS_BITS
+			{ACE_AFS_LOCK, ACL_AFS_LOCK},
+			{ACE_AFS_A, ACL_AFS_A},
+			{ACE_AFS_B, ACL_AFS_B},
+			{ACE_AFS_C, ACL_AFS_C},
+			{ACE_AFS_D, ACL_AFS_D},
+			{ACE_AFS_E, ACL_AFS_E},
+			{ACE_AFS_F, ACL_AFS_F},
+			{ACE_AFS_G, ACL_AFS_G},
+			{ACE_AFS_H, ACL_AFS_H},
+#endif
 			{0, 0}};
 
 static const struct zfs2bsd flags[] = {{ACE_FILE_INHERIT_ACE,

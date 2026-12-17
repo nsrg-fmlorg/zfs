@@ -203,6 +203,33 @@ typedef struct zfs_acl_ids {
 #define	ZFS_ACLSCOPE_FILE	0
 #define	ZFS_ACLSCOPE_DIRECTORY	1
 
+/*
+ * AFS rights with no NFSv4 counterpart, kept in the access mask of an
+ * ACE under aclscope=directory: k, the lock right, and A to H, the
+ * rights AFS leaves for a site to give meaning to (OpenAFS's
+ * PRSFS_LOCK and PRSFS_USR0 to PRSFS_USR7, src/afs/afs_prototypes.h
+ * and fs(1)'s setacl).  k decides locks, see zfs_zaccess_dirscope_lock();
+ * A to H are only stored, inherited and shown.
+ *
+ * The values are provisional.  NFSv4 has not assigned these bits.  They
+ * are among those draft-ietf-nfsv4-acls-update-06 leaves free: 0x800 to
+ * 0x8000, 0x04000000 and 0x08000000, which Windows reserves, and
+ * 0x10000000 and 0x20000000, which Windows uses only for the GENERIC_*
+ * rights (MS-DTYP 2.4.3) and expands into specific rights before an ACE
+ * is kept.  When NFSv4 assigns bits, these change here and nowhere else.
+ */
+#define	ACE_AFS_LOCK		0x00000800	/* k */
+#define	ACE_AFS_A		0x00001000
+#define	ACE_AFS_B		0x00002000
+#define	ACE_AFS_C		0x00004000
+#define	ACE_AFS_D		0x00008000
+#define	ACE_AFS_E		0x04000000
+#define	ACE_AFS_F		0x08000000
+#define	ACE_AFS_G		0x10000000
+#define	ACE_AFS_H		0x20000000
+#define	ACE_AFS_RIGHTS		(ACE_AFS_LOCK | ACE_AFS_A | ACE_AFS_B | \
+	ACE_AFS_C | ACE_AFS_D | ACE_AFS_E | ACE_AFS_F | ACE_AFS_G | ACE_AFS_H)
+
 struct znode;
 struct zfsvfs;
 

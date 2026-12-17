@@ -7051,6 +7051,38 @@ struct vop_setacl_args {
 };
 #endif
 
+/*
+ * acl_nfs4_check() takes no AFS rights.  Check the entries with them
+ * taken out, and leave it to zfs_setacl() whether they may be kept.
+ */
+static int
+zfs_acl_nfs4_check(struct acl *aclp, int is_directory)
+{
+#ifdef ACL_AFS_BITS
+	acl_perm_t	*afs = NULL;
+	size_t		afssz = aclp->acl_cnt * sizeof (acl_perm_t);
+	int		error, i;
+
+	for (i = 0; i < aclp->acl_cnt; i++) {
+		if ((aclp->acl_entry[i].ae_perm & ACL_AFS_BITS) == 0)
+			continue;
+		if (afs == NULL)
+			afs = kmem_zalloc(afssz, KM_SLEEP);
+		afs[i] = aclp->acl_entry[i].ae_perm & ACL_AFS_BITS;
+		aclp->acl_entry[i].ae_perm &= ~ACL_AFS_BITS;
+	}
+	error = acl_nfs4_check(aclp, is_directory);
+	if (afs != NULL) {
+		for (i = 0; i < aclp->acl_cnt; i++)
+			aclp->acl_entry[i].ae_perm |= afs[i];
+		kmem_free(afs, afssz);
+	}
+	return (error);
+#else
+	return (acl_nfs4_check(aclp, is_directory));
+#endif
+}
+
 static int
 zfs_freebsd_setacl(struct vop_setacl_args *ap)
 {
@@ -7077,7 +7109,7 @@ zfs_freebsd_setacl(struct vop_setacl_args *ap)
 	if (ap->a_aclp->acl_cnt * 2 + 6 > ACL_MAX_ENTRIES)
 		return (ENOSPC);
 
-	error = acl_nfs4_check(ap->a_aclp, ap->a_vp->v_type == VDIR);
+	error = zfs_acl_nfs4_check(ap->a_aclp, ap->a_vp->v_type == VDIR);
 	if (error != 0)
 		return (error);
 

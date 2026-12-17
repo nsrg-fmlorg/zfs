@@ -2181,6 +2181,27 @@ zfs_vsec_2_aclp(zfsvfs_t *zfsvfs, umode_t obj_type,
 }
 
 /*
+ * Does aclp give or deny any of the AFS rights?  They mean something
+ * only under aclscope=directory, and are refused elsewhere, as they
+ * were before they had a name.
+ */
+static boolean_t
+zfs_acl_has_afs_rights(zfs_acl_t *aclp)
+{
+	void		*acep = NULL;
+	uint64_t	who;
+	uint32_t	access_mask;
+	uint16_t	iflags, type;
+
+	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
+	    &iflags, &type))) {
+		if (access_mask & ACE_AFS_RIGHTS)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+/*
  * Set a file's ACL
  */
 int
@@ -2220,6 +2241,14 @@ zfs_setacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 	    &aclp);
 	if (error)
 		return (error);
+
+	if (zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY &&
+	    zfs_acl_has_afs_rights(aclp)) {
+		zfs_acl_free(aclp);
+		if (fuidp)
+			zfs_fuid_info_free(fuidp);
+		return (SET_ERROR(EINVAL));
+	}
 
 	/*
 	 * If ACL wide flags aren't being set then preserve any
@@ -2727,9 +2756,8 @@ zfs_zaccess_dirscope_setid(znode_t *zp, cred_t *cr)
  * (src/viced/afsfileprocs.c, OpenAFS 1.4.5 and later): a read lock
  * takes the lock right or the write right, a write lock the write
  * right, and the owner with insert takes either.  The mode takes no
- * part, as HandleLocking() does not look at it.  AFS's lock right k has
- * no place in an ACE yet, so a read lock is judged by the write right
- * alone.  What is refused here is left to the privilege checks.
+ * part, as HandleLocking() does not look at it.  k is ACE_AFS_LOCK.
+ * What is refused here is left to the privilege checks.
  *
  * Called with zp's vnode unlocked.
  */
@@ -2741,7 +2769,6 @@ zfs_zaccess_dirscope_lock(znode_t *zp, boolean_t wrlock, cred_t *cr)
 	uint32_t	working_mode;
 	int		error;
 
-	(void) wrlock;
 	if (zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY ||
 	    vp->v_type == VDIR)
 		return (0);
@@ -2749,6 +2776,11 @@ zfs_zaccess_dirscope_lock(znode_t *zp, boolean_t wrlock, cred_t *cr)
 	vn_lock(vp, LK_SHARED | LK_RETRY);
 	working_mode = ACE_WRITE_DATA;
 	error = zfs_zaccess_aces_check(zp, &working_mode, B_FALSE, cr);
+	if (error != 0 && !wrlock) {
+		working_mode = ACE_AFS_LOCK;
+		error = zfs_zaccess_aces_check(zp, &working_mode, B_FALSE,
+		    cr);
+	}
 	if (error != 0 && zfs_dirscope_owner_inserts(zp, cr))
 		error = 0;
 	VOP_UNLOCK(vp);
