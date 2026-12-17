@@ -1442,6 +1442,57 @@ const struct address_space_operations zpl_address_space_operations = {
 #endif
 };
 
+#if defined(HAVE_VFS_FOP_FLAGS) && defined(FOP_ASYNC_LOCK)
+static int
+zpl_lock_check(struct file *filp, boolean_t wrlock)
+{
+	cred_t *cr = CRED();
+	fstrans_cookie_t cookie;
+	int error;
+
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	error = -zfs_lock_check(file_inode(filp), wrlock, cr);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+	return (error);
+}
+
+/*
+ * What vfs_lock_file(), vfs_test_lock() and vfs_cancel_lock() do for a
+ * file system without ->lock, after zpl_lock_check().  A conflicting
+ * lock found by F_SETLK is not handed back, as no ->lock can.
+ */
+static int
+zpl_dirscope_lock(struct file *filp, int cmd, struct file_lock *fl)
+{
+	int error;
+
+	if (cmd == F_CANCELLK)
+		return (0);
+	if (cmd == F_GETLK) {
+		posix_test_lock(filp, fl);
+		return (0);
+	}
+	if (!lock_is_unlock(fl) &&
+	    (error = zpl_lock_check(filp, lock_is_write(fl))) != 0)
+		return (error);
+	return (posix_lock_file(filp, fl, NULL));
+}
+
+static int
+zpl_dirscope_flock(struct file *filp, int cmd, struct file_lock *fl)
+{
+	int error;
+
+	(void) cmd;
+	if (!lock_is_unlock(fl) &&
+	    (error = zpl_lock_check(filp, lock_is_write(fl))) != 0)
+		return (error);
+	return (locks_lock_file_wait(filp, fl));
+}
+#endif
+
 const struct file_operations zpl_file_operations = {
 	.open		= zpl_open,
 	.release	= zpl_release,
@@ -1489,6 +1540,27 @@ const struct file_operations zpl_file_operations = {
 	.compat_ioctl	= zpl_compat_ioctl,
 #endif
 };
+
+/*
+ * The operations of a file under aclscope=directory, where a lock is
+ * judged by the rights AFS asks for one: zpl_file_operations, with
+ * ->lock and ->flock.  They are kept apart so that no other file system
+ * has a ->lock, which nfsd and lockd look at.  FOP_ASYNC_LOCK says that
+ * posix_lock_file() does the waiting, as it does without ->lock.
+ * Kernels before FOP_ASYNC_LOCK do not judge locks.
+ */
+struct file_operations zpl_dirscope_file_operations;
+
+void
+zpl_dirscope_fops_init(void)
+{
+	zpl_dirscope_file_operations = zpl_file_operations;
+#if defined(HAVE_VFS_FOP_FLAGS) && defined(FOP_ASYNC_LOCK)
+	zpl_dirscope_file_operations.lock = zpl_dirscope_lock;
+	zpl_dirscope_file_operations.flock = zpl_dirscope_flock;
+	zpl_dirscope_file_operations.fop_flags |= FOP_ASYNC_LOCK;
+#endif
+}
 
 const struct file_operations zpl_dir_file_operations = {
 	.llseek		= generic_file_llseek,

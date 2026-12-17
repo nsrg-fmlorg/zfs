@@ -2207,6 +2207,7 @@ void
 zfs_init(void)
 {
 	zfs_znode_init();
+	zpl_dirscope_fops_init();
 	dmu_objset_register_type(DMU_OST_ZFS, zpl_get_file_info);
 	register_filesystem(&zpl_fs_type);
 }

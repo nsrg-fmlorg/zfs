@@ -216,6 +216,25 @@ zfs_open(struct inode *ip, int mode, int flag, cred_t *cr)
 	return (0);
 }
 
+/*
+ * May cr take a read lock (wrlock false) or a write lock on ip?  Only
+ * aclscope=directory has anything to say; see
+ * zfs_zaccess_dirscope_lock().
+ */
+int
+zfs_lock_check(struct inode *ip, boolean_t wrlock, cred_t *cr)
+{
+	znode_t		*zp = ITOZ(ip);
+	zfsvfs_t	*zfsvfs = ITOZSB(ip);
+	int		error;
+
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	error = zfs_zaccess_dirscope_lock(zp, wrlock, cr);
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
+
 int
 zfs_close(struct inode *ip, int flag, cred_t *cr)
 {

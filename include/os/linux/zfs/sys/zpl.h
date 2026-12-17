@@ -50,6 +50,8 @@ extern const struct inode_operations zpl_special_inode_operations;
 /* zpl_file.c */
 extern const struct address_space_operations zpl_address_space_operations;
 extern const struct file_operations zpl_file_operations;
+extern struct file_operations zpl_dirscope_file_operations;
+extern void zpl_dirscope_fops_init(void);
 extern const struct file_operations zpl_dir_file_operations;
 
 /* zpl_super.c */
