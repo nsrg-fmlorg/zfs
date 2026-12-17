@@ -207,5 +207,42 @@ for v in "vers=3 $B/tank/afs" "vers=4.2 /afs"; do
 		ov $1 5003 $how		# not the owner
 	done
 done
+echo "== the AFS rights over NFSv4"
+A=$Z/tests/zfs-tests/tests/functional/acl/aclscope
+k=$S/k
+mkdir $k; chmod 0700 $k
+nfs4_setfacl -s A::OWNER@:rwaDdxtTnNcCoy $k
+nfs4_setfacl -a A:d:5002:xtncy $k
+nfs4_setfacl -a A:d:5003:xtncy $k
+nfs4_setfacl -a A:fdi:5003:rtncy $k
+python3 $A/aclscope_nfs4acl.py add $k 5002 raRcs+kABCDEFGH fdi
+python3 $A/aclscope_nfs4acl.py show $k
+echo hello > $k/f; chown 5001:5000 $k/f; chmod 0600 $k/f
+python3 $A/aclscope_nfs4acl.py show $k/f
+for u in 5002 5003; do
+	as $u python3 $A/aclscope_lock.py r fcntl $k/f
+	echo "server uid $u read lock rc=$?"
+done
+mnt vers=4.2 /afs
+seen=0
+for p in $M/k $M/k/f; do
+	ms=$(python3 $A/aclscope_nfs4acl.py mask $p 2>&1)
+	echo "$p: $ms"
+	for m in $ms; do
+		case $m in 0x*) (( m & 0x3c00f800 )) && seen=1 ;; esac
+	done
+done
+[ $seen = 0 ] && echo "PASS: no AFS right reached the client" ||
+    echo "FAIL: an AFS right reached the client"
+python3 $A/aclscope_nfs4acl.py add $M/k 5003 r+k fdi
+echo "client setattr with k rc=$?"
+python3 $A/aclscope_nfs4acl.py show $k | grep 5003
+for u in 5002 5003; do
+	for how in fcntl flock; do
+		as $u python3 $A/aclscope_lock.py r $how $M/k/f
+		echo "client uid $u read lock $how rc=$?"
+	done
+done
+
 umount $M
 echo "PASS: nfs done"
