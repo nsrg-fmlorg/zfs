@@ -2138,6 +2138,27 @@ zfs_vsec_2_aclp(zfsvfs_t *zfsvfs, umode_t obj_type,
 }
 
 /*
+ * Does aclp give or deny any of the AFS rights?  They mean something
+ * only under aclscope=directory, and are refused elsewhere, as they
+ * were before they had a name.
+ */
+static boolean_t
+zfs_acl_has_afs_rights(zfs_acl_t *aclp)
+{
+	void		*acep = NULL;
+	uint64_t	who;
+	uint32_t	access_mask;
+	uint16_t	iflags, type;
+
+	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
+	    &iflags, &type))) {
+		if (access_mask & ACE_AFS_RIGHTS)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+/*
  * Set a file's ACL
  */
 int
@@ -2177,6 +2198,14 @@ zfs_setacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 	    &aclp);
 	if (error)
 		return (error);
+
+	if (zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY &&
+	    zfs_acl_has_afs_rights(aclp)) {
+		zfs_acl_free(aclp);
+		if (fuidp)
+			zfs_fuid_info_free(fuidp);
+		return (SET_ERROR(EINVAL));
+	}
 
 	/*
 	 * If ACL wide flags aren't being set then preserve any
@@ -2588,6 +2617,59 @@ zfs_zaccess_dirscope_status(znode_t *zp, boolean_t skipaclchk, cred_t *cr)
 	    (error = zfs_zaccess(zp, ACE_ADD_FILE, 0, skipaclchk, cr)) == 0)
 		return (0);
 	return (zfs_zaccess(zp, ACE_ADD_SUBDIRECTORY, 0, skipaclchk, cr));
+}
+
+/*
+ * Under aclscope=directory, may cr take a read lock (wrlock false) or a
+ * write lock on zp?  As AFS's HandleLocking() has it
+ * (src/viced/afsfileprocs.c, OpenAFS 1.4.5 and later): a read lock
+ * takes the lock right or the write right, a write lock the write
+ * right, and the owner of a file takes either with the insert right on
+ * its directory.  The rights come from the ACL that decides for zp; the
+ * mode takes no part, as HandleLocking() does not look at it.  What is
+ * refused here is left to the privilege checks.  Other scopes, and
+ * directories, are not judged here.
+ *
+ * Called with zp's vnode unlocked; each vnode is locked in turn, and
+ * never two together.
+ */
+int
+zfs_zaccess_dirscope_lock(znode_t *zp, boolean_t wrlock, cred_t *cr)
+{
+	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
+	vnode_t		*vp = ZTOV(zp);
+	znode_t		*dzp;
+	uint32_t	working_mode;
+	int		error;
+
+	if (zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY ||
+	    vp->v_type == VDIR)
+		return (0);
+
+	vn_lock(vp, LK_SHARED | LK_RETRY);
+	working_mode = ACE_WRITE_DATA;
+	error = zfs_zaccess_aces_check(zp, &working_mode, B_FALSE, cr);
+	if (error != 0 && !wrlock) {
+		working_mode = ACE_AFS_LOCK;
+		error = zfs_zaccess_aces_check(zp, &working_mode, B_FALSE,
+		    cr);
+	}
+	VOP_UNLOCK(vp);
+	if (error == 0)
+		return (0);
+
+	if (zfs_fuid_map_id(zfsvfs, zp->z_uid, cr, ZFS_OWNER) ==
+	    crgetuid(cr) && zfs_acl_dirscope_parent(zp, &dzp) == 0) {
+		vn_lock(ZTOV(dzp), LK_SHARED | LK_RETRY);
+		error = zfs_zaccess(dzp, ACE_ADD_FILE, 0, B_FALSE, cr);
+		VOP_UNLOCK(ZTOV(dzp));
+		vrele(ZTOV(dzp));
+		if (error == 0)
+			return (0);
+	}
+
+	return (secpolicy_vnode_access2(cr, vp, (uid_t)-1, 0,
+	    wrlock ? VWRITE : VREAD));
 }
 
 /*

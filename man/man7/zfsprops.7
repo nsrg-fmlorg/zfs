@@ -762,6 +762,35 @@ entries grant and deny nothing, and only a privileged user may set the
 set user ID or set group ID bits or change the owner or the group.
 The owner of the file system's root directory may look up and change the
 ACL of every directory in it, as the owner of an AFS volume may.
+An ACL entry may also carry the AFS rights that NFSv4 has no bits for:
+the lock right
+.Sy k ,
+and
+.Sy A
+to
+.Sy H ,
+which AFS leaves to a site to give meaning to.
+A read lock, by
+.Xr fcntl 2
+or
+.Xr flock 2 ,
+needs
+.Sy k
+or
+.Sy write_data
+from the directory, a write lock
+.Sy write_data ,
+and the owner of a file may take either with
+.Sy add_file
+on its directory, as in AFS.
+.Sy A
+to
+.Sy H
+are kept, inherited and shown, and decide nothing.
+The NFS server does not send these rights, and a file system with
+.Sy aclscope Ns = Ns Sy file
+refuses them.
+Their bits are provisional until NFSv4 assigns some.
 .Fx Ns 's
 .Xr nfsd 8
 does not recall the delegations of the files in a directory when the

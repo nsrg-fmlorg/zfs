@@ -4867,6 +4867,50 @@ zfs_freebsd_close(struct vop_close_args *ap)
 	return (zfs_close(ap->a_vp, ap->a_fflag, 1, 0, ap->a_cred));
 }
 
+/*
+ * Under aclscope=directory a lock is judged by the rights AFS asks for
+ * one; see zfs_zaccess_dirscope_lock().  The lock itself is the
+ * default's.  VOP_ADVLOCK() carries no credential: the caller is the
+ * thread taking the lock, as kern_fcntl() and kern_flock() call it.
+ */
+static int
+zfs_advlock_dirscope(vnode_t *vp, int op, struct flock *fl)
+{
+	znode_t		*zp = VTOZ(vp);
+	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
+	int		error;
+
+	if (op != F_SETLK || fl->l_type == F_UNLCK ||
+	    zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY)
+		return (0);
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	error = zfs_zaccess_dirscope_lock(zp, fl->l_type == F_WRLCK,
+	    curthread->td_ucred);
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
+
+static int
+zfs_freebsd_advlock(struct vop_advlock_args *ap)
+{
+	int error;
+
+	if ((error = zfs_advlock_dirscope(ap->a_vp, ap->a_op, ap->a_fl)) != 0)
+		return (error);
+	return (vop_stdadvlock(ap));
+}
+
+static int
+zfs_freebsd_advlockasync(struct vop_advlockasync_args *ap)
+{
+	int error;
+
+	if ((error = zfs_advlock_dirscope(ap->a_vp, ap->a_op, ap->a_fl)) != 0)
+		return (error);
+	return (vop_stdadvlockasync(ap));
+}
+
 #ifndef _SYS_SYSPROTO_H_
 struct vop_ioctl_args {
 	struct vnode *a_vp;
@@ -6907,6 +6951,38 @@ struct vop_setacl_args {
 };
 #endif
 
+/*
+ * acl_nfs4_check() takes no AFS rights.  Check the entries with them
+ * taken out, and leave it to zfs_setacl() whether they may be kept.
+ */
+static int
+zfs_acl_nfs4_check(struct acl *aclp, int is_directory)
+{
+#ifdef ACL_AFS_BITS
+	acl_perm_t	*afs = NULL;
+	size_t		afssz = aclp->acl_cnt * sizeof (acl_perm_t);
+	int		error, i;
+
+	for (i = 0; i < aclp->acl_cnt; i++) {
+		if ((aclp->acl_entry[i].ae_perm & ACL_AFS_BITS) == 0)
+			continue;
+		if (afs == NULL)
+			afs = kmem_zalloc(afssz, KM_SLEEP);
+		afs[i] = aclp->acl_entry[i].ae_perm & ACL_AFS_BITS;
+		aclp->acl_entry[i].ae_perm &= ~ACL_AFS_BITS;
+	}
+	error = acl_nfs4_check(aclp, is_directory);
+	if (afs != NULL) {
+		for (i = 0; i < aclp->acl_cnt; i++)
+			aclp->acl_entry[i].ae_perm |= afs[i];
+		kmem_free(afs, afssz);
+	}
+	return (error);
+#else
+	return (acl_nfs4_check(aclp, is_directory));
+#endif
+}
+
 static int
 zfs_freebsd_setacl(struct vop_setacl_args *ap)
 {
@@ -6933,7 +7009,7 @@ zfs_freebsd_setacl(struct vop_setacl_args *ap)
 	if (ap->a_aclp->acl_cnt * 2 + 6 > ACL_MAX_ENTRIES)
 		return (ENOSPC);
 
-	error = acl_nfs4_check(ap->a_aclp, ap->a_vp->v_type == VDIR);
+	error = zfs_acl_nfs4_check(ap->a_aclp, ap->a_vp->v_type == VDIR);
 	if (error != 0)
 		return (error);
 
@@ -7286,6 +7362,8 @@ struct vop_vector zfs_vnodeops = {
 	.vop_fsync =		zfs_freebsd_fsync,
 	.vop_open =		zfs_freebsd_open,
 	.vop_close =		zfs_freebsd_close,
+	.vop_advlock =		zfs_freebsd_advlock,
+	.vop_advlockasync =	zfs_freebsd_advlockasync,
 	.vop_rmdir =		zfs_freebsd_rmdir,
 	.vop_ioctl =		zfs_freebsd_ioctl,
 	.vop_link =		zfs_freebsd_link,
