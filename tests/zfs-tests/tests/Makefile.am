@@ -532,6 +532,7 @@ ZTS_SCRIPT_FILES = \
 	functional/acl/aclscope/aclscope_008_pos.ksh \
 	functional/acl/aclscope/aclscope_009_pos.ksh \
 	functional/acl/aclscope/aclscope_010_pos.ksh \
+	functional/acl/aclscope/aclscope_014_pos.ksh \
 	functional/acl/aclscope/cleanup.ksh \
 	functional/acl/aclscope/setup.ksh \
 	functional/acl/nfs4acl/cleanup.ksh \
