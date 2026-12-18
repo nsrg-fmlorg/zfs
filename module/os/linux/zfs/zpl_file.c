@@ -1025,18 +1025,32 @@ zpl_ioctl_getflags(struct file *filp, void __user *arg)
  * zfs_zaccess_dirscope_status().  The system flags stay with
  * CAP_LINUX_IMMUTABLE above.
  */
-static boolean_t
+static int
 zpl_may_setflags(struct inode *ip)
 {
-	if (ZFS_ACLSCOPE_DIR(ITOZSB(ip)))
-		return (zfs_zaccess_dirscope_status(ITOZ(ip), B_FALSE,
-		    CRED()) == 0);
-	return (zpl_inode_owner_or_capable(zfs_init_idmap, ip));
+	zfsvfs_t *zfsvfs = ITOZSB(ip);
+	znode_t *zp = ITOZ(ip);
+	int error;
+
+	if (!ZFS_ACLSCOPE_DIR(zfsvfs))
+		return (zpl_inode_owner_or_capable(zfs_init_idmap, ip) ?
+		    0 : -EACCES);
+
+	/*
+	 * The check reads the SAs of the file and of its directory, which
+	 * a rollback or receive can take away; zfs_enter() holds them.
+	 */
+	if ((error = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	error = -zfs_zaccess_dirscope_status(zp, B_FALSE, CRED());
+	zpl_exit(zfsvfs, FTAG);
+	return (error);
 }
 
 static int
 __zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 {
+	int error;
 	uint64_t zfs_flags = ITOZ(ip)->z_pflags;
 	xoptattr_t *xoap;
 
@@ -1052,8 +1066,8 @@ __zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 	    !capable(CAP_LINUX_IMMUTABLE))
 		return (-EPERM);
 
-	if (!zpl_may_setflags(ip))
-		return (-EACCES);
+	if ((error = zpl_may_setflags(ip)) != 0)
+		return (error);
 
 	xva_init(xva);
 	xoap = xva_getxoptattr(xva);
@@ -1083,6 +1097,7 @@ __zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 static int
 __zpl_ioctl_setxflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 {
+	int error;
 	uint64_t zfs_flags = ITOZ(ip)->z_pflags;
 	xoptattr_t *xoap;
 
@@ -1096,8 +1111,8 @@ __zpl_ioctl_setxflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 	    !capable(CAP_LINUX_IMMUTABLE))
 		return (-EPERM);
 
-	if (!zpl_inode_owner_or_capable(zfs_init_idmap, ip))
-		return (-EACCES);
+	if ((error = zpl_may_setflags(ip)) != 0)
+		return (error);
 
 	xva_init(xva);
 	xoap = xva_getxoptattr(xva);
@@ -1215,6 +1230,7 @@ zpl_ioctl_getdosflags(struct file *filp, void __user *arg)
 static int
 __zpl_ioctl_setdosflags(struct inode *ip, uint64_t ioctl_flags, xvattr_t *xva)
 {
+	int error;
 	uint64_t zfs_flags = ITOZ(ip)->z_pflags;
 	xoptattr_t *xoap;
 
@@ -1226,8 +1242,8 @@ __zpl_ioctl_setdosflags(struct inode *ip, uint64_t ioctl_flags, xvattr_t *xva)
 	    !capable(CAP_LINUX_IMMUTABLE))
 		return (-EPERM);
 
-	if (!zpl_may_setflags(ip))
-		return (-EACCES);
+	if ((error = zpl_may_setflags(ip)) != 0)
+		return (error);
 
 	xva_init(xva);
 	xoap = xva_getxoptattr(xva);

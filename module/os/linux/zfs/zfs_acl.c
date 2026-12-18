@@ -1419,6 +1419,14 @@ zfs_acl_chown_setattr(znode_t *zp)
 	ASSERT(MUTEX_HELD(&zp->z_lock));
 	ASSERT(MUTEX_HELD(&zp->z_acl_lock));
 
+	/*
+	 * Under aclscope=directory chmod leaves the ACL alone, so the mode
+	 * is not the ACL's to give back; computing it here undid the last
+	 * chmod.
+	 */
+	if (ZFS_ACLSCOPE_DIR(ZTOZSB(zp)))
+		return (0);
+
 	error = zfs_acl_node_read(zp, B_TRUE, &aclp, B_FALSE);
 	if (error == 0 && aclp->z_acl_count > 0)
 		zp->z_mode = ZTOI(zp)->i_mode =
@@ -2039,6 +2047,30 @@ zfs_acl_inherit(zfsvfs_t *zfsvfs, umode_t va_mode, zfs_acl_t *paclp,
 }
 
 /*
+ * Under aclscope=directory a new directory takes its parent's ACL as it
+ * is, as SAFSS_MakeDir() copies the parent's access list
+ * (src/viced/afsfileprocs.c); neither the mode nor aclinherit shapes it.
+ */
+static zfs_acl_t *
+zfs_acl_dirscope_copy(zfs_acl_t *paclp)
+{
+	zfs_acl_t	*aclp = zfs_acl_alloc(paclp->z_version);
+	zfs_acl_node_t	*pnode, *node;
+
+	for (pnode = list_head(&paclp->z_acl); pnode != NULL;
+	    pnode = list_next(&paclp->z_acl, pnode)) {
+		node = zfs_acl_node_alloc(pnode->z_size);
+		memcpy(node->z_acldata, pnode->z_acldata, pnode->z_size);
+		node->z_ace_count = pnode->z_ace_count;
+		list_insert_tail(&aclp->z_acl, node);
+		aclp->z_acl_count += pnode->z_ace_count;
+		aclp->z_acl_bytes += pnode->z_size;
+	}
+	aclp->z_hints = paclp->z_hints;
+	return (aclp);
+}
+
+/*
  * Create file system object initial permissions
  * including inheritable ACEs.
  * Also, create FUIDs for owner and group.
@@ -2136,6 +2168,17 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 		    zfs_i_user_ns(ZTOI(dzp))) != 0) {
 			acl_ids->z_mode &= ~S_ISGID;
 		}
+	}
+
+	if (acl_ids->z_aclp == NULL && S_ISDIR(vap->va_mode) &&
+	    !(flag & (IS_ROOT_NODE | IS_XATTR)) &&
+	    !(dzp->z_pflags & ZFS_XATTR) && ZFS_ACLSCOPE_DIR(zfsvfs)) {
+		zfs_acl_t *daclp;
+
+		mutex_enter(&dzp->z_acl_lock);
+		VERIFY0(zfs_acl_node_read(dzp, B_TRUE, &daclp, B_FALSE));
+		acl_ids->z_aclp = zfs_acl_dirscope_copy(daclp);
+		mutex_exit(&dzp->z_acl_lock);
 	}
 
 	if (acl_ids->z_aclp == NULL) {
@@ -3224,20 +3267,22 @@ zfs_zaccess_idmap(znode_t *zp, int mode, int flags, boolean_t skipaclchk,
 
 		if (error == 0 && (working_mode & ACE_WRITE_OWNER))
 			error = dirscope ?
-			    secpolicy_vnode_setdac_priv(cr, owner) :
+			    secpolicy_vnode_setdac_priv(cr, ZTOI(check_zp)) :
 			    secpolicy_vnode_chown(cr, owner);
 		if (error == 0 && (working_mode & ACE_WRITE_ACL))
 			error = dirscope ?
-			    secpolicy_vnode_setdac_priv(cr, owner) :
+			    secpolicy_vnode_setdac_priv(cr, ZTOI(check_zp)) :
 			    secpolicy_vnode_setdac(cr, owner);
 
 		if (error == 0 && (working_mode &
 		    (ACE_DELETE|ACE_DELETE_CHILD)))
-			error = secpolicy_vnode_remove(cr);
+			error = dirscope ?
+			    secpolicy_vnode_setdac_priv(cr, ZTOI(check_zp)) :
+			    secpolicy_vnode_remove(cr);
 
 		if (error == 0 && (working_mode & ACE_SYNCHRONIZE)) {
 			error = dirscope ?
-			    secpolicy_vnode_setdac_priv(cr, owner) :
+			    secpolicy_vnode_setdac_priv(cr, ZTOI(check_zp)) :
 			    secpolicy_vnode_chown(cr, owner);
 		}
 		if (error == 0) {
@@ -3414,6 +3459,17 @@ zfs_zaccess_delete(znode_t *dzp, znode_t *zp, cred_t *cr, const zidmap_t *idmap)
 
 	if (zp->z_pflags & (ZFS_IMMUTABLE | ZFS_NOUNLINK))
 		return (SET_ERROR(EPERM));
+
+	/*
+	 * Under aclscope=directory removing takes AFS's delete right on the
+	 * directory and nothing else (SAFSS_RemoveFile(), SAFSS_RemoveDir()
+	 * and SAFSS_Rename() ask CheckWriteMode() for PRSFS_DELETE,
+	 * src/viced/afsfileprocs.c); write and execute on the directory,
+	 * which the cases below accept, give AFS's insert and lookup.
+	 */
+	if (ZFS_ACLSCOPE_DIR(ZTOZSB(dzp)))
+		return (zfs_zaccess_idmap(dzp, ACE_DELETE_CHILD, 0, B_FALSE,
+		    cr, idmap));
 
 	/*
 	 * Case 1:
