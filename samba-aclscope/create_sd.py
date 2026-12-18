@@ -13,6 +13,9 @@ creds = credentials.Credentials()
 creds.guess(lp)
 creds.set_username(user)
 creds.set_password(pw)
+creds.set_kerberos_state(credentials.DONT_USE_KERBEROS)
+lp.set('client min protocol', 'SMB2')
+lp.set('client max protocol', 'SMB3')
 conn = libsmb.Conn("127.0.0.1", share, lp, creds)
 sd = security.descriptor.from_sddl(
     "D:(A;;FA;;;S-1-22-1-2001)(A;;FR;;;S-1-22-1-2002)",

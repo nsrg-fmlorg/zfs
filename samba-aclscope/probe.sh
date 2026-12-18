@@ -175,6 +175,7 @@ else
 	nfs4acl_xattr:encoding = nfs
 	nfs4acl_xattr:xattr_name = system.nfs4_acl
 	nfs4acl_xattr:nfs4_id_numeric = yes
+	nfs4acl_xattr:version = 40
 	nfs4acl_xattr:validate_mode = no"
 fi
 mkdir -p $OUT/smblog
