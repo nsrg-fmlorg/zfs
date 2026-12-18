@@ -3591,6 +3591,20 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	    (error = zfs_zaccess_rename(tdzp, tzp, sdzp, szp, cr)))
 		goto out;
 
+	/*
+	 * Under aclscope=directory a file is judged by the one directory
+	 * SA_ZPL_PARENT names, and a rename sets it to the target.  A file
+	 * with other names would take its other directories' names along,
+	 * so, as AFS (SAFSS_Rename(), src/viced/afsfileprocs.c), it cannot
+	 * move to another directory while it has more than one name.
+	 */
+	if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY && sdzp != tdzp &&
+	    ((ZTOV(szp)->v_type != VDIR && szp->z_links > 1) ||
+	    (exchange && ZTOV(tzp)->v_type != VDIR && tzp->z_links > 1))) {
+		error = SET_ERROR(EXDEV);
+		goto out;
+	}
+
 	if ((*svpp)->v_type == VDIR) {
 		/*
 		 * Avoid ".", "..", and aliases of "." for obvious reasons.

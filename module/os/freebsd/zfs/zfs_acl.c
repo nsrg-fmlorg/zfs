@@ -1817,6 +1817,30 @@ zfs_acl_inherit(zfsvfs_t *zfsvfs, vtype_t vtype, zfs_acl_t *paclp,
 }
 
 /*
+ * Under aclscope=directory a new directory takes its parent's ACL as it
+ * is, as SAFSS_MakeDir() copies the parent's access list
+ * (src/viced/afsfileprocs.c); neither the mode nor aclinherit shapes it.
+ */
+static zfs_acl_t *
+zfs_acl_dirscope_copy(zfs_acl_t *paclp)
+{
+	zfs_acl_t	*aclp = zfs_acl_alloc(paclp->z_version);
+	zfs_acl_node_t	*pnode, *node;
+
+	for (pnode = list_head(&paclp->z_acl); pnode != NULL;
+	    pnode = list_next(&paclp->z_acl, pnode)) {
+		node = zfs_acl_node_alloc(pnode->z_size);
+		memcpy(node->z_acldata, pnode->z_acldata, pnode->z_size);
+		node->z_ace_count = pnode->z_ace_count;
+		list_insert_tail(&aclp->z_acl, node);
+		aclp->z_acl_count += pnode->z_ace_count;
+		aclp->z_acl_bytes += pnode->z_size;
+	}
+	aclp->z_hints = paclp->z_hints;
+	return (aclp);
+}
+
+/*
  * Create file system object initial permissions
  * including inheritable ACEs.
  * Also, create FUIDs for owner and group.
@@ -1908,6 +1932,18 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 		if ((acl_ids->z_mode & S_ISGID) &&
 		    secpolicy_vnode_setids_setgids(ZTOV(dzp), cr, gid) != 0)
 			acl_ids->z_mode &= ~S_ISGID;
+	}
+
+	if (acl_ids->z_aclp == NULL && vap->va_type == VDIR &&
+	    !(flag & (IS_ROOT_NODE | IS_XATTR)) &&
+	    !(dzp->z_pflags & ZFS_XATTR) &&
+	    dzp->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+		zfs_acl_t *daclp;
+
+		mutex_enter(&dzp->z_acl_lock);
+		VERIFY0(zfs_acl_node_read(dzp, B_TRUE, &daclp, B_FALSE));
+		acl_ids->z_aclp = zfs_acl_dirscope_copy(daclp);
+		mutex_exit(&dzp->z_acl_lock);
 	}
 
 	if (acl_ids->z_aclp == NULL) {
@@ -2680,7 +2716,7 @@ int
 zfs_zaccess_dirscope_setid(znode_t *zp, cred_t *cr)
 {
 	if (zfs_dirscope_owner_inserts(zp, cr) ||
-	    secpolicy_vnode_setdac(ZTOV(zp), cr, (uid_t)-1) == 0)
+	    secpolicy_vnode_setdac_priv(ZTOV(zp), cr) == 0)
 		return (0);
 	return (SET_ERROR(EACCES));
 }
@@ -2808,6 +2844,7 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 	int		is_attr;
 	boolean_t 	check_privs;
 	boolean_t	execread = B_FALSE;
+	boolean_t	dirscope;
 	znode_t		*xzp = NULL;
 	znode_t 	*check_zp = zp;
 	mode_t		needed_bits;
@@ -2879,10 +2916,9 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 
 	/*
 	 * Under aclscope=directory the owner has no rights the ACL does not
-	 * give.  Hand the privilege checks below an owner no caller is.
+	 * give, so the checks below do not compare it with the caller.
 	 */
-	if (zp->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY)
-		owner = (uid_t)-1;
+	dirscope = (zp->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY);
 
 	/*
 	 * Map the bits required to the standard vnode flags VREAD|VWRITE|VEXEC
@@ -2895,7 +2931,7 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 
 	working_mode = mode;
 	if ((working_mode & (ACE_READ_ACL|ACE_READ_ATTRIBUTES)) &&
-	    owner == crgetuid(cr))
+	    !dirscope && owner == crgetuid(cr))
 		working_mode &= ~(ACE_READ_ACL|ACE_READ_ATTRIBUTES);
 
 	if (working_mode & (ACE_READ_DATA|ACE_READ_NAMED_ATTRS|
@@ -2950,7 +2986,7 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 		ASSERT3U(working_mode, !=, 0);
 
 		if ((working_mode & (ACE_READ_ACL|ACE_READ_ATTRIBUTES) &&
-		    owner == crgetuid(cr)))
+		    !dirscope && owner == crgetuid(cr)))
 			working_mode &= ~(ACE_READ_ACL|ACE_READ_ATTRIBUTES);
 
 		if (working_mode & (ACE_READ_DATA|ACE_READ_NAMED_ATTRS|
@@ -2972,7 +3008,9 @@ zfs_zaccess(znode_t *zp, int mode, int flags, boolean_t skipaclchk, cred_t *cr)
 		 * (Check_PermissionRights(), CHK_STOREACL).
 		 */
 		if (error == 0 && (working_mode & ACE_WRITE_ACL)) {
-			error = secpolicy_vnode_setdac(check_vp, cr, owner);
+			error = dirscope ?
+			    secpolicy_vnode_setdac_priv(check_vp, cr) :
+			    secpolicy_vnode_setdac(check_vp, cr, owner);
 			if (error != 0 && zp->z_zfsvfs->z_acl_scope ==
 			    ZFS_ACLSCOPE_DIRECTORY)
 				error = SET_ERROR(EACCES);
