@@ -1,0 +1,122 @@
+name: afs-bits-wg-linux
+
+on:
+  push:
+    branches: [afs-bits-wg-linux]
+
+concurrency:
+  group: afs-bits-wg-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The runner's kernel and nfsd, which have no NFSv4 ACL inode operations.
+  stock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr acl \
+            nfs-kernel-server nfs-common tcpdump tshark
+      - name: Build
+        run: |
+          git log -1 --format='%H %s'
+          ./autogen.sh > /dev/null
+          ./configure --enable-debug --with-config=all > configure.log
+          make -s -j$(nproc)
+      - name: Locks and a server that does not know the bits
+        timeout-minutes: 15
+        run: |
+          sudo ./scripts/zfs.sh
+          sudo bash .github/workflows/scripts/afs-wg-stock.sh $PWD $RUNNER_TEMP/out
+      - name: Wire
+        if: always()
+        run: |
+          sudo chmod -R a+rwX $RUNNER_TEMP/out
+          tshark -r $RUNNER_TEMP/out/stock.pcap -Y 'nfs.nfsstat4 != 0' \
+            -T fields -e frame.number -e nfs.opcode -e nfs.nfsstat4 | tee $RUNNER_TEMP/out/stock-wire.txt || true
+          tshark -r $RUNNER_TEMP/out/stock.pcap -Y 'nfs.acl' -V 2>/dev/null |
+            grep -E 'Opcode|access_mask|Status' > $RUNNER_TEMP/out/stock-acl.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stock
+          path: ${{ runner.temp }}/out
+
+  # A kernel with the NFSv4 ACL inode operations, so that nfsd carries the
+  # ZFS ACL; this branch's ZFS, and the one before it, which keeps the
+  # AFS bits out of nfsd.
+  vm:
+    if: ${{ !contains(github.event.head_commit.message, '[no-vm]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential bc bison flex \
+            autoconf automake libtool gawk dwarves qemu-system-x86 nfs-kernel-server acl attr rsync \
+            nfs4-acl-tools libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev \
+            libssl-dev libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev \
+            python3-cffi python3-setuptools python3-pip tcpdump tshark
+          sudo pip3 install --break-system-packages virtme-ng
+          sudo chmod 666 /dev/kvm
+      - name: Kernel
+        run: |
+          git clone -q --depth 1 -b afs-bits-wg-nfsd https://github.com/nsrg-fmlorg/linux.git $HOME/linux
+          cd $HOME/linux
+          git log -1 --format='%H %s'
+          vng --kconfig $(sed -e '/^#/d' -e '/^$/d' -e 's/^/--configitem /' .github/ci/kconfig) \
+            --configitem CONFIG_MODULES=y --configitem CONFIG_ZLIB_DEFLATE=y --configitem CONFIG_ZLIB_INFLATE=y \
+            --configitem CONFIG_KPROBES=y --configitem CONFIG_KPROBE_EVENTS=y --configitem CONFIG_FTRACE=y --configitem CONFIG_PACKET=y
+          make -s olddefconfig
+          grep -E 'KPROBE_EVENTS|CONFIG_FTRACE=|CONFIG_PACKET=' .config
+          make -s -j$(nproc) bzImage modules
+      - name: ZFS
+        run: |
+          git worktree add -q $HOME/before HEAD~2
+          for t in $PWD $HOME/before; do
+            (cd $t && git log -1 --format='%H %s' &&
+             ./autogen.sh > /dev/null &&
+             ./configure --enable-debug --with-config=all \
+               --with-linux=$HOME/linux --with-linux-obj=$HOME/linux > configure.log &&
+             grep -E 'HAVE_IOPS_NFS4_ACL|HAVE_VFS_FOP_FLAGS' zfs_config.h &&
+             make -s -j$(nproc)) || exit 1
+          done
+      - name: In the VM
+        timeout-minutes: 30
+        run: |
+          mkdir -p $RUNNER_TEMP/out $RUNNER_TEMP/save
+          chmod 777 $RUNNER_TEMP/save
+          cd $HOME/linux
+          for z in "$GITHUB_WORKSPACE after" "$HOME/before before"; do
+            set -- $z
+            vng --run . --user root --cpus 4 --memory 4G --rwdir /tmp --rwdir $RUNNER_TEMP/save \
+              --exec "bash $GITHUB_WORKSPACE/.github/workflows/scripts/afs-wg-vm.sh $1 $2 $RUNNER_TEMP/save" 2>&1 |
+              tee $RUNNER_TEMP/out/vm-$2.txt
+          done
+      - name: Wire
+        if: always()
+        run: |
+          for l in after before; do
+            p=$RUNNER_TEMP/save/vm-$l.pcap
+            [ -e $p ] || continue
+            sudo chmod -R a+rwX $RUNNER_TEMP/out
+            sudo cp $p $RUNNER_TEMP/out/ && sudo chmod a+r $RUNNER_TEMP/out/vm-$l.pcap
+            tshark -r $p -Y 'nfs.nfsstat4 != 0' -T fields -e frame.number -e nfs.opcode -e nfs.nfsstat4 |
+              tee $RUNNER_TEMP/out/vm-$l-wire.txt || true
+            tshark -r $p -Y 'nfs.acl' -V 2>/dev/null | grep -E 'Opcode|access_mask|Status' > $RUNNER_TEMP/out/vm-$l-acl.txt || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vm
+          path: ${{ runner.temp }}/out
