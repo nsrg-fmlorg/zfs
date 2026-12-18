@@ -19,11 +19,13 @@
 #
 # DESCRIPTION:
 #	On FreeBSD under aclscope=directory a credential with uid
-#	0xffffffff is not taken for the owner of every file.
+#	0xffffffff is not taken for the owner of every file, as the
+#	owner (uid_t)-1 that stands for no owner.
 #
 # STRATEGY:
 #	1. Give everyone@ lookup on a directory and nothing on its files.
-#	2. Read a file as uid 0xffffffff; expect EACCES.
+#	2. As uid 0xffffffff, read a file and set the directory's ACL;
+#	   expect both refused.
 #
 
 verify_runnable "global"
@@ -52,15 +54,21 @@ os.setgid(65534)
 if libc.setuid(ctypes.c_uint(0xffffffff)) != 0:
 	print("setuid", ctypes.get_errno())
 	sys.exit(0)
+res = []
 try:
 	with open(sys.argv[1]) as fp:
 		fp.read()
+	res.append("read")
 except OSError as e:
-	print("error", e.errno)
-	sys.exit(0)
-print("read")' $f)
+	res.append("noread")
+r = os.system("setfacl -a 0 everyone@:full_set::allow " + sys.argv[2])
+res.append("setacl" if r == 0 else "nosetacl")
+print(" ".join(res))' $f $d)
 log_note "uid 0xffffffff: $out"
 [[ $out == setuid* ]] && log_unsupported "setuid(0xffffffff) refused: $out"
-[[ $out == read ]] && log_fail "uid 0xffffffff read a file it has no right to"
+[[ $out == *" read"* || $out == read* ]] && \
+    log_fail "uid 0xffffffff read a file it has no right to"
+[[ $out == *" setacl"* ]] && \
+    log_fail "uid 0xffffffff changed the ACL of a directory it does not own"
 
 log_pass "aclscope=directory: uid 0xffffffff owns nothing"
