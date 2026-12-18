@@ -2182,8 +2182,11 @@ zfs_vsec_2_aclp(zfsvfs_t *zfsvfs, umode_t obj_type,
 
 /*
  * Does aclp give or deny any of the AFS rights?  They mean something
- * only under aclscope=directory, and are refused elsewhere, as they
- * were before they had a name.
+ * only under aclscope=directory, and are refused elsewhere.  The refusal
+ * is EOPNOTSUPP rather than EINVAL: an NFSv4 server passes it on as
+ * NFS4ERR_ATTRNOTSUPP, which is what RFC 8881 6.2.1.2 asks for when an
+ * ACE cannot be stored, and which RFC 8178 4.4.3 reads as "the bit is
+ * known but not supported here"; NFS4ERR_INVAL would say it is unknown.
  */
 static boolean_t
 zfs_acl_has_afs_rights(zfs_acl_t *aclp)
@@ -2247,7 +2250,7 @@ zfs_setacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 		zfs_acl_free(aclp);
 		if (fuidp)
 			zfs_fuid_info_free(fuidp);
-		return (SET_ERROR(EINVAL));
+		return (SET_ERROR(EOPNOTSUPP));
 	}
 
 	/*
