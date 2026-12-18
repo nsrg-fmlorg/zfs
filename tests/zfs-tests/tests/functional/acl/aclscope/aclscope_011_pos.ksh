@@ -56,12 +56,12 @@ log_must ln $d/f $d/g
 
 out=$(rename_errno $d/g $e/g)
 log_note "rename $d/g $e/g: $out"
-[[ $out == EXDEV ]] || log_fail "a linked file moved to another directory"
+[[ $out == EXDEV ]] || aclscope_soft_fail "a linked file moved to another directory"
 out=$(rename_errno $d/g $d/h)
-[[ $out == OK ]] || log_fail "rename within the directory: $out"
-log_must rm $d/h
+[[ $out == OK ]] || aclscope_soft_fail "rename within the directory: $out"
+log_must rm -f $d/h $e/g
 out=$(rename_errno $d/f $e/f)
-[[ $out == OK ]] || log_fail "rename of a file with one name: $out"
+[[ $out == OK ]] || aclscope_soft_fail "rename of a file with one name: $out"
 
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW $FILERW $ZFS_ACL_STAFF2 x $FILER
 log_must mkdir -m 0777 $d/sub
@@ -70,12 +70,13 @@ sacl=$(aclscope_getacl $d/sub | grep -v '^#')
 log_note "parent: $pacl"
 log_note "new: $sacl"
 [[ "$pacl" == "$sacl" ]] || \
-    log_fail "the new directory's ACL is not its parent's"
+    aclscope_soft_fail "the new directory's ACL is not its parent's"
 
 f=$e/f
 log_must chmod 0604 $f
 log_must chown $ZFS_ACL_STAFF1 $f
 mode=$(aclscope_stat mode $f)
-[[ $mode == 604 ]] || log_fail "chown changed the mode to $mode"
+[[ $mode == 604 ]] || aclscope_soft_fail "chown changed the mode to $mode"
 
+aclscope_soft_done
 log_pass "aclscope=directory: rename of linked files, mkdir, chown"

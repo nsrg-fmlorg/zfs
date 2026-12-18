@@ -59,10 +59,10 @@ log_must chmod 0644 $f
 
 # The times are a status: "now" needs the write right as well.
 aclscope_dir $d $ZFS_ACL_STAFF2 x $FILER
-log_mustnot user_run $ZFS_ACL_STAFF2 touch -m $f
-log_mustnot user_run $ZFS_ACL_STAFF2 touch -a $f
-log_mustnot user_run $ZFS_ACL_STAFF2 touch $f
-log_mustnot user_run $ZFS_ACL_STAFF2 touch -d @0 $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF2 touch -m $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF2 touch -a $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF2 touch $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF2 touch -d @0 $f
 aclscope_dir $d $ZFS_ACL_STAFF2 x $FILERW
 log_must user_run $ZFS_ACL_STAFF2 touch -m $f
 log_must user_run $ZFS_ACL_STAFF2 touch -d @0 $f
@@ -74,11 +74,16 @@ restrict=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns \
     log_must sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
 aclscope_dir $d $ZFS_ACL_STAFF1 x c
 log_must user_run $ZFS_ACL_STAFF1 unshare -U -r true
-log_mustnot user_run $ZFS_ACL_STAFF1 cat $f
-log_mustnot user_run $ZFS_ACL_STAFF1 unshare -U -r cat $f
-log_mustnot user_run $ZFS_ACL_STAFF1 unshare -U -r chmod 0600 $f
-log_mustnot user_run $ZFS_ACL_STAFF1 unshare -U -r rm $f
-log_must test -f $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF1 cat $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF1 unshare -U -r cat $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF1 unshare -U -r chmod 0600 $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF1 unshare -U -r rm $f
+if [[ ! -f $f ]]; then
+	aclscope_soft_fail "the owner removed $f in its own namespace"
+	log_must eval "echo one > $f"
+	log_must chown $ZFS_ACL_STAFF1 $f
+	log_must chmod 0644 $f
+fi
 
 # FS_IOC_FSSETXATTR sets the flags under the same rule as chattr: the
 # owner with read but without write may not.
@@ -98,9 +103,9 @@ except OSError as e:
 print("set")
 PY
 log_must chmod 0644 $xattrpy
-log_mustnot user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $f)"
-log_mustnot user_run $ZFS_ACL_STAFF1 python3 $xattrpy $f
-log_mustnot aclscope_has_nodump $f
+aclscope_mustnot user_run $ZFS_ACL_STAFF1 "$(aclscope_nodump on $f)"
+aclscope_mustnot user_run $ZFS_ACL_STAFF1 python3 $xattrpy $f
+aclscope_mustnot aclscope_has_nodump $f
 rm -f $xattrpy
 
 # A file a rollback removed, still open: setting its flags fails, and
@@ -119,7 +124,7 @@ except OSError as e:
 	sys.exit(0)
 print("set")' $d/new $TESTPOOL/$TESTFS@aclscope)
 log_note "flags on a rolled-back file: $out"
-[[ $out == error* ]] || log_fail "flags set on a file a rollback removed"
+[[ $out == error* ]] || aclscope_soft_fail "flags set on a file a rollback removed"
 log_must destroy_snapshot $TESTPOOL/$TESTFS@aclscope
 
 # An ACL entry whose type or flags need more than 16 bits is refused,
@@ -138,12 +143,13 @@ except OSError as e:
 print("OK")' "$@"
 }
 out=$(setacl_raw $d 0 0)
-[[ $out == OK ]] || log_fail "a plain entry is refused: $out"
+[[ $out == OK ]] || aclscope_soft_fail "a plain entry is refused: $out"
 out=$(setacl_raw $d 0x10000 0)
 log_note "type 0x10000: $out"
-[[ $out == OK ]] && log_fail "an entry of type 0x10000 is taken as type 0"
+[[ $out == OK ]] && aclscope_soft_fail "an entry of type 0x10000 is taken as type 0"
 out=$(setacl_raw $d 0 0x10000)
 log_note "flags 0x10000: $out"
-[[ $out == OK ]] && log_fail "an entry with flags 0x10000 is taken as 0"
+[[ $out == OK ]] && aclscope_soft_fail "an entry with flags 0x10000 is taken as 0"
 
+aclscope_soft_done
 log_pass "aclscope=directory on Linux: times, user namespaces, rollback"

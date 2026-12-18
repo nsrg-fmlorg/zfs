@@ -238,3 +238,24 @@ fi
 DIRRW="rwxpDaRcs"
 FILERW="rwpdaARWcs"
 FILER="raRcs"
+
+#
+# Checks that go on after a failure, so that one run shows every case
+# that fails; aclscope_soft_done fails the test at the end if any did.
+#
+function aclscope_soft_fail
+{
+	log_note "FAILED: $*"
+	ACLSCOPE_FAILED=1
+}
+
+function aclscope_mustnot
+{
+	"$@" && aclscope_soft_fail "$* unexpectedly succeeded"
+	return 0
+}
+
+function aclscope_soft_done
+{
+	[[ -z $ACLSCOPE_FAILED ]] || log_fail "some checks failed; see FAILED above"
+}

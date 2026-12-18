@@ -67,8 +67,9 @@ print(" ".join(res))' $f $d)
 log_note "uid 0xffffffff: $out"
 [[ $out == setuid* ]] && log_unsupported "setuid(0xffffffff) refused: $out"
 [[ $out == *" read"* || $out == read* ]] && \
-    log_fail "uid 0xffffffff read a file it has no right to"
+    aclscope_soft_fail "uid 0xffffffff read a file it has no right to"
 [[ $out == *" setacl"* ]] && \
-    log_fail "uid 0xffffffff changed the ACL of a directory it does not own"
+    aclscope_soft_fail "uid 0xffffffff changed the ACL of a directory it does not own"
 
+aclscope_soft_done
 log_pass "aclscope=directory: uid 0xffffffff owns nothing"
