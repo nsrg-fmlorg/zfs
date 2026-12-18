@@ -113,9 +113,6 @@ else
 	done
 	usermod -aG grp bob
 fi
-for u in alice bob carol; do
-	printf '%s\n%s\n' $PW $PW | smbpasswd -a -s $u >/dev/null
-done
 
 #
 # Pool and datasets.  tank/s is aclscope=directory from the start;
@@ -213,7 +210,12 @@ cat > $CONF <<EOF
 	read only = no
 	$VFS
 EOF
-smbd -D
+# The passwords after smb.conf: without one smbpasswd has nowhere to
+# write on FreeBSD, and every logon fails.
+for u in alice bob carol; do
+	printf '%s\n%s\n' $PW $PW | smbpasswd -c $CONF -a -s $u >> $P 2>&1
+done
+smbd -D -s $CONF
 sleep 3
 say "# smb.conf"; sed 's/^/    /' $CONF >> $P
 
