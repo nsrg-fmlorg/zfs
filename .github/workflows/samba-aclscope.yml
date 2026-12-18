@@ -1,0 +1,70 @@
+name: samba-aclscope
+
+# Share a dataset with aclscope=directory through Samba and compare
+# what smbd lets a user do with what ZFS lets the same user do.
+
+on:
+  push:
+    branches: ['samba-aclscope*']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZFS_REF: 5fb1921a6cde6b5c97298ea97b986a0800bafcbe
+
+jobs:
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: nz }
+      - uses: actions/checkout@v4
+        with:
+          repository: zakinko/zfs
+          ref: ${{ env.ZFS_REF }}
+          path: zfs
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+          run: |
+            cd $GITHUB_WORKSPACE/zfs
+            sh $GITHUB_WORKSPACE/nz/samba-aclscope/freebsd.sh $GITHUB_WORKSPACE/nz/samba-aclscope
+      - name: Fetch
+        if: always()
+        run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: freebsd, path: out }
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: nz }
+      - uses: actions/checkout@v4
+        with:
+          repository: zakinko/zfs
+          ref: ${{ env.ZFS_REF }}
+          path: zfs
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr \
+            samba smbclient samba-vfs-modules python3-samba >/dev/null
+      - name: Build and probe
+        run: cd zfs && bash ../nz/samba-aclscope/linux.sh $GITHUB_WORKSPACE/nz/samba-aclscope
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: ${{ runner.temp }}/out
