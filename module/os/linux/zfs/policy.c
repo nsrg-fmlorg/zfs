@@ -81,6 +81,31 @@ priv_policy_user(const cred_t *cr, int capability, int err)
 }
 
 /*
+ * Under aclscope=directory owning a file gives no rights, so a user
+ * namespace that happens to map the owner gives none either: unshare -U
+ * -r would otherwise make any owner capable over its files.  Only
+ * capabilities in the namespace the file system was mounted in count.
+ */
+static int
+priv_policy_dirscope(const cred_t *cr, const struct inode *ip,
+    int capability, int err)
+{
+#if defined(CONFIG_USER_NS)
+	return (priv_policy_ns(cr, capability, err, ip->i_sb->s_user_ns));
+#else
+	return (priv_policy_ns(cr, capability, err, NULL));
+#endif
+}
+
+static int
+priv_policy_access(const cred_t *cr, const struct inode *ip, int capability)
+{
+	if (ZFS_ACLSCOPE_DIR(ITOZSB(ip)))
+		return (priv_policy_dirscope(cr, ip, capability, EACCES));
+	return (priv_policy_user(cr, capability, EACCES));
+}
+
+/*
  * Catch all system configuration.
  */
 int
@@ -111,24 +136,25 @@ secpolicy_vnode_access2(const cred_t *cr, struct inode *ip, uid_t owner,
 		return (0);
 
 #if defined(CONFIG_USER_NS)
-	if (!kuid_has_mapping(cr->user_ns, SUID_TO_KUID(owner)))
+	if (!ZFS_ACLSCOPE_DIR(ITOZSB(ip)) &&
+	    !kuid_has_mapping(cr->user_ns, SUID_TO_KUID(owner)))
 		return (EACCES);
 #endif
 
 	if (S_ISDIR(ip->i_mode)) {
 		if (!(wantmode & S_IWUSR) &&
-		    priv_policy_user(cr, CAP_DAC_READ_SEARCH, EACCES) == 0)
+		    priv_policy_access(cr, ip, CAP_DAC_READ_SEARCH) == 0)
 			return (0);
-		return (priv_policy_user(cr, CAP_DAC_OVERRIDE, EACCES));
+		return (priv_policy_access(cr, ip, CAP_DAC_OVERRIDE));
 	}
 
 	if (wantmode == S_IRUSR &&
-	    priv_policy_user(cr, CAP_DAC_READ_SEARCH, EACCES) == 0)
+	    priv_policy_access(cr, ip, CAP_DAC_READ_SEARCH) == 0)
 		return (0);
 
 	/* As in generic_permission(), execute needs an execute bit. */
 	if (!(missing & S_IXUSR) || (ip->i_mode & S_IXUGO))
-		return (priv_policy_user(cr, CAP_DAC_OVERRIDE, EACCES));
+		return (priv_policy_access(cr, ip, CAP_DAC_OVERRIDE));
 
 	return (EACCES);
 }
@@ -235,18 +261,13 @@ secpolicy_vnode_setdac(const cred_t *cr, uid_t owner)
 
 /*
  * As secpolicy_vnode_setdac(), but the owner gets no pass: only a caller
- * with CAP_FOWNER over the owner may.  For where owning a file gives no
- * rights, as under aclscope=directory.
+ * with CAP_FOWNER in the namespace the file system was mounted in may.
+ * For where owning a file gives no rights, as under aclscope=directory.
  */
 int
-secpolicy_vnode_setdac_priv(const cred_t *cr, uid_t owner)
+secpolicy_vnode_setdac_priv(const cred_t *cr, const struct inode *ip)
 {
-#if defined(CONFIG_USER_NS)
-	if (!kuid_has_mapping(cr->user_ns, SUID_TO_KUID(owner)))
-		return (EPERM);
-#endif
-
-	return (priv_policy_user(cr, CAP_FOWNER, EPERM));
+	return (priv_policy_dirscope(cr, ip, CAP_FOWNER, EPERM));
 }
 
 /*

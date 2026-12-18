@@ -2201,7 +2201,21 @@ top:
 			goto out3;
 	}
 
-	if (mask & (ATTR_ATIME|ATTR_MTIME) ||
+	/*
+	 * Under aclscope=directory the times are a status, stored with the
+	 * write right (Check_PermissionRights(), CHK_STORESTATUS,
+	 * src/viced/afsfileprocs.c).  secpolicy_vnode_setattr() below
+	 * allows everything on Linux and zpl_setattr() keeps the times
+	 * from setattr_prepare(), so this is the only check they get.
+	 */
+	if ((mask & (ATTR_ATIME|ATTR_MTIME)) && ZFS_ACLSCOPE_DIR(zfsvfs)) {
+		if ((err = zfs_zaccess_dirscope_status_idmap(zp, skipaclchk,
+		    cr, idmap)) != 0)
+			goto out3;
+		trim_mask |= mask & (ATTR_ATIME|ATTR_MTIME);
+	}
+
+	if ((mask & (ATTR_ATIME|ATTR_MTIME) && !ZFS_ACLSCOPE_DIR(zfsvfs)) ||
 	    ((mask & ATTR_XVATTR) && (XVA_ISSET_REQ(xvap, XAT_HIDDEN) ||
 	    XVA_ISSET_REQ(xvap, XAT_READONLY) ||
 	    XVA_ISSET_REQ(xvap, XAT_ARCHIVE) ||
@@ -2232,8 +2246,7 @@ top:
 		    vap->va_uid != KUID_TO_SUID(ip->i_uid)) ||
 		    ((mask & ATTR_GID) &&
 		    vap->va_gid != KGID_TO_SGID(ip->i_gid))) &&
-		    (err = secpolicy_vnode_setdac_priv(cr,
-		    KUID_TO_SUID(ip->i_uid))) != 0)
+		    (err = secpolicy_vnode_setdac_priv(cr, ip)) != 0)
 			goto out3;
 
 		/*
@@ -2389,10 +2402,12 @@ top:
 	 * privileged.
 	 */
 	if ((mask & ATTR_MODE) && ZFS_ACLSCOPE_DIR(zfsvfs)) {
+		/* AFS refuses set-id bits with EACCES (SAFSS_StoreStatus()). */
 		if ((vap->va_mode & (S_ISUID | S_ISGID)) &&
-		    (err = secpolicy_vnode_setdac_priv(cr,
-		    KUID_TO_SUID(ip->i_uid))) != 0)
+		    secpolicy_vnode_setdac_priv(cr, ip) != 0) {
+			err = SET_ERROR(EACCES);
 			goto out3;
+		}
 		if ((err = zfs_zaccess_dirscope_status_idmap(zp, skipaclchk,
 		    cr, idmap)) != 0)
 			goto out3;
@@ -3173,6 +3188,21 @@ top:
 	 */
 	if ((error = zfs_zaccess_rename(sdzp, szp, tdzp, tzp, cr, idmap)))
 		goto out;
+
+	/*
+	 * Under aclscope=directory a file is judged by the one directory
+	 * SA_ZPL_PARENT names, and a rename sets it to the target.  A file
+	 * with other names would take its other directories' names along,
+	 * so, as AFS (SAFSS_Rename(), src/viced/afsfileprocs.c), it cannot
+	 * move to another directory while it has more than one name.
+	 */
+	if (ZFS_ACLSCOPE_DIR(zfsvfs) && sdzp != tdzp &&
+	    ((!S_ISDIR(ZTOI(szp)->i_mode) && ZTOI(szp)->i_nlink > 1) ||
+	    (tzp != NULL && (rflags & RENAME_EXCHANGE) &&
+	    !S_ISDIR(ZTOI(tzp)->i_mode) && ZTOI(tzp)->i_nlink > 1))) {
+		error = SET_ERROR(EXDEV);
+		goto out;
+	}
 
 	if (S_ISDIR(ZTOI(szp)->i_mode)) {
 		/*

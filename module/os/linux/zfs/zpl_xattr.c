@@ -1878,22 +1878,28 @@ static int
 nfs4acl_parse(const char *p, size_t size, ace_t *aces, uint32_t count)
 {
 	for (uint32_t i = 0; i < count; i++) {
-		uint32_t len, pad;
+		uint32_t type, flags, len, pad;
 		int error;
 
 		if (size < 4 * sizeof (uint32_t))
 			return (-EINVAL);
-		aces[i].a_type = nfs4acl_get(&p);
-		aces[i].a_flags = nfs4acl_get(&p);
+		/*
+		 * a_type and a_flags are 16 bits; check the 32 the client
+		 * sent before they are cut down.
+		 */
+		type = nfs4acl_get(&p);
+		flags = nfs4acl_get(&p);
 		aces[i].a_access_mask = nfs4acl_get(&p);
 		len = nfs4acl_get(&p);
 		size -= 4 * sizeof (uint32_t);
 
-		if (aces[i].a_type > ACE_SYSTEM_ALARM_ACE_TYPE ||
-		    (aces[i].a_flags & ~NFS4ACL_FLAGS) != 0 ||
+		if (type > ACE_SYSTEM_ALARM_ACE_TYPE ||
+		    (flags & ~NFS4ACL_FLAGS) != 0 ||
 		    (aces[i].a_access_mask & ~ACE_ALL_PERMS) != 0 ||
 		    len >= NFS4ACL_WHO_MAX)
 			return (-EINVAL);
+		aces[i].a_type = type;
+		aces[i].a_flags = flags;
 		pad = roundup(len, 4);
 		if (size < pad)
 			return (-EINVAL);
