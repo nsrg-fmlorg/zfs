@@ -19,5 +19,6 @@ cat /sys/module/zfs/version | sed 's/^/module /' | tee -a $OUT/versions.txt
 sudo systemctl stop smbd nmbd samba-ad-dc 2>/dev/null
 ls /usr/lib/x86_64-linux-gnu/samba/vfs/ | tee -a $OUT/versions.txt
 sudo PY=python3 sh $HERE/probe.sh linux $OUT $HERE
+sudo sh $HERE/ksmbd.sh $OUT
 sudo chmod -R a+rX $OUT
-cat $OUT/probe.txt
+cat $OUT/probe.txt $OUT/ksmbd.txt

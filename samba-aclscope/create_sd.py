@@ -16,7 +16,16 @@ creds.set_password(pw)
 creds.set_kerberos_state(credentials.DONT_USE_KERBEROS)
 lp.set('client min protocol', 'SMB2')
 lp.set('client max protocol', 'SMB3')
-conn = libsmb.Conn("127.0.0.1", share, lp, creds)
+conn = None
+for kw in ({}, {"force_smb1": False}, {"sign": False}):
+    try:
+        conn = libsmb.Conn("127.0.0.1", share, lp, creds, **kw)
+        print("conn ok", kw)
+        break
+    except Exception as e:
+        print("conn failed", kw, repr(e))
+if conn is None:
+    sys.exit(1)
 sd = security.descriptor.from_sddl(
     "D:(A;;FA;;;S-1-22-1-2001)(A;;FR;;;S-1-22-1-2002)",
     security.dom_sid("S-1-1-0"))

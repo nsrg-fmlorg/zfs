@@ -87,8 +87,11 @@ setacl() {
 
 # AFS rights as NFSv4 ACEs, the table of DESIGN.md 3 (2026-12-11).
 LDIR=rxaRcs			# l on the directory
-LFILE=ac			# l on its files
-RFILE=rxaRc			# r
+# Files carry synchronize too: Windows opens with SYNCHRONIZE, and
+# the first run on Linux refused every open for want of it (FreeBSD
+# reported it without being asked).
+LFILE=acs			# l on its files
+RFILE=rxaRcs			# r
 FULL=rwpxDdaARWcCos
 
 uname -a >> $P
@@ -137,6 +140,11 @@ setacl /s/d1 \
     "u:carol $LDIR d" "u:carol $LFILE fdi"
 echo one > /s/d1/f; chown alice /s/d1/f; chmod 0644 /s/d1/f
 echo two > /s/d1/k; chown alice /s/d1/k; chmod 0000 /s/d1/k
+# p: root's, mode 0444; alice has w through the directory, so the SD
+# says she may write while the mode's owner bits refuse everyone.
+echo seven > /s/d1/p; chmod 0444 /s/d1/p
+# q: carol's own file; the directory gives carol l only.
+echo eight > /s/d1/q; chown carol /s/d1/q; chmod 0644 /s/d1/q
 
 # d2: as a Windows "CREATOR OWNER: Full control" gives it, owner@ with
 # fdi; alice, the owner of g, has r and nothing else.
@@ -188,7 +196,7 @@ cat > $CONF <<EOF
 	smb ports = 445
 	server min protocol = SMB2
 	log file = $OUT/smblog/log.%m
-	log level = 1 vfs:10 acls:10 smb:3
+	log level = 3 vfs:10 acls:10 smb:10 locking:1
 	max log size = 0
 [z]
 	path = /s
@@ -269,6 +277,36 @@ run "setxattr-local alice d2/g" "" asuser alice \
     "$( [ $OS = freebsd ] && echo 'setextattr user zz 1 /s/d2/g' || echo 'setfattr -n user.zz -v 1 /s/d2/g')"
 
 say
+say "# ---- root fallbacks where the SD grants write and the mode refuses"
+run "stat-before d1/p" "" mtime /s/d1/p
+run "touch-local alice d1/p" "explicit time, w by ACL, mode 0444" asuser alice "touch -m -t 200102030405 /s/d1/p"
+run "write-local alice d1/p" "" asuser alice "echo x >> /s/d1/p"
+run "write-smb alice d1/p" "" smb alice z "put /etc/hosts d1/p"
+run "utimes-smb alice d1/p" "" smb alice z "utimes d1/p -1 -1 02:03:04-05:06:07 -1"
+run "stat-after-utimes d1/p" "" mtime /s/d1/p
+run "setmode-smb alice z d1/p +h" "DOSATTRIB" smb alice z "setmode d1/p +h"
+run "setmode-smb alice zd d1/p -r" "dos filemode = yes" smb alice zd "setmode d1/p -r"
+run "stat-after-setmode d1/p" "" mtime /s/d1/p
+if [ $OS = freebsd ]; then
+	run "dosattrib d1/p" "" getextattr -x user DOSATTRIB /s/d1/p
+	run "setxattr-local alice d1/p" "" asuser alice "setextattr user zz 1 /s/d1/p"
+else
+	run "dosattrib d1/p" "" getfattr -d -m - /s/d1/p
+	run "setxattr-local alice d1/p" "" asuser alice "setfattr -n user.zz -v 1 /s/d1/p"
+fi
+run "chmod-local alice d1/p" "" asuser alice "chmod 0644 /s/d1/p"
+run "allinfo-smb alice d1/p" "" smb alice z "allinfo d1/p"
+
+say
+say "# ---- owner's implicit READ_CONTROL and WRITE_DAC"
+run "acl d1/q" "carol owns q, has l" getacl /s/d1/q
+run "getacl-local carol d1/q" "" asuser carol "$( [ $OS = freebsd ] && echo getfacl || echo nfs4_getfacl) /s/d1/q"
+run "sd-smb carol d1/q" "READ_CONTROL" cacls carol z d1/q --numeric
+run "setacl-smb carol d1/q" "WRITE_DAC" cacls carol z d1/q --add 'ACL:S-1-1-0:ALLOWED/0x0/READ'
+run "sd-smb bob d1/q" "not the owner" cacls bob z d1/q --numeric
+run "setacl-smb alice z d1/f again" "" cacls alice z d1/f --add 'ACL:S-1-1-0:ALLOWED/0x0/READ'
+
+say
 say "# ---- (3) changing a file's ACL from Windows"
 run "setacl-smb alice d1/f" "alice is the owner" \
     cacls alice z d1/f --add 'ACL:S-1-22-1-2002:ALLOWED/0x0/FULL'
@@ -280,6 +318,8 @@ run "chown-smb alice d1/f" "" cacls alice z d1/f --chown S-1-22-1-2002
 run "put-new-smb alice zi d4/n1" "inherit acls = yes" smb alice zi "put /etc/hosts d4/n1"
 run "put-new-smb alice z d4/n0" "" smb alice z "put /etc/hosts d4/n0"
 run "acl d4/n1" "" getacl /s/d4/n1
+run "setacl-smb alice d4 file n0" "alice has full via directory" cacls alice z d4/n0 --add 'ACL:S-1-1-0:ALLOWED/0x0/READ'
+run "acl d4/n0 after" "" getacl /s/d4/n0
 grep -h -i -e inherit_new_acl -e 'set_nt_acl\|SETACL' $OUT/smblog/log.* 2>/dev/null | tail -20 | sed 's/^/    /' >> $P
 run "create-with-sd alice" "SMB2 CREATE with an SD (SecD)" \
     $PY $HERE/create_sd.py alice $PW z d4/n2
