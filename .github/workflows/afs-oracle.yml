@@ -1,0 +1,72 @@
+name: afs-oracle
+
+# The same table of operations against a real OpenAFS cell (Debian 13
+# VM on the runner, cache manager from DKMS) and against a ZFS dataset
+# with aclscope=directory (FreeBSD VM, zakinko/zfs), and the rows where
+# the two differ.
+
+on:
+  push:
+    branches: ['afs-oracle-v3']
+    paths: ['afs-oracle/**', '.github/workflows/afs-oracle.yml']
+  workflow_dispatch:
+    inputs:
+      zfs_ref:
+        description: zakinko/zfs commit to build
+        default: 1b8aff56fa866344da1cce49ede550d61277a850
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  openafs:
+    if: ${{ !contains(github.event.head_commit.message, '[no-afs]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: OpenAFS cell and probe
+        run: OUT=$PWD/out sh afs-oracle/debian-vm.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: afs, path: out }
+  zfs:
+    if: ${{ !contains(github.event.head_commit.message, '[no-zfs]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: nz }
+      - uses: actions/checkout@v4
+        with:
+          repository: zakinko/zfs
+          ref: ${{ inputs.zfs_ref || '1b8aff56fa866344da1cce49ede550d61277a850' }}
+          path: zfs
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          sync: rsync
+          copyback: false
+          run: |
+            cd $GITHUB_WORKSPACE/zfs
+            sh $GITHUB_WORKSPACE/nz/afs-oracle/zfs-freebsd.sh $GITHUB_WORKSPACE/nz/afs-oracle
+      - name: Fetch
+        if: always()
+        run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: zfs, path: out }
+  compare:
+    needs: [openafs, zfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+      - run: |
+          python3 afs-oracle/compare.py afs/afs.json zfs/zfs.json .
+          python3 afs-oracle/classify.py diff.csv diff-classified.csv
+      - uses: actions/upload-artifact@v4
+        with: { name: compare, path: "*.csv" }
