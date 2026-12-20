@@ -1,0 +1,109 @@
+name: xattr-named
+
+on:
+  push:
+    branches: [xattr-named-attrs]
+  workflow_dispatch:
+
+concurrency:
+  group: xattr-named-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr \
+            nfs-kernel-server nfs-common
+      - name: Before and after
+        run: |
+          cp .github/workflows/scripts/xattr-named.sh $RUNNER_TEMP/
+          git worktree add -q $RUNNER_TEMP/base HEAD~2
+          for r in base tip; do
+            t=$GITHUB_WORKSPACE; [ $r = base ] && t=$RUNNER_TEMP/base
+            (cd $t && git log -1 --format='%h %s' && ./autogen.sh >/dev/null &&
+             ./configure --enable-debug --with-config=all >/dev/null &&
+             make -s -j$(nproc) >/dev/null && sudo ./scripts/zfs.sh &&
+             sudo env PATH=$t:$PATH sh $RUNNER_TEMP/xattr-named.sh $r;
+             sudo ./scripts/zfs.sh -u) || exit 1
+          done
+          cat /var/tmp/xattr-named-*.txt
+      - name: ZTS -T acl on the tip
+        run: |
+          set -x
+          sudo apt-get install -y -qq ksh fio bc lsscsi parted libtool-bin >/dev/null
+          sudo ./scripts/zfs-helpers.sh -i
+          sudo ./scripts/zfs.sh
+          r=0; ./scripts/zfs-tests.sh -v -T acl > $RUNNER_TEMP/zts.log 2>&1 || r=$?
+          grep -E 'Test.*\[(FAIL|KILLED)' $RUNNER_TEMP/zts.log || true
+          grep -c 'Test.*\[PASS\]' $RUNNER_TEMP/zts.log || true
+          sed -n '/^Results Summary/,$p' $RUNNER_TEMP/zts.log
+          tail -5 $RUNNER_TEMP/zts.log
+          for t in aclscope_006_pos aclscope_007_pos; do
+            echo "== $t"; tail -40 /var/tmp/test_results/current/*/acl/aclscope/$t/merged 2>/dev/null ||
+              find /var/tmp/test_results -path "*$t*" -name merged -exec tail -40 {} \;
+          done
+          exit $r
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Before and after
+        shell: freebsd {0}
+        run: |
+          set -x
+          cd $GITHUB_WORKSPACE
+          export ASSUME_ALWAYS_YES=YES MAKE=gmake
+          pkg install -y autoconf automake autotools gettext-runtime git gmake \
+              libtool pkgconf python3 ksh sudo fio bash coreutils >/dev/null
+          rel=$(freebsd-version -k | sed 's/-p[0-9]*$//')
+          fetch -q -o /var/tmp/src.txz "https://download.freebsd.org/releases/amd64/$rel/src.txz"
+          tar -C / -xf /var/tmp/src.txz usr/src/sys && rm -f /var/tmp/src.txz
+          git config --global --add safe.directory '*'
+          ./autogen.sh >/dev/null && ./configure --prefix=/usr/local \
+              --with-libintl-prefix=/usr/local --enable-debug >/dev/null &&
+              gmake -s -j$(sysctl -n hw.ncpu) >/dev/null && gmake -s install >/dev/null || exit 1
+          git worktree add -q /var/tmp/base HEAD~2
+          (cd /var/tmp/base && ./autogen.sh >/dev/null && ./configure --with-config=kernel >/dev/null &&
+              gmake -C module gitrev >/dev/null; make -C module -f Makefile.bsd -j4 WITH_DEBUG=true >/dev/null) || exit 1
+          for r in base tip; do
+            ko=/boot/modules/openzfs.ko; [ $r = base ] && ko=/var/tmp/base/module/openzfs.ko
+            kldstat -n openzfs && kldunload openzfs
+            kldstat -n zfs && kldunload zfs
+            kldload $ko || exit 1
+            PATH=/usr/local/sbin:/usr/local/bin:$PATH sh .github/workflows/scripts/xattr-named.sh $r
+          done
+          cat /var/tmp/xattr-named-*.txt
+          kldstat -n openzfs && kldunload openzfs
+          kldload /boot/modules/openzfs.ko || exit 1
+          pw useradd zts -m -s /bin/sh || true
+          echo 'zts ALL=(ALL) NOPASSWD: ALL' > /usr/local/etc/sudoers.d/zts
+          chmod 755 /usr/local/share/zfs
+          sudo -u zts -i env PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin \
+              /usr/local/share/zfs/zfs-tests.sh -vx -s 2G -T acl > /var/tmp/zts.log 2>&1; r=$?
+          tail -40 /var/tmp/zts.log; grep -c ' Test ' /var/tmp/zts.log
+          ls /var/tmp/test_results/current/log 2>/dev/null | tail -3; tail -30 /var/tmp/test_results/current/log
+          command -v ksh ksh93
+          grep -E '^Test.*\[(FAIL|KILLED)' /var/tmp/zts.log
+          sed -n '/^Results Summary/,$p' /var/tmp/zts.log
+          exit $r
