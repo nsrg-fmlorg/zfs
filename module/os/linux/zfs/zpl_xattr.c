@@ -823,6 +823,29 @@ zpl_xattr_join_name(char *buf, size_t buflen, const char *prefix,
 	buf[prefix_len + name_len] = '\0';
 }
 
+/*
+ * The VFS has checked the data right in xattr_permission(); an NFSv4 ACL
+ * may further deny READ_NAMED_ATTRS or WRITE_NAMED_ATTRS (FILE_READ_EA
+ * and FILE_WRITE_EA to Windows), which name the user attributes.
+ */
+static int
+zpl_xattr_user_access(struct inode *ip, int mode)
+{
+	cred_t *cr = CRED();
+	fstrans_cookie_t cookie;
+	int error;
+
+	if (ITOZSB(ip)->z_acl_type != ZFS_ACLTYPE_NFSV4)
+		return (0);
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	error = -zfs_access(ITOZ(ip), mode, V_ACE_MASK, cr);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+
+	return (error);
+}
+
 static int
 __zpl_xattr_user_list(struct inode *ip, char *list, size_t list_size,
     const char *name, size_t name_len)
@@ -849,6 +872,10 @@ __zpl_xattr_user_get(struct inode *ip, const char *name,
 	 * other platforms.
 	 */
 	char xattr_name[XATTR_NAME_MAX + 1];
+
+	error = zpl_xattr_user_access(ip, ACE_READ_NAMED_ATTRS);
+	if (error != 0)
+		return (error);
 
 	zpl_xattr_join_name(xattr_name, sizeof (xattr_name),
 	    XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN,
@@ -886,6 +913,10 @@ __zpl_xattr_user_set(const zidmap_t *idmap,
 	 */
 	char prefixed_name[XATTR_NAME_MAX + 1];
 	const char *clear_name, *set_name;
+
+	error = zpl_xattr_user_access(ip, ACE_WRITE_NAMED_ATTRS);
+	if (error != 0)
+		return (error);
 
 	zpl_xattr_join_name(prefixed_name, sizeof (prefixed_name),
 	    XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN,

@@ -2364,6 +2364,17 @@ zfs_zaccess_aces_walk(znode_t *zp, zfs_acl_t *aclp, boolean_t isdir,
 		if (isdir && (iflags & ACE_INHERIT_ONLY_ACE))
 			continue;
 
+		/*
+		 * An allow entry for WRITE_DATA allows WRITE_NAMED_ATTRS too.
+		 * The ACL made from a mode gave the latter to owner@ alone,
+		 * and setfacl's "w" never gave it, so ACLs on disk rarely
+		 * carry it where WRITE_DATA is; the user attributes were
+		 * judged by WRITE_DATA alone until they asked for it.  A deny
+		 * entry naming it still refuses it.
+		 */
+		if (type == ALLOW && (access_mask & ACE_WRITE_DATA))
+			access_mask |= ACE_WRITE_NAMED_ATTRS;
+
 		/* Skip ACE if it does not affect any AoI */
 		mask_matched = (access_mask & *working_mode);
 		if (!mask_matched)

@@ -6402,6 +6402,28 @@ zfs_getextattr_impl(struct vop_getextattr_args *ap, boolean_t compat)
 }
 
 /*
+ * extattr_check_cred() asks VOP_ACCESS() for VREAD or VWRITE, which an
+ * NFSv4 ACL answers with READ_DATA or WRITE_DATA.  An ACL that denies
+ * READ_NAMED_ATTRS or WRITE_NAMED_ATTRS (FILE_READ_EA and FILE_WRITE_EA
+ * to Windows) was not consulted for user attributes at all.  Ask for it
+ * as well as, not instead of, the data right: the ACL made from a mode
+ * gives READ_NAMED_ATTRS to everyone@ whatever the mode, so on its own
+ * it would open the attributes of a file of mode 0600 to everyone.
+ */
+static int
+zfs_extattr_access(struct vnode *vp, int attrnamespace, cred_t *cr,
+    struct thread *td, accmode_t accmode)
+{
+	int error;
+
+	error = extattr_check_cred(vp, attrnamespace, cr, td, accmode);
+	if (error != 0 || attrnamespace != EXTATTR_NAMESPACE_USER)
+		return (error);
+	return (zfs_access(VTOZ(vp), (accmode & VWRITE) ?
+	    ACE_WRITE_NAMED_ATTRS : ACE_READ_NAMED_ATTRS, V_ACE_MASK, cr));
+}
+
+/*
  * Vnode operation to retrieve a named extended attribute.
  */
 static int
@@ -6417,7 +6439,7 @@ zfs_getextattr(struct vop_getextattr_args *ap)
 	if (!(zfsvfs->z_flags & ZSB_XATTR))
 		return (SET_ERROR(EOPNOTSUPP));
 
-	error = extattr_check_cred(ap->a_vp, ap->a_attrnamespace,
+	error = zfs_extattr_access(ap->a_vp, ap->a_attrnamespace,
 	    ap->a_cred, ap->a_td, VREAD);
 	if (error != 0)
 		return (SET_ERROR(error));
@@ -6558,7 +6580,7 @@ zfs_deleteextattr(struct vop_deleteextattr_args *ap)
 	if (!(zfsvfs->z_flags & ZSB_XATTR))
 		return (SET_ERROR(EOPNOTSUPP));
 
-	error = extattr_check_cred(ap->a_vp, ap->a_attrnamespace,
+	error = zfs_extattr_access(ap->a_vp, ap->a_attrnamespace,
 	    ap->a_cred, ap->a_td, VWRITE);
 	if (error != 0)
 		return (SET_ERROR(error));
@@ -6765,7 +6787,7 @@ zfs_setextattr(struct vop_setextattr_args *ap)
 	if (!(zfsvfs->z_flags & ZSB_XATTR))
 		return (SET_ERROR(EOPNOTSUPP));
 
-	error = extattr_check_cred(ap->a_vp, ap->a_attrnamespace,
+	error = zfs_extattr_access(ap->a_vp, ap->a_attrnamespace,
 	    ap->a_cred, ap->a_td, VWRITE);
 	if (error != 0)
 		return (SET_ERROR(error));
@@ -6973,7 +6995,7 @@ zfs_listextattr(struct vop_listextattr_args *ap)
 	if (!(zfsvfs->z_flags & ZSB_XATTR))
 		return (SET_ERROR(EOPNOTSUPP));
 
-	error = extattr_check_cred(ap->a_vp, ap->a_attrnamespace,
+	error = zfs_extattr_access(ap->a_vp, ap->a_attrnamespace,
 	    ap->a_cred, ap->a_td, VREAD);
 	if (error != 0)
 		return (SET_ERROR(error));
