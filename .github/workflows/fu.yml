@@ -1,0 +1,77 @@
+name: amw-fable-followup
+
+on:
+  push:
+    branches: [acl-mode-write-bit-fable-followup-ci]
+  workflow_dispatch:
+
+concurrency:
+  group: fu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # master, and master + openzfs/zfs#20348
+  BASE: 879cb38655bcb2fa662a0f4b3b0fcde66bcc05dd
+  TIP: 15873fcf4ae4afda346414ae8158e42862e7eb10
+  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
+  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
+
+jobs:
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: ACLs with the base ZFS and with the change
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          cp .github/workflows/scripts/fu-freebsd.sh /var/tmp/
+          sh /var/tmp/fu-freebsd.sh ${{ env.TIP }}
+      - name: Fetch images
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/fu-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freebsd
+          path: out
+
+  linux:
+    needs: freebsd
+    runs-on: ubuntu-22.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: freebsd
+          path: ${{ runner.temp }}/fbsd
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh zstd
+      - name: Import on master, master + fix, 16967, 16967 + fix
+        run: |
+          cp .github/workflows/scripts/fu-linux.sh $RUNNER_TEMP/
+          bash $RUNNER_TEMP/fu-linux.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: ${{ runner.temp }}/out
