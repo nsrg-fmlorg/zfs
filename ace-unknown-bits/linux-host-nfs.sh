@@ -6,6 +6,9 @@ set -x
 gcc -Wall -o lx_ace ace-unknown-bits/lx_ace.c || exit 1
 ssh -f -N -o ExitOnForwardFailure=yes -L 12049:127.0.0.1:2049 freebsd || exit 1
 sudo mkdir -p /mnt/n
+# The tunnel reaches nfsd from sshd's unprivileged port; rc.d/nfsd sets
+# vfs.nfsd.nfs_privport back to 1 when it starts.
+ssh freebsd 'sysctl vfs.nfsd.nfs_privport=0'
 if ! sudo mount -t nfs4 -o vers=4.1,port=12049,proto=tcp 127.0.0.1:/t/fs /mnt/n; then
 	ssh freebsd 'cat /etc/exports; showmount -e 127.0.0.1; sysctl vfs.nfsd; tail -30 /var/log/messages'
 	exit 1

@@ -7,6 +7,10 @@ on:
       - .github/workflows/ace-unknown-bits.yml
       - ace-unknown-bits/**
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: "linux freebsd (space separated)"
+        default: "linux freebsd"
 
 concurrency:
   group: ace-unknown-bits-${{ github.ref }}
@@ -19,6 +23,7 @@ env:
 
 jobs:
   linux:
+    if: contains(inputs.jobs || 'linux freebsd', 'linux')
     # openzfs/zfs#16967 builds against kernels up to 6.15; 24.04 has 7.0.
     runs-on: ubuntu-22.04
     timeout-minutes: 40
@@ -37,8 +42,17 @@ jobs:
           cd pr && git checkout -q $PR_SHA
           ./autogen.sh > /dev/null && ./configure --with-config=all > /dev/null
           make -j$(nproc) --no-print-directory --silent
-          sudo make install > /dev/null && sudo ldconfig && sudo depmod
-          sudo modprobe zfs
+          sudo make install > /dev/null && sudo ldconfig
+          # Ubuntu ships its own zfs.ko under kernel/, which modprobe
+          # prefers to extra/; put ours under updates/, searched first.
+          K=/lib/modules/$(uname -r)
+          sudo mkdir -p $K/updates
+          for m in spl zfs; do
+            sudo cp $(find $K/extra -name "$m.ko*" | head -1) $K/updates/
+          done
+          sudo depmod -a && sudo modprobe zfs
+          cat /sys/module/zfs/version
+          grep -q '^2\.3\.99' /sys/module/zfs/version
       - name: Measure
         run: sh ace-unknown-bits/linux.sh ${{ runner.temp }}/ace/out 2>&1 | tee ${{ runner.temp }}/linux.log
       - name: Collect
@@ -55,6 +69,7 @@ jobs:
           path: ${{ runner.temp }}/ace/out
 
   freebsd:
+    if: contains(inputs.jobs || 'linux freebsd', 'freebsd')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
