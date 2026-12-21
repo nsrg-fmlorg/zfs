@@ -922,6 +922,13 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 		if (iflags & ACE_INHERIT_ONLY_ACE)
 			continue;
 
+		/*
+		 * An entry naming the owner or the owning group counts as
+		 * owner@ or group@ here, which RFC 8881 6.3.2 does not do.
+		 * Linux decides access from i_mode in generic_permission(),
+		 * so a deny naming the owning group has to clear the group
+		 * bits, or its members are let in.
+		 */
 		if (entry_type == ACE_OWNER || (entry_type == 0 &&
 		    who == fuid)) {
 			if ((access_mask & ACE_READ_DATA) &&

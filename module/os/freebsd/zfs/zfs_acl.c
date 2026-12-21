@@ -904,8 +904,7 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 		if (iflags & ACE_INHERIT_ONLY_ACE)
 			continue;
 
-		if (entry_type == ACE_OWNER || (entry_type == 0 &&
-		    who == fuid)) {
+		if (entry_type == ACE_OWNER) {
 			if ((access_mask & ACE_READ_DATA) &&
 			    (!(seen & S_IRUSR))) {
 				seen |= S_IRUSR;
@@ -934,8 +933,7 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 					mode |= S_IXUSR;
 				}
 			}
-		} else if (entry_type == OWNING_GROUP ||
-		    (entry_type == ACE_IDENTIFIER_GROUP && who == fgid)) {
+		} else if (entry_type == OWNING_GROUP) {
 			if ((access_mask & ACE_READ_DATA) &&
 			    (!(seen & S_IRGRP))) {
 				seen |= S_IRGRP;
