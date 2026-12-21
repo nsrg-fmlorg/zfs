@@ -31,11 +31,11 @@ sp=$(pkg search -q '^samba4[0-9]*-' | sort -V | tail -1)
 pkg install -y $sp >/dev/null || exit 1
 { freebsd-version -k; echo "$sp"; zfs version; smbd -V; } | tee -a $P
 
-PY=python3
-for p in /usr/local/bin/python3.*; do
-	$p -c 'import samba' 2>/dev/null && PY=$p
-done
-echo "python $PY" >> $P
+# smbprotocol from packages, in the flavour Samba's python is
+pv=$(ls /usr/local/bin/python3.* | grep -v config | sed 's,.*python3\.,,' | sort -n | tail -1)
+pkg install -y py3$pv-smbprotocol >> $P 2>&1
+PY=/usr/local/bin/python3.$pv
+$PY -c 'import smbprotocol; print("smbprotocol", smbprotocol.__version__)' >> $P 2>&1
 pw groupadd alice -g 2001; pw useradd alice -u 2001 -g alice -m -s /bin/sh
 pw groupadd bob -g 2002; pw useradd bob -u 2002 -g bob -m -s /bin/sh
 
