@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZFS_REF: "54a7a464a1a886b2cd359ff8eaf8a417dcb31796"
+  ZFS_REF: "e9797150890a35961bfa7e8a329c8b479be65f12"
 
 jobs:
   zfs:
