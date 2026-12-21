@@ -1174,10 +1174,11 @@ static int zfs_aclscope_cache = 1;
 /*
  * Copy the ACEs of aclp other than owner@ and group@, which under
  * aclscope=directory grant and deny nothing, so that what getfacl shows
- * is what decides.
+ * is what decides.  A deny entry for everyone@ with the mask deny, if it
+ * is not 0, goes ahead of them.
  */
 static zfs_acl_t *
-zfs_acl_strip_owner(zfs_acl_t *aclp)
+zfs_acl_strip_owner(zfs_acl_t *aclp, uint32_t deny)
 {
 	zfs_acl_t	*naclp = zfs_acl_alloc(aclp->z_version);
 	zfs_acl_node_t	*aclnode;
@@ -1188,6 +1189,17 @@ zfs_acl_strip_owner(zfs_acl_t *aclp)
 	uint64_t	who;
 	uint32_t	access_mask;
 	uint16_t	iflags, type;
+
+	if (deny != 0) {
+		aclnode = zfs_acl_node_alloc(
+		    naclp->z_ops->ace_abstract_size());
+		list_insert_tail(&naclp->z_acl, aclnode);
+		zfs_set_ace(naclp, aclnode->z_acldata, deny, DENY, -1,
+		    ACE_EVERYONE);
+		naclp->z_acl_count++;
+		aclnode->z_ace_count++;
+		naclp->z_acl_bytes += aclnode->z_size;
+	}
 
 	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
 	    &iflags, &type))) {
@@ -1360,7 +1372,7 @@ zfs_acl_dirscope(znode_t *zp, zfs_acl_t **aclpp, boolean_t *freeit)
 	if (error == 0) {
 		iaclp = zfs_acl_inherit(zfsvfs, S_IFREG | 0777, paclp,
 		    S_IFREG | 0777, &need_chmod);
-		aclp = zfs_acl_strip_owner(iaclp);
+		aclp = zfs_acl_strip_owner(iaclp, 0);
 		zfs_acl_free(iaclp);
 	}
 	mutex_exit(&dzp->z_acl_lock);
@@ -1386,6 +1398,33 @@ zfs_acl_dirscope(znode_t *zp, zfs_acl_t **aclpp, boolean_t *freeit)
 	*aclpp = aclp;
 	*freeit = !cache;
 	return (0);
+}
+
+/*
+ * The ACL to show for zp under aclscope=directory, or NULL to show aclp
+ * as it is.  Nothing on disk changes.  A directory's own ACL decides,
+ * but not its owner@ and group@ entries, CREATOR OWNER among them, so
+ * they are left out.  A file's ACL comes from zfs_acl_dirscope()
+ * without them already; what zfs_zaccess_dirscope_mode() takes away
+ * for the owner bits of its mode, it takes away from everyone, and a
+ * deny entry for everyone@ ahead of the rest says so.
+ */
+static zfs_acl_t *
+zfs_acl_dirscope_view(zfs_acl_t *aclp, boolean_t isdir, uint64_t mode)
+{
+	uint32_t	deny = 0;
+
+	if (isdir)
+		return (zfs_acl_strip_owner(aclp, 0));
+	if (!(mode & S_IRUSR))
+		deny |= ACE_READ_DATA;
+	if (!(mode & S_IWUSR))
+		deny |= ACE_WRITE_DATA | ACE_APPEND_DATA;
+	if (!(mode & S_IXUSR))
+		deny |= ACE_EXECUTE;
+	if (deny == 0)
+		return (NULL);
+	return (zfs_acl_strip_owner(aclp, deny));
 }
 
 void
@@ -2254,6 +2293,7 @@ int
 zfs_getacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 {
 	zfs_acl_t	*aclp;
+	zfs_acl_t	*daclp, *viewp = NULL;
 	boolean_t	freeit = B_FALSE;
 	ulong_t		mask;
 	int		error;
@@ -2280,6 +2320,11 @@ zfs_getacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 			return (error);
 		}
 	}
+	daclp = aclp;
+	if (ZFS_ACLSCOPE_DIR(ZTOZSB(zp)) &&
+	    (viewp = zfs_acl_dirscope_view(aclp, S_ISDIR(ZTOI(zp)->i_mode),
+	    zp->z_mode)) != NULL)
+		aclp = viewp;
 
 	/*
 	 * Scan ACL to determine number of ACEs
@@ -2348,8 +2393,10 @@ zfs_getacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 	}
 
 	mutex_exit(&zp->z_acl_lock);
+	if (viewp != NULL)
+		zfs_acl_free(viewp);
 	if (freeit)
-		zfs_acl_free(aclp);
+		zfs_acl_free(daclp);
 
 	return (0);
 }
