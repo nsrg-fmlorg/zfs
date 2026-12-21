@@ -1,0 +1,15 @@
+#!/bin/sh
+# Linux NFSv4.1 client on the runner against the FreeBSD nfsd in the VM,
+# through an ssh tunnel to port 2049.  system.nfs4_acl goes to the
+# server's SETATTR as the raw XDR the program wrote.
+set -x
+gcc -Wall -o lx_ace ace-unknown-bits/lx_ace.c || exit 1
+ssh -f -N -o ExitOnForwardFailure=yes -L 12049:127.0.0.1:2049 freebsd || exit 1
+sudo mkdir -p /mnt/n
+sudo mount -t nfs4 -o vers=4.1,port=12049,proto=tcp 127.0.0.1:/t/fs /mnt/n || exit 1
+for m in 0 0x00200000 0x00400000 0x00800000 0x00E00000 0x01000000; do
+	f=/mnt/n/lnx-$m; sudo touch $f
+	sudo ./lx_ace nfs set $f $m
+	sudo ./lx_ace nfs get $f
+done
+sudo umount /mnt/n

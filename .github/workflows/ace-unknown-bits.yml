@@ -1,0 +1,94 @@
+name: ace-unknown-bits
+
+on:
+  push:
+    branches: [ace-unknown-bits-v1]
+    paths:
+      - .github/workflows/ace-unknown-bits.yml
+      - ace-unknown-bits/**
+  workflow_dispatch:
+
+concurrency:
+  group: ace-unknown-bits-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # openzfs/zfs#16967 (truenas:nfsacl-1), the only tree with
+  # system.nfs4_acl_xdr on Linux.
+  PR_SHA: 9ed30700ad35abe707d5e578166734bf3dc6c179
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r)
+      - name: Build openzfs#16967
+        run: |
+          git clone -q --filter=blob:none https://github.com/truenas/zfs.git pr
+          cd pr && git checkout -q $PR_SHA
+          ./autogen.sh > /dev/null && ./configure --with-config=all > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          sudo make install > /dev/null && sudo ldconfig && sudo depmod
+          sudo modprobe zfs
+      - name: Measure
+        run: sh ace-unknown-bits/linux.sh ${{ runner.temp }}/ace/out 2>&1 | tee ${{ runner.temp }}/linux.log
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p ${{ runner.temp }}/ace/out
+          cp ${{ runner.temp }}/linux.log ${{ runner.temp }}/ace/out/ || true
+          sudo dmesg | tail -40 > ${{ runner.temp }}/ace/out/dmesg.txt
+          sudo chmod -R a+r ${{ runner.temp }}/ace/out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: ${{ runner.temp }}/ace/out
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: FreeBSD local and NFS loopback
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          sh ace-unknown-bits/freebsd-1.sh > /var/tmp/ace-1.log 2>&1; rc=$?
+          cat /var/tmp/ace-1.log; exit $rc
+      - name: Linux NFSv4.1 client against FreeBSD nfsd
+        run: |
+          sudo apt-get install -y -qq nfs-common
+          sh ace-unknown-bits/linux-host-nfs.sh 2>&1 | tee linux-client.log
+      - name: Read back and zdb
+        if: always()
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          sh ace-unknown-bits/freebsd-2.sh > /var/tmp/ace-2.log 2>&1; rc=$?
+          cat /var/tmp/ace-2.log; cp /var/tmp/ace-*.log /var/tmp/ace/out/; exit $rc
+      - name: Fetch results
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/ace/out/. out/ || true
+          cp linux-client.log out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freebsd
+          path: out
