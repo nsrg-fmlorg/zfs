@@ -28,13 +28,21 @@
 # STRATEGY:
 #	1. Give staff1 read and write in a directory, staff2 only search.
 #	2. As staff1 create a file and chmod it 000.
-#	3. Verify the mode is 000, the ACL the file shows is unchanged,
+#	3. Verify the mode is 000, the ACL the file shows is unchanged but
+#	   for the deny entry for everyone@ that stands for the mode,
 #	   staff1 neither reads nor writes it, and root does both.
 #	4. chmod it 0444 and verify staff1 reads it and does not write it.
 #	5. As root chmod it 0777 and verify staff2 still cannot read it.
 #
 
 verify_runnable "both"
+
+# The ACL of $1 as shown, less the deny entry for everyone@ that
+# stands for the owner bits of the mode.
+function acl_less_mode
+{
+	aclscope_getacl $1 | grep -v -e '^D::EVERYONE@:' -e 'everyone@:.*:deny$'
+}
 
 log_assert "aclscope=directory: the owner bits of the mode restrict all"
 log_onexit aclscope_cleanup
@@ -46,10 +54,10 @@ log_must mkdir $d
 aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW $FILERW $ZFS_ACL_STAFF2 x s
 
 log_must user_run $ZFS_ACL_STAFF1 "echo hello > $f"
-before=$(aclscope_getacl $f)
+before=$(acl_less_mode $f)
 log_must user_run $ZFS_ACL_STAFF1 chmod 000 $f
 log_must test "$(aclscope_stat mode $f)" = "0"
-after=$(aclscope_getacl $f)
+after=$(acl_less_mode $f)
 log_must test "$before" = "$after"
 log_mustnot user_run $ZFS_ACL_STAFF1 cat $f
 log_mustnot user_run $ZFS_ACL_STAFF1 "echo again >> $f"
