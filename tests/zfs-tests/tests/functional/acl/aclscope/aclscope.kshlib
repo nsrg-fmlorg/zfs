@@ -174,8 +174,9 @@ function aclscope_dir
 # Leave a directory an ACL that gives nobody anything.  setfacl -b makes
 # the trivial ACL of the mode the ACL itself implies, and under
 # aclscope=directory chmod leaves the ACL alone, so a chmod before it
-# does not close the directory.  Take group@ and everyone@ out by
-# position instead; owner@ grants nothing under aclscope=directory.
+# does not close the directory.  getfacl does not show owner@ and
+# group@, which grant nothing under aclscope=directory, so everyone@ is
+# all that is left to replace with an entry that gives nothing.
 #
 function aclscope_bare
 {
@@ -183,7 +184,7 @@ function aclscope_bare
 		log_must nfs4_setfacl -s A::OWNER@:rwaDdxtTnNcCoy $1
 	else
 		log_must setfacl -b $1
-		log_must setfacl -x 2 $1
+		log_must setfacl -a 0 everyone@::allow $1
 		log_must setfacl -x 1 $1
 	fi
 }
