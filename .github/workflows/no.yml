@@ -1,0 +1,149 @@
+name: acl-mode-named-owner
+
+on:
+  push:
+    branches: [acl-mode-named-owner-v2-ci]
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "lx fbsd repro style (space separated)"
+        default: "lx fbsd repro style"
+
+concurrency:
+  group: no-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # master + the write-bit change (openzfs/zfs#20348), and A on top.
+  BASE: 15873fcf4ae4afda346414ae8158e42862e7eb10
+  TIP: 26cac37517830f6f5570ad401dfc283559de84fc
+  # v1: the change on Linux as well, on the same base.
+  MASTER_UNCOND: 941c99407e5ab2b6614b7cb01b36ef201c4dc187
+  MASTER_A: 26cac37517830f6f5570ad401dfc283559de84fc
+  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3), and B on it.
+  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
+  PR16967_B: 5c4e0c1ccac2cee4d6159dec4a2d6f1268c15e3e
+  PR16967_B_BRANCH: acl-mode-named-owner-16967-v1
+
+jobs:
+  linux:
+    if: contains(inputs.jobs || 'lx fbsd repro style', 'lx ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted sparse
+          chmod a+rx $HOME
+      - name: Series, W=1 and sparse, ZTS
+        run: |
+          cp .github/workflows/scripts/no-linux.sh $RUNNER_TEMP/
+          bash $RUNNER_TEMP/no-linux.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: ${{ runner.temp }}/out
+
+  freebsd:
+    if: contains(inputs.jobs || 'fbsd', 'fbsd')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Series, warnings, ZTS
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          cp .github/workflows/scripts/no-freebsd.sh /var/tmp/
+          sh /var/tmp/no-freebsd.sh ${{ env.BASE }} ${{ env.TIP }} \
+            ${{ env.PR16967 }} ${{ env.PR16967_B }} ${{ env.PR16967_B_BRANCH }}
+      - name: Fetch results
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/no-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freebsd
+          path: out
+
+  repro:
+    if: contains(inputs.jobs || 'repro', 'repro')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh
+          git fetch -q https://github.com/zakinko/zfs.git $PR16967_B_BRANCH \
+            acl-mode-named-owner-v1-rebase
+      - name: Access on Linux, four builds; W=1 and sparse for B
+        run: |
+          cp .github/workflows/scripts/no-repro.sh $RUNNER_TEMP/
+          bash $RUNNER_TEMP/no-repro.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repro
+          path: ${{ runner.temp }}/out
+
+  style:
+    if: contains(inputs.jobs || 'style', 'style')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          git checkout -q $TIP
+          sudo apt-get purge -y snapd google-chrome-stable firefox
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck
+          sudo python -m pipx install --quiet flake8
+      - name: Build
+        run: |
+          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          git checkout config/zfs-build.m4
+      - name: Checkstyle A
+        run: make -j$(nproc) --no-print-directory --silent checkstyle
+      - name: Lint A
+        if: always()
+        run: make -j$(nproc) --no-print-directory --silent lint
+      - name: Checkstyle B
+        if: always()
+        run: |
+          git fetch -q https://github.com/zakinko/zfs.git $PR16967_B_BRANCH
+          git checkout -q -f $PR16967_B
+          for f in $(git diff --name-only $PR16967 $PR16967_B -- '*.c' '*.h'); do
+            ./scripts/cstyle.pl -cpP $f || exit 1
+          done
