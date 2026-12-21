@@ -1,0 +1,174 @@
+name: acl-trivial-write
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "fbsd fimg linux lcheck style (space separated)"
+        default: "fbsd fimg linux lcheck style"
+
+concurrency:
+  group: t2-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MASTER: 879cb38655bcb2fa662a0f4b3b0fcde66bcc05dd
+  # openzfs/zfs#20348, and the trivial-ACL change on top of it
+  V1: 15873fcf4ae4afda346414ae8158e42862e7eb10
+  V2: da9442b672d4a991617d7a91630ff965a5b7cd0e
+  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
+  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
+  JOBS: ${{ inputs.jobs || 'fbsd fimg linux lcheck style' }}
+
+jobs:
+  fbsd:
+    if: contains(inputs.jobs || 'fbsd', 'fbsd')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Series, -Wextra, new test on V1, ZTS -T acl on V2
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          cp .github/workflows/scripts/t2-freebsd.sh /var/tmp/
+          sh /var/tmp/t2-freebsd.sh ${{ env.V1 }} ${{ env.V2 }}
+      - name: Fetch results
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/amw-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fbsd
+          path: out
+
+  fimg:
+    if: contains(inputs.jobs || 'fimg', 'fimg')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Pools from base, V1 and V2
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          cp .github/workflows/scripts/t2-fimg.sh /var/tmp/
+          sh /var/tmp/t2-fimg.sh ${{ env.V1 }} ${{ env.V2 }}
+      - name: Fetch images
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/fu-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freebsd
+          path: out
+
+  linux:
+    needs: fimg
+    if: ${{ !cancelled() && needs.fimg.result == 'success' && contains(inputs.jobs || 'linux', 'linux') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: freebsd
+          path: ${{ runner.temp }}/fbsd
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh zstd
+      - name: Import on master, V1, V2, 16967, 16967+V1, 16967+V2
+        run: |
+          cp .github/workflows/scripts/t2-linux.sh $RUNNER_TEMP/
+          bash $RUNNER_TEMP/t2-linux.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: ${{ runner.temp }}/out
+
+  lcheck:
+    if: contains(inputs.jobs || 'lcheck', 'lcheck')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted
+          chmod a+rx $HOME
+      - name: Series, W=1 W=2 sparse, ZTS -T acl on V2, 16967 and 16967+V2
+        run: |
+          cp .github/workflows/scripts/t2-lcheck.sh $RUNNER_TEMP/
+          BASE=$V1 TIP=$V2 bash $RUNNER_TEMP/t2-lcheck.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lcheck
+          path: ${{ runner.temp }}/out
+
+  style:
+    if: contains(inputs.jobs || 'style', 'style')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          git checkout -q $V2
+          sudo apt-get purge -y snapd google-chrome-stable firefox
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck
+          sudo python -m pipx install --quiet flake8
+      - name: Build
+        run: |
+          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          git checkout config/zfs-build.m4
+      - name: Checkstyle
+        run: make -j$(nproc) --no-print-directory --silent checkstyle
+      - name: Commitcheck
+        if: always()
+        run: |
+          git log -2 --format='%h %s'
+          for c in $V1 $V2; do git checkout -q $c && make commitcheck || exit 1; done
+      - name: Lint
+        if: always()
+        run: make -j$(nproc) --no-print-directory --silent lint
