@@ -196,7 +196,7 @@ cat > $CONF <<EOF
 	smb ports = 445
 	server min protocol = SMB2
 	log file = $OUT/smblog/log.%m
-	log level = 3 vfs:10 acls:10 smb:10 locking:1
+	log level = 10
 	max log size = 0
 [z]
 	path = /s
