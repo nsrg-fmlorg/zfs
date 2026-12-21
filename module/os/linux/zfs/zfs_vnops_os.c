@@ -1376,7 +1376,8 @@ top:
 	}
 
 	dmu_tx_hold_sa_create(tx, acl_ids.z_aclp->z_acl_bytes +
-	    ZFS_SA_BASE_ATTR_SIZE);
+	    ZFS_SA_BASE_ATTR_SIZE +
+	    acl_ids.z_afslock_cnt * sizeof (uint64_t));
 
 	error = dmu_tx_assign(tx,
 	    (waited ? DMU_TX_NOTHROTTLE : 0) | DMU_TX_NOWAIT);
