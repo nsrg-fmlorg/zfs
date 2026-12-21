@@ -1,0 +1,136 @@
+name: aclscope-fbsd
+
+on:
+  push:
+    branches: [aclscope-freebsd-v1-repro-ci]
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "linux freebsd style mount (space separated)"
+        default: "linux freebsd style mount"
+
+concurrency:
+  group: aclscope-fbsd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE: 10184938ad9cfd1e4c8db46430c437594123987c
+  TIP: 348f4c1ce74ba911aba83c12d52ad0707107a7c5
+
+jobs:
+  linux:
+    if: contains(inputs.jobs || 'linux', 'linux')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted sparse
+          chmod a+rx $HOME
+      - name: Series, W=1, ZTS
+        run: bash .github/workflows/scripts/aclscope-fbsd-linux.sh
+      - name: Kernel log
+        if: always()
+        run: sudo dmesg | tail -60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: ${{ runner.temp }}/out
+
+  freebsd:
+    if: contains(inputs.jobs || 'linux', 'freebsd')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Series, warnings, ZTS
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          sh .github/workflows/scripts/aclscope-fbsd-freebsd.sh ${{ env.BASE }} ${{ env.TIP }}
+      - name: Fetch results
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/aclscope-fbsd-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freebsd
+          path: out
+
+  # A pool made on FreeBSD with aclscope=directory, imported on Linux:
+  # the dataset that has it must not mount, the others must.
+  mount:
+    if: contains(inputs.jobs || 'linux', 'mount')
+    needs: freebsd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: freebsd
+          path: ${{ runner.temp }}/fbsd
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) libtool-bin
+      - name: Import on Linux
+        run: bash .github/workflows/scripts/aclscope-fbsd-mount.sh $RUNNER_TEMP/fbsd/xpool.img
+
+  # As upstream's checkstyle job: style, lint and ABI on the tip.
+  style:
+    if: contains(inputs.jobs || 'linux', 'style')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          git checkout -q $TIP
+          sudo apt-get purge -y snapd google-chrome-stable firefox
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck
+          sudo python -m pipx install --quiet flake8
+      - name: Build
+        run: |
+          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          git checkout config/zfs-build.m4
+      - name: Checkstyle
+        run: make -j$(nproc) --no-print-directory --silent checkstyle
+      - name: Lint
+        if: always()
+        run: make -j$(nproc) --no-print-directory --silent lint
+      - name: CheckABI
+        if: always()
+        run: |
+          docker run -v $PWD:/source ghcr.io/openzfs/libabigail \
+            make -j$(nproc) --no-print-directory --silent checkabi
