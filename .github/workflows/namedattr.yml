@@ -1,0 +1,24 @@
+name: namedattr-stock
+
+on:
+  push:
+    branches: [namedattr-stock]
+
+jobs:
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Named attributes and extattrs on stock ZFS
+        shell: freebsd {0}
+        run: |
+          freebsd-version -ku
+          cd $GITHUB_WORKSPACE
+          sh .github/workflows/scripts/namedattr.sh 2>&1
