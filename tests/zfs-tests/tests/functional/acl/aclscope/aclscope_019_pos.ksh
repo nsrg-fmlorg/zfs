@@ -1,0 +1,68 @@
+#!/bin/ksh -p
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki
+#
+
+. $STF_SUITE/tests/functional/acl/aclscope/aclscope.kshlib
+
+#
+# DESCRIPTION:
+#	Under aclscope=directory, changing file flags and taking locks go
+#	on safely while rollbacks suspend the file system.
+#
+# STRATEGY:
+#	1. As staff1, set and clear the nodump flag and take a lock on a
+#	   file in a loop.
+#	2. Meanwhile roll the file system back to a snapshot over and over.
+#	3. Verify the system is still up and the file is there.
+#
+
+verify_runnable "global"
+
+function cleanup
+{
+	[[ -n $pid ]] && kill $pid 2>/dev/null
+	wait
+	datasetexists $TESTPOOL/$TESTFS@aclscope019 && \
+	    destroy_snapshot $TESTPOOL/$TESTFS@aclscope019
+	aclscope_cleanup
+}
+
+log_assert "aclscope=directory: flags and locks across rollbacks"
+log_onexit cleanup
+
+aclscope_on
+d=$TESTDIR/d
+f=$d/f
+log_must mkdir $d
+aclscope_dir $d $ZFS_ACL_STAFF1 $DIRRW $FILERW
+log_must user_run $ZFS_ACL_STAFF1 "echo hello > $f"
+log_must zfs snapshot $TESTPOOL/$TESTFS@aclscope019
+
+user_run $ZFS_ACL_STAFF1 "while :; do chflags nodump $f; chflags dump $f;
+    lockf -s -t 0 $f true; done" &
+pid=$!
+
+typeset -i i=0
+while ((i < 50)); do
+	log_must zfs rollback $TESTPOOL/$TESTFS@aclscope019
+	((i += 1))
+done
+kill $pid
+wait
+pid=
+
+log_must test -f $f
+log_pass "aclscope=directory: flags and locks across rollbacks"
