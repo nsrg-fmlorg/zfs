@@ -659,6 +659,21 @@ recv_begin_check_feature_flags_impl(uint64_t featureflags, spa_t *spa)
 	    !spa_feature_is_enabled(spa, SPA_FEATURE_LONGNAME))
 		return (SET_ERROR(ENOTSUP));
 
+	/*
+	 * A failure to set a received property does not fail the receive, so
+	 * refuse a file system with aclscope=directory here where that value
+	 * cannot be set.  It would be mounted with each file judged by its
+	 * own ACL, which may let in whom the directory's ACL keeps out.
+	 */
+	if (featureflags & DMU_BACKUP_FEATURE_ACLSCOPE) {
+#ifdef __FreeBSD__
+		if (!spa_feature_is_enabled(spa, SPA_FEATURE_ACLSCOPE))
+			return (SET_ERROR(ENOTSUP));
+#else
+		return (SET_ERROR(ENOTSUP));
+#endif
+	}
+
 	return (0);
 }
 
