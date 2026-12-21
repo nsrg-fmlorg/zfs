@@ -222,11 +222,16 @@ class AFS:
     def caller_access(self, w, d):
         return w("sh", argv=["fs", "getcalleraccess", "-path", d])["out"]
 
+    def acl_text(self, w, d):
+        out = w("sh", argv=["fs", "listacl", "-path", d])["out"]
+        return out.splitlines()[1:]
+
 
 # AFS right -> FreeBSD setfacl letters (DESIGN.md 2026-12-11, section 3).
-# A-H have no counterpart in this ZFS and are dropped; k is set apart.
+# k and A-H have no counterpart in this ZFS; they are dropped.
 DIRBITS = {"l": "rxacs", "i": "wp", "d": "D", "a": "C"}
-FILEBITS = {"l": "ac", "r": "rxaRcs", "d": "d", "w": "wpAW"}
+# A file's status (read_attributes) comes from r alone, as CHK_FETCHSTATUS.
+FILEBITS = {"l": "c", "r": "rxaRcs", "d": "d", "w": "wpAW"}
 
 
 def zfs_perms(rights, table):
@@ -288,6 +293,10 @@ class ZFS:
 
     def caller_access(self, w, d):
         return ""
+
+    def acl_text(self, w, d):
+        out = w("sh", argv=["getfacl", "-q", d])["out"]
+        return [x for x in out.splitlines() if not x.startswith("#")]
 
 
 # --- the table -----------------------------------------------------------------
@@ -392,6 +401,13 @@ def drive(be, root, out):
             if ca:
                 row["caller_access"] = ca.strip().splitlines()[-1][:120]
             rows.append(row)
+            if op == "mkdir" and res == "OK":
+                # SAFSS_MakeDir() copies the parent's access list as it
+                # is: does the new directory's ACL equal its parent's?
+                acl = [be.acl_text(A, x) for x in (a["d"], a["new"])]
+                rows.append(dict(row, op="mkdir_acl",
+                                 result="SAME" if acl[0] == acl[1] else
+                                 "DIFF", after_flush=None))
         print("%s %-8s %04o %d rows %ds" % (subj, r or "-", m, len(rows),
                                              time.time() - t0), flush=True)
     with open(out, "w") as fp:

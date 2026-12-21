@@ -81,10 +81,11 @@ RULES = {
         "execute があれば delete_child 無しで消させる (zfs_zaccess_delete の POSIX 互換)",
         "afsfileprocs.c 3408, 3741, 4715 (CheckWriteMode の PRSFS_DELETE)、zfs_acl.c zfs_zaccess_delete"),
     "exec-owner-insert": (
-        "ZFS (原因未確認)",
-        "持ち主で i (r 無し) の 0755 の file: AFS は execve が通り、shell が script を読めず"
-        "exit 2。ZFS は execve が EACCES",
-        "記録がない (cache manager の exec の検査は未読)"),
+        "台の前提 (shell)",
+        "持ち主で i (r 無し) の 0755 の script: 両方とも execve は通り、shell が script を"
+        "開けずに終わる。終了コードが Debian の dash は 2、FreeBSD の sh は 126 (開けない"
+        "ときは 126、無いときは 127)",
+        "FreeBSD bin/sh/input.c setinputfile()"),
 }
 
 
