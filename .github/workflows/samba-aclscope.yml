@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZFS_REF: 5fb1921a6cde6b5c97298ea97b986a0800bafcbe
+  ZFS_REF: 9696b518ef5ba8b3636381ebd39dd98bb70dd98d
 
 jobs:
   freebsd:
@@ -24,7 +24,7 @@ jobs:
         with: { path: nz }
       - uses: actions/checkout@v4
         with:
-          repository: zakinko/zfs
+          repository: nsrg-fmlorg/zfs
           ref: ${{ env.ZFS_REF }}
           path: zfs
       - uses: vmactions/freebsd-vm@v1
@@ -50,7 +50,7 @@ jobs:
         with: { path: nz }
       - uses: actions/checkout@v4
         with:
-          repository: zakinko/zfs
+          repository: nsrg-fmlorg/zfs
           ref: ${{ env.ZFS_REF }}
           path: zfs
       - name: Packages
