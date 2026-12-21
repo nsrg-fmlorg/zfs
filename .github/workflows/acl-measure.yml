@@ -1,0 +1,63 @@
+name: acl-measure
+
+on:
+  push:
+    branches: [acl-measure-v1]
+  workflow_dispatch:
+
+concurrency:
+  group: acl-measure-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # openzfs/zfs#16967 (truenas nfsacl-1), the only Linux tree with an
+  # NFSv4 ACL interface.
+  PR_SHA: 9ed30700ad35abe707d5e578166734bf3dc6c179
+
+jobs:
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Measure
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          sh acl-measure/fbsd.sh 2>&1
+
+  linux:
+    # openzfs/zfs#16967 builds against kernels up to 6.15.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r)
+      - name: Build openzfs#16967
+        run: |
+          git clone -q --filter=blob:none https://github.com/truenas/zfs.git pr
+          cd pr && git checkout -q $PR_SHA
+          ./autogen.sh > /dev/null && ./configure --with-config=all > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          sudo make install > /dev/null && sudo ldconfig
+          K=/lib/modules/$(uname -r)
+          sudo mkdir -p $K/updates
+          for m in spl zfs; do
+            sudo cp $(find $K/extra -name "$m.ko*" | head -1) $K/updates/
+          done
+          sudo depmod -a && sudo modprobe zfs
+          cat /sys/module/zfs/version
+      - name: Measure
+        run: sh acl-measure/linux.sh ${{ runner.temp }}/m 2>&1
