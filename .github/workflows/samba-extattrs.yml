@@ -1,0 +1,36 @@
+name: samba-extattrs
+
+# Does a Windows access mask survive Samba's vfs_zfsacl into a ZFS
+# NFSv4 ACL bit for bit, and which bit decides EA and ADS access over
+# SMB.  Stock FreeBSD ZFS, no build.
+
+on:
+  # workflow_dispatch alone is refused while the file is not on the
+  # default branch, so a push to this one branch starts it.
+  push:
+    branches: [samba-extattrs-v1]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+          run: sh $GITHUB_WORKSPACE/samba-extattrs/probe.sh $GITHUB_WORKSPACE/samba-extattrs
+      - name: Fetch
+        if: always()
+        run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: freebsd, path: out }
