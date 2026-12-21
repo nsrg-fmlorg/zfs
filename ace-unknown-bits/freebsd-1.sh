@@ -26,7 +26,8 @@ setfacl -a 0 everyone@:r::allow /t/fs/setfacl; echo "setfacl rc $?"
 getfacl -n /t/fs/setfacl
 
 # NFSv4.1 loopback through the FreeBSD client.
-printf '/t/fs -maproot=root 127.0.0.1\nV4: / 127.0.0.1\n' > /etc/exports
+printf '/t/fs -maproot=root\nV4: /\n' > /etc/exports
+sysctl vfs.nfsd.nfs_privport=0
 sysrc rpcbind_enable=YES mountd_enable=YES nfs_server_enable=YES \
     nfsv4_server_enable=YES nfsuserd_enable=YES
 service rpcbind start; service nfsuserd start; service mountd start

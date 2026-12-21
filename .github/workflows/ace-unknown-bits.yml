@@ -19,7 +19,8 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    # openzfs/zfs#16967 builds against kernels up to 6.15; 24.04 has 7.0.
+    runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
