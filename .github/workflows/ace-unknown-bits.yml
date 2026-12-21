@@ -88,7 +88,8 @@ jobs:
           cat /var/tmp/ace-1.log; exit $rc
       - name: Linux NFSv4.1 client against FreeBSD nfsd
         run: |
-          sudo apt-get install -y -qq nfs-common
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nfs-common tshark tcpdump
           sh ace-unknown-bits/linux-host-nfs.sh 2>&1 | tee linux-client.log
       - name: Read back and zdb
         if: always()
@@ -102,7 +103,7 @@ jobs:
         run: |
           mkdir -p out
           scp -r freebsd:/var/tmp/ace/out/. out/ || true
-          cp linux-client.log out/ || true
+          cp linux-client.log nfs-decode.txt nfs.pcap out/ || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -13,9 +13,15 @@ if ! sudo mount -t nfs4 -o vers=4.1,port=12049,proto=tcp 127.0.0.1:/t/fs /mnt/n;
 	ssh freebsd 'cat /etc/exports; showmount -e 127.0.0.1; sysctl vfs.nfsd; tail -30 /var/log/messages'
 	exit 1
 fi
+sudo tcpdump -i lo -s 0 -w $PWD/nfs.pcap tcp port 12049 > /dev/null 2>&1 &
+sleep 2
 for m in 0 0x00200000 0x00400000 0x00800000 0x00E00000 0x01000000; do
 	f=/mnt/n/lnx-$m; sudo touch $f
 	sudo ./lx_ace nfs set $f $m
 	sudo ./lx_ace nfs get $f
 done
 sudo umount /mnt/n
+sleep 2; sudo pkill -x tcpdump; sleep 1
+# The status of each SETATTR, as the server sent it.
+sudo tshark -r $PWD/nfs.pcap -d tcp.port==12049,rpc -O nfs -V > nfs-decode.txt 2>&1
+grep -n -i -E 'setattr|status|mask' nfs-decode.txt | head -200

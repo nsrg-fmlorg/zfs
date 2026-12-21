@@ -19,5 +19,8 @@ for f in /t/fs/*; do sudo ./lx_ace zfs get $f; done
 sudo zpool sync t
 ls -li /t/fs
 cp ace-unknown-bits/zdbscan.sh .
-sudo sh ./zdbscan.sh t t/fs fs $O
-sudo zpool destroy t
+# zdb finds no cachefile for a pool imported with -d here; read the
+# exported pool's labels instead.
+sudo zpool export t
+sudo ZDB="zdb -e -p $(dirname $O)" sh ./zdbscan.sh t t/fs fs $O
+sudo zpool import -d $(dirname $O) t && sudo zpool destroy t
