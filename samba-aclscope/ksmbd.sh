@@ -22,6 +22,7 @@ cacls() { u=$1; share=$2; shift 2; smbcacls //127.0.0.1/$share -U "$u%$PW" "$@";
 st() { stat -c '%Y %A %U' "$1"; }
 
 pkill -x smbd; sleep 2
+apt-get install -y -qq ksmbd-tools >/dev/null 2>&1 || { say "no ksmbd-tools"; exit 0; }
 modprobe ksmbd || { say "no ksmbd module"; exit 0; }
 uname -r >> $P
 modinfo ksmbd 2>/dev/null | grep -E '^(version|filename)' >> $P
@@ -86,6 +87,8 @@ run "read-local carol d1/f" "the directory gives carol l only" asuser carol "cat
 run "read-ksmbd carol kx d1/f" "" smb carol kx "get d1/f /dev/stdout"
 run "sd-ksmbd bob kx d1/f" "" cacls alice kx d1/f --numeric
 
+say "# mountd log"
+journalctl --no-pager -o cat 2>/dev/null | grep -i ksmbd | grep -v 'ksmbd: ' | tail -40 | sed "s/^/    /" >> $P
 say "# kernel log"
 dmesg | grep -i ksmbd | tail -60 | sed "s/^/    /" >> $P
 say "# end"
