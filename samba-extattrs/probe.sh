@@ -31,6 +31,11 @@ sp=$(pkg search -q '^samba4[0-9]*-' | sort -V | tail -1)
 pkg install -y $sp >/dev/null || exit 1
 { freebsd-version -k; echo "$sp"; zfs version; smbd -V; } | tee -a $P
 
+PY=python3
+for p in /usr/local/bin/python3.*; do
+	$p -c 'import samba' 2>/dev/null && PY=$p
+done
+echo "python $PY" >> $P
 pw groupadd alice -g 2001; pw useradd alice -u 2001 -g alice -m -s /bin/sh
 pw groupadd bob -g 2002; pw useradd bob -u 2002 -g bob -m -s /bin/sh
 
@@ -84,9 +89,6 @@ for b in 0x00000001 0x00000002 0x00000004 0x00000008 0x00000010 \
 		    "ACL:$ALICE:ALLOWED/0x0/FULL,ACL:$BOB:$t/0x0/$b"
 		run "getfacl $f" getfacl -n /s/$f
 		run "smbcacls $f" cacls alice $f --numeric
-		obj=$(ls -i /s/$f | awk '{print $1}')
-		zdb -dddddd tank/s $obj > $OUT/zdb.$f 2>&1
-		run "zdb $f" sh -c "grep -i -E 'ace|mask|type' $OUT/zdb.$f | head -20"
 	done
 done
 
@@ -99,7 +101,7 @@ for d in none 0x00000008 0x00000010 0x00000001 0x00000002 0x00000004 \
 	f=e$d
 	echo data > /s/$f; chown alice /s/$f
 	cacls alice $f --set "ACL:$ALICE:ALLOWED/0x0/FULL,ACL:$BOB:ALLOWED/0x0/FULL" >/dev/null 2>&1
-	run "seed-ea $f" smb alice "setea $f user.e1 v1"
+	run "seed-ea $f" smb alice "setea $f e1 v1"
 	run "seed-ads $f" smb alice "put /etc/hosts $f:ads1"
 	if [ $d = none ]; then
 		acl="ACL:$ALICE:ALLOWED/0x0/FULL,ACL:$BOB:ALLOWED/0x0/FULL"
@@ -111,19 +113,27 @@ for d in none 0x00000008 0x00000010 0x00000001 0x00000002 0x00000004 \
 	run "smbcacls $f" cacls bob $f --numeric
 	say "# -- bob, deny $d"
 	run "bob geteas $f" smb bob "geteas $f"
-	run "bob setea $f" smb bob "setea $f user.e2 v2"
+	run "bob setea $f" smb bob "setea $f e2 v2"
 	run "bob allinfo $f" smb bob "allinfo $f"
 	run "bob get-ads $f" smb bob "get $f:ads1 /dev/stdout"
 	run "bob put-ads $f" smb bob "put /etc/hosts $f:ads2"
-	run "bob get-data $f" smb bob "get $f /dev/stdout"
+	# exact masks: READ_DATA or WRITE_DATA, with SYNCHRONIZE as
+	# Windows sends it, and nothing else
+	run "bob read-ads 0x100001 $f" $PY $HERE/open_rw.py bob $PW z "$f:ads1" 0x100001 r
+	run "bob write-ads 0x100002 $f" $PY $HERE/open_rw.py bob $PW z "$f:ads1" 0x100002 w
+	run "bob read-data 0x100001 $f" $PY $HERE/open_rw.py bob $PW z "$f" 0x100001 r
+	run "bob write-data 0x100002 $f" $PY $HERE/open_rw.py bob $PW z "$f" 0x100002 w
+	run "bob read-ads 0x8 $f" $PY $HERE/open_rw.py bob $PW z "$f:ads1" 0x100008 r
+	run "bob write-ads 0x10 $f" $PY $HERE/open_rw.py bob $PW z "$f:ads1" 0x100010 w
 	run "local bob lsextattr $f" su -m bob -c "lsextattr user /s/$f"
 	run "local bob getextattr $f" su -m bob -c "getextattr -q user DosStream.ads1:\\\$DATA /s/$f | head -c 40"
 	run "local bob setextattr $f" su -m bob -c "setextattr user zz 1 /s/$f"
 	run "after lsextattr $f" lsextattr user /s/$f
+	run "after ea values $f" sh -c "for a in e1 e2; do getextattr -q user \$a /s/$f; done"
 done
 # What smbd asked the ACL for: the access masks in its open path.
-grep -h -E 'access_mask|smbd_check_access_rights|desired_access|NT_STATUS_ACCESS_DENIED' \
-    $OUT/smblog/log.* | sort | uniq -c | sort -rn | head -80 > $OUT/smblog-summary.txt
+grep -h -o -E 'fname=e[^ ]* dos_attrs=0x[0-9a-f]* access_mask=0x[0-9a-f]*' \
+    $OUT/smblog/log.* | sort | uniq -c > $OUT/smblog-summary.txt
 say
 say "# end"
 cat $P
