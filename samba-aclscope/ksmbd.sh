@@ -31,6 +31,9 @@ cat > /etc/ksmbd/ksmbd.conf <<EOC
 [global]
 	workgroup = TEST
 	server min protocol = SMB2_10
+[kt]
+	path = /var/tmp/kt
+	read only = no
 [kz]
 	path = /s
 	read only = no
@@ -40,9 +43,13 @@ cat > /etc/ksmbd/ksmbd.conf <<EOC
 	acl xattr = yes
 EOC
 for u in alice bob carol; do ksmbd.adduser -a $u -p $PW >> $P 2>&1; done
+mkdir -p /var/tmp/kt; echo ctl > /var/tmp/kt/c; chmod -R a+rwX /var/tmp/kt
 ksmbd.mountd >> $P 2>&1 || { say "mountd failed"; exit 0; }
 sleep 3
 
+ksmbd.control -d all >> $P 2>&1
+run "control-ksmbd alice kt" "a share off ZFS" smb alice kt "get c /dev/stdout"
+run "control-ksmbd-smb2 alice kt" "" smbclient //127.0.0.1/kt -U "alice%$PW" -m SMB2 -c "get c /dev/stdout"
 say "# ---- reading and listing"
 for u in alice bob carol; do
 	run "read-ksmbd $u d1/f" "" smb $u kz "get d1/f /dev/stdout"
@@ -79,6 +86,8 @@ run "read-local carol d1/f" "the directory gives carol l only" asuser carol "cat
 run "read-ksmbd carol kx d1/f" "" smb carol kx "get d1/f /dev/stdout"
 run "sd-ksmbd bob kx d1/f" "" cacls alice kx d1/f --numeric
 
+say "# kernel log"
+dmesg | grep -i ksmbd | tail -60 | sed "s/^/    /" >> $P
 say "# end"
 ksmbd.control -s >/dev/null 2>&1
 exit 0

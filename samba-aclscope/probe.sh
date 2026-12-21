@@ -226,6 +226,14 @@ for u in alice bob carol; do
 done
 smbd -D -s $CONF
 sleep 3
+# The fourth run on Linux found no smbd listening; say why if so.
+if ! pgrep -x smbd >/dev/null; then
+	say "# smbd did not start"
+	testparm -s $CONF 2>&1 | tail -5 | sed 's/^/    /' >> $P
+	timeout 10 smbd -F -S -s $CONF -d 3 2>&1 | tail -30 | sed 's/^/    /' >> $P
+	smbd -D -s $CONF; sleep 3
+fi
+pgrep -lx smbd | head -2 >> $P
 say "# smb.conf"; sed 's/^/    /' $CONF >> $P
 
 say
@@ -303,6 +311,8 @@ run "acl d1/q" "carol owns q, has l" getacl /s/d1/q
 run "getacl-local carol d1/q" "" asuser carol "$( [ $OS = freebsd ] && echo getfacl || echo nfs4_getfacl) /s/d1/q"
 run "sd-smb carol d1/q" "READ_CONTROL" cacls carol z d1/q --numeric
 run "setacl-smb carol d1/q" "WRITE_DAC" cacls carol z d1/q --add 'ACL:S-1-1-0:ALLOWED/0x0/READ'
+run "setacl-smb carol d1/q dacl only" "WRITE_DAC alone, no WRITE_OWNER" \
+    cacls carol z d1/q --set-security-info=0x4 --add 'ACL:S-1-1-0:ALLOWED/0x0/READ'
 run "sd-smb bob d1/q" "not the owner" cacls bob z d1/q --numeric
 run "setacl-smb alice z d1/f again" "" cacls alice z d1/f --add 'ACL:S-1-1-0:ALLOWED/0x0/READ'
 
