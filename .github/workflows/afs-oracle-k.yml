@@ -1,0 +1,53 @@
+name: afs-oracle-k
+
+# The ZFS side of the OpenAFS comparison (afs-oracle/afs.json is the
+# OpenAFS side, measured once and kept), against a commit of
+# nsrg-fmlorg/zfs.
+
+on:
+  push:
+    branches: [afs-oracle-k]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZFS_REF: d21b92de3
+
+jobs:
+  zfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: nz }
+      - uses: actions/checkout@v4
+        with:
+          repository: nsrg-fmlorg/zfs
+          ref: aclscope-k-v1-ci
+          fetch-depth: 0
+          path: zfs
+      - run: cd zfs && git checkout -q ${{ env.ZFS_REF }} && git log -1 --oneline
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          sync: rsync
+          copyback: false
+          run: |
+            cd $GITHUB_WORKSPACE/zfs
+            sh $GITHUB_WORKSPACE/nz/afs-oracle/zfs-freebsd.sh $GITHUB_WORKSPACE/nz/afs-oracle
+      - name: Fetch
+        if: always()
+        run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ || true
+      - name: Compare
+        run: |
+          cd out
+          python3 ../nz/afs-oracle/compare.py ../nz/afs-oracle/afs.json zfs.json .
+          python3 ../nz/afs-oracle/classify.py diff.csv diff-classified.csv
+          cut -d, -f1 diff-classified.csv | sort | uniq -c || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: zfs, path: out }
