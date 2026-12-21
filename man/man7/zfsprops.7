@@ -836,6 +836,11 @@ has not kept in step with the mode in the meantime.
 A snapshot is judged by the value the property had when it was
 mounted.
 .Pp
+A file that already has names in more than one directory is judged by the
+directory it was last linked into.
+.Xr zfs_aclscope_links 1
+lists such files.
+.Pp
 Only
 .Fx
 implements
