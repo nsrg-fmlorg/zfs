@@ -1,4 +1,4 @@
-name: afs-oracle-k
+name: afs-oracle-fbsd
 
 # The ZFS side of the OpenAFS comparison (afs-oracle/afs.json is the
 # OpenAFS side, measured once and kept), against a commit of
@@ -6,7 +6,7 @@ name: afs-oracle-k
 
 on:
   push:
-    branches: [afs-oracle-k]
+    branches: [afs-oracle-fbsd]
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZFS_REF: "f3a00bb82926ffced9bc66fd7f6a89c70daccfe5"
+  ZFS_REF: "1201249ddb347c400996b88384f4698a0aec305f"
 
 jobs:
   zfs:
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nsrg-fmlorg/zfs
-          ref: aclscope-k-v1-ci
+          ref: aclscope-freebsd-v1-ci
           fetch-depth: 0
           path: zfs
       - run: cd zfs && git checkout -q ${{ env.ZFS_REF }} && git log -1 --oneline
