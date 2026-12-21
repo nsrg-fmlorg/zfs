@@ -1,0 +1,107 @@
+#!/bin/sh
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki
+#
+
+#
+# Under aclscope=directory a file is judged by the one directory that
+# its SA_ZPL_PARENT names, which is the directory it was last linked
+# into.  List the files of a mounted file system that have a name in a
+# directory other than that one, or more links than this walk finds,
+# with the directory that decides for each where it can be found, so
+# that they can be moved or relinked before the property is set.  A
+# file that was linked into another directory and lost that name there
+# keeps the other directory, so every file is asked, not only those
+# with more than one link; this costs one zfs_ids_to_path per file.
+# In the listing, a tab or newline in a name is shown as "?".
+#
+# Exits 0 when there is none, 1 when some were listed, 2 on error.
+#
+
+usage()
+{
+	echo "usage: $0 <mountpoint>" >&2
+	exit 2
+}
+
+[ $# -eq 1 ] || usage
+mnt=${1%/}
+[ -n "$mnt" ] || mnt=/
+ds=$(zfs list -H -o name "$mnt" 2>/dev/null) || {
+	echo "$0: $mnt is not a mounted ZFS file system" >&2
+	exit 2
+}
+pool=${ds%%/*}
+osid=$(zfs get -H -o value objsetid "$ds")
+case $(uname -s) in
+FreeBSD)	statopt=-f statfmt="%i %l" ;;
+*)		statopt=-c statfmt="%i %h" ;;
+esac
+
+# One line per name: inode, links, its directory, the name, and the
+# directory SA_ZPL_PARENT names (empty when the parent has no name for
+# the file, where zfs_ids_to_path gives "<dataset>:<0x...>", not a path), each with tab and newline shown as "?".
+list=$(find "$mnt" -xdev ! -type d -exec sh -c '
+	pool=$1 osid=$2 statopt=$3 statfmt=$4
+	shift 4
+	esc() { printf "%s" "$1" | tr "\t\n" "??"; }
+	for f in "$@"; do
+		il=$(stat "$statopt" "$statfmt" -- "$f") || continue
+		ino=${il%% *}
+		p=$(zfs_ids_to_path "$pool" "$osid" "$ino" 2>/dev/null)
+		pd=
+		case $p in
+		/*)	pd=$(esc "${p%/*}") ;;
+		esac
+		printf "%s\t%s\t%s\t%s\t%s\n" "$ino" "${il#* }" \
+		    "$(esc "${f%/*}")" \
+		    "$(esc "$f")" "$pd"
+	done' sh "$pool" "$osid" "$statopt" "$statfmt" {} + |
+    sort -t '	' -k1,1n | awk -F '	' '
+	function flush() {
+		if (cur != "" && (bad || nname < nlink))
+			print cur "\t" nlink "\t" nname "\t" ndir "\t" \
+			    parent "\t" names
+	}
+	$1 != cur {
+		flush(); cur = $1; nlink = $2; nname = 0; ndir = 0
+		names = ""; bad = 0; parent = $5; split("", seen)
+	}
+	{
+		nname++
+		names = names (names == "" ? "" : "\t") $4
+		if (!($3 in seen)) { seen[$3] = 1; ndir++ }
+		if ($5 == "" || $3 != $5)
+			bad = 1
+	}
+	END { flush() }')
+
+[ -z "$list" ] && exit 0
+
+printf "%s\n" "$list" | while IFS= read -r line; do
+	ino=${line%%	*}; line=${line#*	}
+	nlink=${line%%	*}; line=${line#*	}
+	nname=${line%%	*}; line=${line#*	}
+	ndir=${line%%	*}; line=${line#*	}
+	parent=${line%%	*}; names=${line#*	}
+	echo "inode $ino: $nlink links, $nname found in $ndir directories"
+	printf "%s\n" "$names" | tr '\t' '\n' | sed 's/^/	/'
+	if [ -n "$parent" ]; then
+		echo "	decided by the directory $parent"
+	else
+		echo "	decided by a directory it has no name in"
+	fi
+done
+exit 1
