@@ -1,0 +1,41 @@
+name: doc-aclmode-rfc
+
+on:
+  push:
+    branches: [doc-aclmode-rfc-v1-ci]
+
+concurrency:
+  group: doc-aclmode-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TIP: e566d37be76dc7e143c0e9c19e122dbcf0bedea4
+
+jobs:
+  # A manual page change: upstream's checkstyle (which runs mancheck)
+  # and the manual rendered as man(1) shows it.
+  style:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          git checkout -q $TIP
+          sudo apt-get purge -y snapd google-chrome-stable firefox
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck
+          sudo python -m pipx install --quiet flake8
+      - name: Build
+        run: |
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+      - name: Checkstyle
+        run: make -j$(nproc) --no-print-directory --silent checkstyle
+      - name: Mandoc lint
+        run: |
+          mandoc -Tlint -Wwarning man/man7/zfsprops.7
+          MANWIDTH=80 man ./man/man7/zfsprops.7 | sed -n '/^ *aclinherit=/,/^ *acltype=/p'
