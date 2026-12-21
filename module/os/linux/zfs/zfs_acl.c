@@ -2109,6 +2109,8 @@ zfs_acl_dirscope_copy(zfs_acl_t *paclp)
 	return (aclp);
 }
 
+static void zfs_afslock_inherit(znode_t *, zfs_acl_ids_t *);
+
 /*
  * Create file system object initial permissions
  * including inheritable ACEs.
@@ -2218,6 +2220,7 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 		VERIFY0(zfs_acl_node_read(dzp, B_TRUE, &daclp, B_FALSE));
 		acl_ids->z_aclp = zfs_acl_dirscope_copy(daclp);
 		mutex_exit(&dzp->z_acl_lock);
+		zfs_afslock_inherit(dzp, acl_ids);
 	}
 
 	if (acl_ids->z_aclp == NULL) {
@@ -2274,8 +2277,13 @@ zfs_acl_ids_free(zfs_acl_ids_t *acl_ids)
 		zfs_acl_free(acl_ids->z_aclp);
 	if (acl_ids->z_fuidp)
 		zfs_fuid_info_free(acl_ids->z_fuidp);
+	if (acl_ids->z_afslock)
+		kmem_free(acl_ids->z_afslock,
+		    acl_ids->z_afslock_cnt * sizeof (uint64_t));
 	acl_ids->z_aclp = NULL;
 	acl_ids->z_fuidp = NULL;
+	acl_ids->z_afslock = NULL;
+	acl_ids->z_afslock_cnt = 0;
 }
 
 boolean_t
@@ -3091,6 +3099,322 @@ slow:
 	error = zfs_zaccess(zdp, ACE_EXECUTE, 0, B_FALSE, cr);
 	zfs_exit(ZTOZSB(zdp), FTAG);
 	return (error);
+}
+
+#define	ZFS_AFSLOCK_SCOPE(zp)	\
+	(ZFS_ACLSCOPE_DIR(ZTOZSB(zp)) && S_ISDIR(ZTOI(zp)->i_mode))
+#define	ZFS_AFSLOCK_ZACCESS(zp, mode, cr)	\
+	zfs_zaccess((zp), (mode), 0, B_FALSE, (cr))
+#define	ZFS_AFSLOCK_RELE(zp)	zrele(zp)
+
+/*
+ * AFS's lock right k (PRSFS_LOCK, src/libacl/prs_fs.h) under
+ * aclscope=directory.  A directory keeps the users and groups it gives
+ * k to in its ZPL_AFS_LOCK system attribute, one uint64 each, the type
+ * in the high 32 bits and the id in the low.  It is kept apart from the
+ * ACL so that NFSv4 clients neither see it nor drop it when they set the
+ * ACL, and an implementation that does not know the attribute passes it
+ * by, as it does any system attribute it has no name for.  It is set as
+ * text through the zfs.afs_lock extended attribute of the system
+ * namespace (system.zfs.afs_lock on Linux), with the rights that set the
+ * directory's ACL, and a new directory takes it from its parent as it
+ * takes the ACL (SAFSS_MakeDir(), src/viced/afsfileprocs.c).  Only a
+ * read lock looks at it (HandleLocking(), src/viced/afsfileprocs.c).
+ */
+static int
+zfs_afslock_read(znode_t *dzp, uint64_t **listp, int *cntp)
+{
+	zfsvfs_t	*zfsvfs = ZTOZSB(dzp);
+	uint64_t	*list;
+	int		size, error;
+
+	ASSERT(MUTEX_HELD(&dzp->z_acl_lock));
+	*listp = NULL;
+	*cntp = 0;
+	if (!zfsvfs->z_use_sa || !dzp->z_is_sa)
+		return (0);
+	error = sa_size(dzp->z_sa_hdl, SA_ZPL_AFS_LOCK(zfsvfs), &size);
+	if (error == ENOENT)
+		return (0);
+	if (error != 0)
+		return (error);
+	if (size <= 0 || size % sizeof (uint64_t) != 0 ||
+	    size > ZFS_AFSLOCK_MAX * sizeof (uint64_t))
+		return (SET_ERROR(EIO));
+	list = kmem_alloc(size, KM_SLEEP);
+	if ((error = sa_lookup(dzp->z_sa_hdl, SA_ZPL_AFS_LOCK(zfsvfs), list,
+	    size)) != 0) {
+		kmem_free(list, size);
+		return (error);
+	}
+	*listp = list;
+	*cntp = size / sizeof (uint64_t);
+	return (0);
+}
+
+/*
+ * The k list of dzp, to give a new directory, or NULL.
+ */
+static void
+zfs_afslock_inherit(znode_t *dzp, zfs_acl_ids_t *acl_ids)
+{
+	uint64_t	*list;
+	int		cnt;
+
+	mutex_enter(&dzp->z_acl_lock);
+	if (zfs_afslock_read(dzp, &list, &cnt) == 0) {
+		acl_ids->z_afslock = list;
+		acl_ids->z_afslock_cnt = cnt;
+	}
+	mutex_exit(&dzp->z_acl_lock);
+}
+
+/*
+ * Does the k list of the directory that decides for zp name cr?
+ */
+static boolean_t
+zfs_afslock_held(znode_t *zp, cred_t *cr)
+{
+	zfsvfs_t	*zfsvfs = ZTOZSB(zp);
+	znode_t		*dzp;
+	uint64_t	*list;
+	boolean_t	held = B_FALSE;
+	int		cnt;
+
+	if (zfs_acl_dirscope_parent(zp, &dzp) != 0)
+		return (B_FALSE);
+	mutex_enter(&dzp->z_acl_lock);
+	if (zfs_afslock_read(dzp, &list, &cnt) != 0)
+		cnt = 0;
+	mutex_exit(&dzp->z_acl_lock);
+	ZFS_AFSLOCK_RELE(dzp);
+	for (int i = 0; i < cnt && !held; i++) {
+		uint32_t id = ZFS_AFSLOCK_ID(list[i]);
+
+		switch (ZFS_AFSLOCK_TYPE(list[i])) {
+		case ZFS_AFSLOCK_USER:
+			held = (crgetuid(cr) == id);
+			break;
+		case ZFS_AFSLOCK_GROUP:
+			held = zfs_groupmember(zfsvfs, id, cr);
+			break;
+		case ZFS_AFSLOCK_EVERYONE:
+			held = B_TRUE;
+			break;
+		}
+	}
+	if (list != NULL)
+		kmem_free(list, cnt * sizeof (uint64_t));
+	return (held);
+}
+
+/*
+ * The k list of the directory zp as text, one "user:<uid>",
+ * "group:<gid>" or "everyone@" a line.  *bufp is *lenp bytes, for the
+ * caller to free, or NULL if the list is empty.
+ */
+int
+zfs_afslock_get(znode_t *zp, char **bufp, size_t *lenp, cred_t *cr)
+{
+	zfsvfs_t	*zfsvfs = ZTOZSB(zp);
+	uint64_t	*list;
+	char		*buf, *p;
+	size_t		len = 0;
+	int		cnt, error;
+
+	*bufp = NULL;
+	*lenp = 0;
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	if (!ZFS_AFSLOCK_SCOPE(zp)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(ENOTSUP));
+	}
+	if ((error = ZFS_AFSLOCK_ZACCESS(zp, ACE_READ_ACL, cr)) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+	mutex_enter(&zp->z_acl_lock);
+	error = zfs_afslock_read(zp, &list, &cnt);
+	mutex_exit(&zp->z_acl_lock);
+	zfs_exit(zfsvfs, FTAG);
+	if (error != 0 || cnt == 0)
+		return (error);
+
+	/* "group:4294967295\n" is the longest line */
+	buf = p = kmem_alloc(cnt * 18, KM_SLEEP);
+	for (int i = 0; i < cnt; i++) {
+		uint32_t id = ZFS_AFSLOCK_ID(list[i]);
+
+		switch (ZFS_AFSLOCK_TYPE(list[i])) {
+		case ZFS_AFSLOCK_USER:
+			p += snprintf(p, 18, "user:%u\n", id);
+			break;
+		case ZFS_AFSLOCK_GROUP:
+			p += snprintf(p, 18, "group:%u\n", id);
+			break;
+		case ZFS_AFSLOCK_EVERYONE:
+			p += snprintf(p, 18, "everyone@\n");
+			break;
+		}
+	}
+	kmem_free(list, cnt * sizeof (uint64_t));
+	len = p - buf;
+	if (len != 0) {
+		*bufp = kmem_alloc(len, KM_SLEEP);
+		memcpy(*bufp, buf, len);
+	}
+	kmem_free(buf, cnt * 18);
+	*lenp = len;
+	return (0);
+}
+
+/*
+ * Parse the text zfs_afslock_get() gives: entries apart by white space
+ * or commas.  An id is decimal and below 2^31, as ids above it are
+ * ephemeral FUIDs that name a different user or group on each import.
+ */
+static int
+zfs_afslock_parse(const char *buf, size_t len, uint64_t *list, int *cntp)
+{
+	const char	*p = buf, *end = buf + len;
+	int		cnt = 0;
+
+	for (;;) {
+		uint64_t type, id = 0;
+		const char *q;
+
+		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' ||
+		    *p == ','))
+			p++;
+		if (p == end || *p == '\0')
+			break;
+		for (q = p; q < end && *q != ' ' && *q != '\t' &&
+		    *q != '\n' && *q != ',' && *q != '\0'; q++)
+			;
+		if (cnt == ZFS_AFSLOCK_MAX)
+			return (SET_ERROR(E2BIG));
+		if (q - p == 9 && strncmp(p, "everyone@", 9) == 0) {
+			list[cnt++] = ZFS_AFSLOCK_ENTRY(ZFS_AFSLOCK_EVERYONE,
+			    0);
+			p = q;
+			continue;
+		}
+		if (q - p > 5 && strncmp(p, "user:", 5) == 0) {
+			type = ZFS_AFSLOCK_USER;
+			p += 5;
+		} else if (q - p > 6 && strncmp(p, "group:", 6) == 0) {
+			type = ZFS_AFSLOCK_GROUP;
+			p += 6;
+		} else {
+			return (SET_ERROR(EINVAL));
+		}
+		for (; p < q; p++) {
+			if (*p < '0' || *p > '9')
+				return (SET_ERROR(EINVAL));
+			id = id * 10 + (*p - '0');
+			if (id > INT32_MAX)
+				return (SET_ERROR(EINVAL));
+		}
+		list[cnt++] = ZFS_AFSLOCK_ENTRY(type, id);
+	}
+	*cntp = cnt;
+	return (0);
+}
+
+/*
+ * Replace the k list of the directory zp with what buf names; nothing
+ * takes the list away.  The change is not logged in the ZIL, so a crash
+ * before the transaction group syncs loses it, as it does a chmod on a
+ * dataset with sync=disabled.  Waiting for the sync here would let
+ * anyone with the right to set an ACL force pool-wide syncs at will.
+ */
+int
+zfs_afslock_set(znode_t *zp, const char *buf, size_t len, cred_t *cr)
+{
+	zfsvfs_t	*zfsvfs = ZTOZSB(zp);
+	uint64_t	*list;
+	dmu_tx_t	*tx;
+	int		cnt = 0, size, error;
+
+	if (len > ZFS_AFSLOCK_MAX * 18)
+		return (SET_ERROR(E2BIG));
+	list = kmem_alloc(ZFS_AFSLOCK_MAX * sizeof (uint64_t), KM_SLEEP);
+	if ((error = zfs_afslock_parse(buf, len, list, &cnt)) != 0)
+		goto out;
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		goto out;
+	if (!ZFS_AFSLOCK_SCOPE(zp) || !zfsvfs->z_use_sa || !zp->z_is_sa) {
+		error = SET_ERROR(ENOTSUP);
+		goto exit;
+	}
+	if (zp->z_pflags & ZFS_IMMUTABLE) {
+		error = SET_ERROR(EPERM);
+		goto exit;
+	}
+	if ((error = ZFS_AFSLOCK_ZACCESS(zp, ACE_WRITE_ACL, cr)) != 0)
+		goto exit;
+
+	tx = dmu_tx_create(zfsvfs->z_os);
+	dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_TRUE);
+	if ((error = dmu_tx_assign(tx, DMU_TX_WAIT)) != 0) {
+		dmu_tx_abort(tx);
+		goto exit;
+	}
+	mutex_enter(&zp->z_acl_lock);
+	if (cnt != 0) {
+		error = sa_update(zp->z_sa_hdl, SA_ZPL_AFS_LOCK(zfsvfs), list,
+		    cnt * sizeof (uint64_t), tx);
+	} else if (sa_size(zp->z_sa_hdl, SA_ZPL_AFS_LOCK(zfsvfs),
+	    &size) == 0) {
+		error = sa_remove(zp->z_sa_hdl, SA_ZPL_AFS_LOCK(zfsvfs), tx);
+	}
+	mutex_exit(&zp->z_acl_lock);
+	dmu_tx_commit(tx);
+exit:
+	zfs_exit(zfsvfs, FTAG);
+out:
+	kmem_free(list, ZFS_AFSLOCK_MAX * sizeof (uint64_t));
+	return (error);
+}
+
+/*
+ * Under aclscope=directory, may cr take a read lock (wrlock false) or a
+ * write lock on zp?  As AFS's HandleLocking() has it
+ * (src/viced/afsfileprocs.c, OpenAFS 1.4.5 and later): a read lock
+ * takes the lock right or the write right, a write lock the write
+ * right, and the owner with insert takes either.  The mode takes no
+ * part, as HandleLocking() does not look at it.  The lock right k is
+ * kept apart from the ACL; see zfs_afslock_read().  What is refused here
+ * is left to the privilege checks.
+ */
+int
+zfs_zaccess_dirscope_lock(znode_t *zp, boolean_t wrlock, cred_t *cr)
+{
+	struct inode	*ip = ZTOI(zp);
+	znode_t		*dzp;
+	uint32_t	working_mode = ACE_WRITE_DATA;
+	int		error;
+
+	if (!ZFS_ACLSCOPE_DIR(ZTOZSB(zp)) || S_ISDIR(ip->i_mode))
+		return (0);
+
+	error = zfs_zaccess_aces_check(zp, &working_mode, B_FALSE, cr,
+	    zfs_init_idmap);
+	if (error != 0 && !wrlock && zfs_afslock_held(zp, cr))
+		error = 0;
+	if (error != 0 && crgetuid(cr) == KUID_TO_SUID(ip->i_uid) &&
+	    zfs_acl_dirscope_parent(zp, &dzp) == 0) {
+		working_mode = ACE_ADD_FILE;
+		if (zfs_zaccess_aces_check(dzp, &working_mode, B_FALSE, cr,
+		    zfs_init_idmap) == 0)
+			error = 0;
+		zrele(dzp);
+	}
+	if (error == 0)
+		return (0);
+	return (secpolicy_vnode_access2(cr, ip, (uid_t)-1, 0,
+	    wrlock ? S_IWUSR : S_IRUSR));
 }
 
 /*

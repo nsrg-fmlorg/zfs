@@ -1458,6 +1458,74 @@ const struct address_space_operations zpl_address_space_operations = {
 #endif
 };
 
+#ifdef HAVE_LOCK_IS_WRITE
+/*
+ * Under aclscope=directory a lock is judged by the rights AFS asks for
+ * one; see zfs_zaccess_dirscope_lock().  The lock itself is the
+ * kernel's, as it is when a file system has no lock operations.
+ *
+ * Only from Linux 6.9, which has lock_is_write().  Before 6.7, lockd
+ * took a file system with ->lock for one that grants blocked locks by
+ * callback, which posix_lock_file() does not; 6.7 asks
+ * EXPORT_OP_ASYNC_LOCK instead.  Older kernels judge no locks.
+ */
+static int
+zpl_lock_check(struct file *filp, struct file_lock *fl)
+{
+	struct inode *ip = file_inode(filp);
+	zfsvfs_t *zfsvfs = ITOZSB(ip);
+	znode_t *zp = ITOZ(ip);
+	fstrans_cookie_t cookie;
+	cred_t *cr = CRED();
+	boolean_t wrlock;
+	int error;
+
+	if (lock_is_unlock(fl))
+		return (0);
+	wrlock = lock_is_write(fl);
+	if (!ZFS_ACLSCOPE_DIR(zfsvfs))
+		return (0);
+
+	/* The judging reads the SA, which a rollback can take away. */
+	if ((error = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	error = -zfs_zaccess_dirscope_lock(zp, wrlock, cr);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+	zpl_exit(zfsvfs, FTAG);
+	return (error);
+}
+
+static int
+zpl_lock(struct file *filp, int cmd, struct file_lock *fl)
+{
+	int error;
+
+	if (IS_GETLK(cmd)) {
+		posix_test_lock(filp, fl);
+		return (0);
+	}
+	if (cmd == F_CANCELLK)
+		return (0);
+	if ((error = zpl_lock_check(filp, fl)) != 0)
+		return (error);
+	return (posix_lock_file(filp, fl, NULL));
+}
+
+static int
+zpl_flock(struct file *filp, int cmd, struct file_lock *fl)
+{
+	int error;
+
+	(void) cmd;
+	if ((error = zpl_lock_check(filp, fl)) != 0)
+		return (error);
+	return (locks_lock_file_wait(filp, fl));
+}
+#endif /* HAVE_LOCK_IS_WRITE */
+
 const struct file_operations zpl_file_operations = {
 	.open		= zpl_open,
 	.release	= zpl_release,
@@ -1485,6 +1553,10 @@ const struct file_operations zpl_file_operations = {
 	.dedupe_file_range	= zpl_dedupe_file_range,
 #endif
 	.fadvise	= zpl_fadvise,
+#ifdef HAVE_LOCK_IS_WRITE
+	.lock		= zpl_lock,
+	.flock		= zpl_flock,
+#endif
 #ifdef HAVE_VFS_FOP_FLAGS
 	.fop_flags	=
 #ifdef FOP_DIO_PARALLEL_WRITE

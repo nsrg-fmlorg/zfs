@@ -2407,6 +2407,79 @@ static xattr_handler_t zpl_xattr_nfs4acl_handler = {
 };
 #endif
 
+/*
+ * system.zfs.afs_lock: the lock right k of a directory under
+ * aclscope=directory, as text; see zfs_afslock_read().  It is not
+ * listed, and the rights that set the directory's ACL set it.  The ids
+ * are those of the initial user namespace, so other namespaces may not
+ * use it (init_user_ns itself is exported to GPL modules only).
+ */
+#define	ZPL_AFSLOCK_XATTR	XATTR_SYSTEM_PREFIX ZFS_AFSLOCK_XATTR
+
+static int
+__zpl_xattr_afslock_get(struct inode *ip, const char *name, void *buffer,
+    size_t size)
+{
+	fstrans_cookie_t cookie;
+	cred_t *cr = CRED();
+	char *buf;
+	size_t len;
+	int error;
+
+	if (strcmp(name, "") != 0)
+		return (-EINVAL);
+	if (current_user_ns()->level != 0)
+		return (-EOPNOTSUPP);
+
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	error = -zfs_afslock_get(ITOZ(ip), &buf, &len, cr);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+	if (error != 0)
+		return (error);
+	if (len == 0)
+		return (-ENODATA);
+	if (size != 0 && len > size)
+		error = -ERANGE;
+	else if (size != 0)
+		memcpy(buffer, buf, len);
+	kmem_free(buf, len);
+	return (error != 0 ? error : len);
+}
+ZPL_XATTR_GET_WRAPPER(zpl_xattr_afslock_get);
+
+static int
+__zpl_xattr_afslock_set(zidmap_t *idmap, struct inode *ip, const char *name,
+    const void *value, size_t size, int flags)
+{
+	(void) flags;
+	fstrans_cookie_t cookie;
+	cred_t *cr = CRED();
+	int error;
+
+	if (strcmp(name, "") != 0)
+		return (-EINVAL);
+	if (idmap != zfs_init_idmap || current_user_ns()->level != 0)
+		return (-EOPNOTSUPP);
+	if (value == NULL)
+		size = 0;
+
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	error = -zfs_afslock_set(ITOZ(ip), value, size, cr);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+	return (error);
+}
+ZPL_XATTR_SET_WRAPPER(zpl_xattr_afslock_set);
+
+static xattr_handler_t zpl_xattr_afslock_handler = {
+	.name	= ZPL_AFSLOCK_XATTR,
+	.get	= zpl_xattr_afslock_get,
+	.set	= zpl_xattr_afslock_set,
+};
+
 xattr_handler_t *zpl_xattr_handlers[] = {
 	&zpl_xattr_security_handler,
 	&zpl_xattr_trusted_handler,
@@ -2419,6 +2492,7 @@ xattr_handler_t *zpl_xattr_handlers[] = {
 #ifndef HAVE_IOPS_NFS4_ACL
 	&zpl_xattr_nfs4acl_handler,
 #endif
+	&zpl_xattr_afslock_handler,
 	NULL
 };
 
@@ -2454,6 +2528,9 @@ zpl_xattr_handler(const char *name)
 	if (strcmp(name, NFS4ACL_XATTR) == 0)
 		return (&zpl_xattr_nfs4acl_handler);
 #endif
+
+	if (strcmp(name, ZPL_AFSLOCK_XATTR) == 0)
+		return (&zpl_xattr_afslock_handler);
 
 	return (NULL);
 }
