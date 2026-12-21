@@ -19,13 +19,13 @@ rw=$((3|Bm)); rwp=$((7|Bm)); r=$((1|Bm)); rwx=$((0x23|Bm)); rwxp=$((0x27|Bm)); r
 img=$RUNNER_TEMP/img
 mkdir -p $RUNNER_TEMP/vd
 for p in fb ff; do zstd -q -d -o $img-$p $RUNNER_TEMP/fbsd/$p.img.zst || exit 1; done
-git diff $BASE $TIP -- module/os/linux/zfs/zfs_acl.c > $RUNNER_TEMP/fix.diff
+git -C $GITHUB_WORKSPACE diff $BASE $TIP -- module/os/linux/zfs/zfs_acl.c > $RUNNER_TEMP/fix.diff
 [ -s $RUNNER_TEMP/fix.diff ] || exit 1
 T=
 
 build() { # label rev [patch]
 	local w=$RUNNER_TEMP/w-$1
-	git worktree add -q --detach $w $2 || exit 1
+	git -C $GITHUB_WORKSPACE worktree add -q --detach $w $2 || exit 1
 	if [ -n "${3:-}" ]; then
 		patch -d $w -f -p1 -i $3 < /dev/null || exit 1
 		git -C $w diff --stat
@@ -106,12 +106,13 @@ linux() { # build
 }
 
 {
+case " ${BUILDS:-all} " in *" all "*|*" master "*)
 build master $BASE
 fbsd master
 build master-fix $TIP
 fbsd master-fix
 build 16967 $PR16967
-fbsd 16967; linux 16967
+fbsd 16967; linux 16967;; esac
 build 16967-fix $PR16967 $RUNNER_TEMP/fix.diff
 fbsd 16967-fix; linux 16967-fix
 sudo $T/scripts/zfs.sh -u
