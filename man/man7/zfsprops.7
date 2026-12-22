@@ -744,6 +744,14 @@ An
 that is set is stored in the order it has.
 SMB clients move the entries that deny ahead of those that allow, and then the
 ones that name the owner or the owning group have effect at once.
+.Pp
+This value requires the
+.Sy aclmode_full
+feature, see
+.Xr zpool-features 7 .
+A file system that has it can only be received by a pool with that feature
+enabled.
+Releases before OpenZFS 2.3 do not notice, and receive it without the value.
 .El
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.
