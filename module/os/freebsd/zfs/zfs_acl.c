@@ -1312,9 +1312,66 @@ zfs_aclset_common(znode_t *zp, zfs_acl_t *aclp, cred_t *cr, dmu_tx_t *tx)
 	return (sa_bulk_update(zp->z_sa_hdl, bulk, count, tx));
 }
 
+/*
+ * The ACEs that have to come before those of owner@, group@ and everyone@
+ * when the mode gives a class less than one after it.
+ */
+static void *
+zfs_acl_chmod_head(zfs_acl_t *aclp, void *zacep, const trivial_acl_t *masks,
+    int *count, int *bytes)
+{
+	size_t		abstract_size = aclp->z_ops->ace_abstract_size();
+
+	if (masks->allow0) {
+		zfs_set_ace(aclp, zacep, masks->allow0, ALLOW, -1, ACE_OWNER);
+		zacep = (void *)((uintptr_t)zacep + abstract_size);
+		(*count)++;
+		*bytes += abstract_size;
+	}
+	if (masks->deny1) {
+		zfs_set_ace(aclp, zacep, masks->deny1, DENY, -1, ACE_OWNER);
+		zacep = (void *)((uintptr_t)zacep + abstract_size);
+		(*count)++;
+		*bytes += abstract_size;
+	}
+	if (masks->deny2) {
+		zfs_set_ace(aclp, zacep, masks->deny2, DENY, -1, OWNING_GROUP);
+		zacep = (void *)((uintptr_t)zacep + abstract_size);
+		(*count)++;
+		*bytes += abstract_size;
+	}
+
+	return (zacep);
+}
+
+/*
+ * With "aclmode" set to "full", whether the mode takes the place of an ACE of
+ * a named user or group.  It does for all that allow, and for those that
+ * name the owner or the owning group, which count towards the mode.  Other
+ * DENY ACEs only take away from what the mode gives, so they stay: chmod
+ * must not let in whom they keep out.
+ */
+static boolean_t
+zfs_ace_mode_replaces(znode_t *zp, uint16_t type, int entry_type, uint64_t who)
+{
+	switch (type) {
+	case ALLOW:
+	case ACE_ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+		return (B_TRUE);
+	case DENY:
+	case ACE_ACCESS_DENIED_OBJECT_ACE_TYPE:
+		if (entry_type == ACE_IDENTIFIER_GROUP)
+			return (who == zp->z_gid);
+		return (entry_type == 0 &&
+		    who == zp->z_uid);
+	default:
+		return (B_FALSE);
+	}
+}
+
 static void
 zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
-    zfs_acl_t *aclp)
+    znode_t *full_zp, zfs_acl_t *aclp)
 {
 	void		*acep = NULL;
 	uint64_t	who;
@@ -1338,24 +1395,10 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 	newnode = zfs_acl_node_alloc((abstract_size * 6) + aclp->z_acl_bytes);
 
 	zacep = newnode->z_acldata;
-	if (masks.allow0) {
-		zfs_set_ace(aclp, zacep, masks.allow0, ALLOW, -1, ACE_OWNER);
-		zacep = (void *)((uintptr_t)zacep + abstract_size);
-		new_count++;
-		new_bytes += abstract_size;
-	}
-	if (masks.deny1) {
-		zfs_set_ace(aclp, zacep, masks.deny1, DENY, -1, ACE_OWNER);
-		zacep = (void *)((uintptr_t)zacep + abstract_size);
-		new_count++;
-		new_bytes += abstract_size;
-	}
-	if (masks.deny2) {
-		zfs_set_ace(aclp, zacep, masks.deny2, DENY, -1, OWNING_GROUP);
-		zacep = (void *)((uintptr_t)zacep + abstract_size);
-		new_count++;
-		new_bytes += abstract_size;
-	}
+	/* DENY ACEs that "full" keeps go first, or these allow past them. */
+	if (full_zp == NULL)
+		zacep = zfs_acl_chmod_head(aclp, zacep, &masks, &new_count,
+		    &new_bytes);
 
 	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
 	    &iflags, &type))) {
@@ -1365,10 +1408,14 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 		 * into an equivalent pair of inherit-only and regular
 		 * ACEs, if they are inheritable.
 		 * Skip regular ACEs, which are replaced by the new mode.
+		 * With "aclmode" set to "full" this goes for most ACEs of
+		 * named users and groups as well.
 		 */
 		if (split && (entry_type == ACE_OWNER ||
 		    entry_type == OWNING_GROUP ||
-		    entry_type == ACE_EVERYONE)) {
+		    entry_type == ACE_EVERYONE ||
+		    (full_zp != NULL &&
+		    zfs_ace_mode_replaces(full_zp, type, entry_type, who)))) {
 			if (!isdir || !(iflags &
 			    (ACE_FILE_INHERIT_ACE|ACE_DIRECTORY_INHERIT_ACE)))
 				continue;
@@ -1417,6 +1464,9 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 		new_count++;
 		new_bytes += ace_size;
 	}
+	if (full_zp != NULL)
+		zacep = zfs_acl_chmod_head(aclp, zacep, &masks, &new_count,
+		    &new_bytes);
 	zfs_set_ace(aclp, zacep, masks.owner, ALLOW, -1, ACE_OWNER);
 	zacep = (void *)((uintptr_t)zacep + abstract_size);
 	zfs_set_ace(aclp, zacep, masks.group, ALLOW, -1, OWNING_GROUP);
@@ -1449,7 +1499,9 @@ zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
 	if (error == 0) {
 		(*aclp)->z_hints = zp->z_pflags & V4_ACL_WIDE_FLAGS;
 		zfs_acl_chmod(ZTOV(zp)->v_type, mode, B_TRUE,
-		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK), *aclp);
+		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK),
+		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_FULL) ? zp : NULL,
+		    *aclp);
 	}
 	mutex_exit(&zp->z_acl_lock);
 
@@ -1726,7 +1778,7 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH_X)
 				trim = B_TRUE;
 			zfs_acl_chmod(vap->va_type, acl_ids->z_mode, B_FALSE,
-			    trim, acl_ids->z_aclp);
+			    trim, NULL, acl_ids->z_aclp);
 		}
 	}
 
@@ -1922,6 +1974,102 @@ zfs_vsec_2_aclp(zfsvfs_t *zfsvfs, umode_t obj_type,
 }
 
 /*
+ * For a mode that gives others more than the group, like 0604, the ACL has a
+ * DENY ACE for group@, and an ALLOW ACE for owner@ before it, as the owner is
+ * usually a member of the group.  Clients that put DENY ACEs first, as SMB
+ * ones do, write this back with the DENY ACE in front.  The mode still says
+ * the owner has access, but the owner is refused.
+ *
+ * With "aclmode" set to "full", give the owner back what the current ACL
+ * allows before it comes to that DENY ACE and the new one still allows after
+ * it.  All other DENY ACEs stay in front.
+ */
+static void
+zfs_acl_owner_before_group(znode_t *zp, zfs_acl_t *aclp)
+{
+	zfs_acl_t	*curp;
+	zfs_acl_node_t	*newnode;
+	size_t		abstract_size = aclp->z_ops->ace_abstract_size();
+	size_t		ace_size;
+	void		*acep, *zacep, *deny = NULL;
+	uint64_t	who;
+	uint32_t	access_mask, group = 0, later = 0, before = 0;
+	uint16_t	iflags, type;
+	int		entry_type;
+	boolean_t	leading = B_TRUE, found = B_FALSE;
+
+	/* The DENY ACE for group@ among those the new ACL starts with. */
+	acep = NULL;
+	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
+	    &iflags, &type))) {
+		entry_type = (iflags & ACE_TYPE_FLAGS);
+		if (type != DENY)
+			leading = B_FALSE;
+		if (iflags & ACE_INHERIT_ONLY_ACE)
+			continue;
+		if (leading && entry_type == OWNING_GROUP) {
+			if (deny != NULL)
+				return;
+			deny = acep;
+			group = access_mask;
+		} else if (type == ALLOW && entry_type == ACE_OWNER) {
+			later |= access_mask;
+		}
+	}
+	if (deny == NULL || (group & later) == 0 ||
+	    aclp->z_acl_count >= MAX_ACL_ENTRIES)
+		return;
+
+	/* What the current ACL lets the owner have before that ACE. */
+	if (zfs_acl_node_read(zp, B_TRUE, &curp, B_FALSE) != 0)
+		return;
+	acep = NULL;
+	while ((acep = zfs_acl_next_ace(curp, acep, &who, &access_mask,
+	    &iflags, &type))) {
+		entry_type = (iflags & ACE_TYPE_FLAGS);
+		if (iflags & ACE_INHERIT_ONLY_ACE)
+			continue;
+		if (type == ALLOW && entry_type == ACE_OWNER)
+			before |= access_mask;
+		if (type == DENY && entry_type == OWNING_GROUP) {
+			found = B_TRUE;
+			break;
+		}
+	}
+	/* Without one so far, whoever sets the ACL means to add it. */
+	if (!found || (before & group & later) == 0)
+		return;
+
+	newnode = zfs_acl_node_alloc(aclp->z_acl_bytes + abstract_size);
+	zacep = newnode->z_acldata;
+	leading = B_TRUE;
+	acep = NULL;
+	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
+	    &iflags, &type))) {
+		if (leading && type != DENY) {
+			leading = B_FALSE;
+			zfs_set_ace(aclp, zacep, before & group & later, ALLOW,
+			    -1, ACE_OWNER);
+			zacep = (void *)((uintptr_t)zacep + abstract_size);
+			ace_size = aclp->z_ops->ace_size(deny);
+			memcpy(zacep, deny, ace_size);
+			zacep = (void *)((uintptr_t)zacep + ace_size);
+		}
+		if (acep == deny)
+			continue;
+		ace_size = aclp->z_ops->ace_size(acep);
+		memcpy(zacep, acep, ace_size);
+		zacep = (void *)((uintptr_t)zacep + ace_size);
+	}
+	newnode->z_ace_count = aclp->z_acl_count + 1;
+	newnode->z_size = aclp->z_acl_bytes + abstract_size;
+	zfs_acl_release_nodes(aclp);
+	aclp->z_acl_count = newnode->z_ace_count;
+	aclp->z_acl_bytes = newnode->z_size;
+	list_insert_tail(&aclp->z_acl, newnode);
+}
+
+/*
  * Set a file's ACL
  */
 int
@@ -1963,6 +2111,9 @@ zfs_setacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 	}
 top:
 	mutex_enter(&zp->z_acl_lock);
+
+	if (zfsvfs->z_acl_mode == ZFS_ACL_FULL)
+		zfs_acl_owner_before_group(zp, aclp);
 
 	tx = dmu_tx_create(zfsvfs->z_os);
 

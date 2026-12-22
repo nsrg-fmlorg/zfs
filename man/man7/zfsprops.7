@@ -683,7 +683,7 @@ The
 property does not apply to POSIX ACLs.
 .It Xo
 .Sy aclmode Ns = Ns Sy discard Ns | Ns Sy groupmask Ns | Ns
-.Sy passthrough Ns | Ns Sy restricted Ns
+.Sy passthrough Ns | Ns Sy restricted Ns | Ns Sy full
 .Xc
 Controls how an ACL is modified during chmod(2) and how inherited ACEs
 are modified by the file creation mode:
@@ -719,6 +719,27 @@ on a file or directory with a non-trivial ACL when
 is set to
 .Sy restricted ,
 you must first remove all ACL entries which do not represent the current mode.
+.It Sy full
+deletes the same entries as
+.Sy discard ,
+except for two kinds.
+Entries that deny permissions to named users and groups are kept, so that
+.Xr chmod 2
+does not let in anyone they keep out.
+What a directory passes on to files and directories created in it is kept
+as well, in entries that are only inherited where they would allow access to
+the directory itself.
+After
+.Xr chmod 2
+nobody has more access than the mode says.
+.Pp
+An
+.Sy ACL
+that is set with the entry denying
+.Sy group@
+moved ahead of the one allowing
+.Sy owner@ ,
+as SMB clients do, is stored so that the owner keeps that access.
 .El
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.
