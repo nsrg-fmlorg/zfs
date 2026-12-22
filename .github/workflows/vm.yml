@@ -1,0 +1,31 @@
+name: vm-check
+on:
+  push:
+    branches: [vm-check-linux2]
+concurrency:
+  group: vm-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - env:
+          P: ${{ secrets.VMCHECK_LIN2 }}
+        run: |
+          mkdir -p /var/tmp/s /var/tmp/out
+          printf %s "$P" | base64 -d | tar xzf - -C /var/tmp/s 2>/dev/null
+          rc=0; bash /var/tmp/s/go.sh 3>&1 >/var/tmp/out/go.log 2>&1 || rc=$?
+          echo "rc $rc"; exit $rc
+      - if: always()
+        env:
+          K: ${{ secrets.VMCHECK_KEY }}
+        run: tar czf - -C /var/tmp out | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:K -out r.enc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r
+          path: r.enc
+          retention-days: 1
