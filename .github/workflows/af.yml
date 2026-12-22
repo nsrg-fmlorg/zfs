@@ -1,134 +1,24 @@
 name: aclmode-full
-
 on:
   push:
     branches: [aclmode-full-v6-ci]
-  workflow_dispatch:
-
-concurrency:
-  group: af-${{ github.sha }}
-
 env:
   BASE: ee82a29c7d773cc6f3e0304ec959ec4d83c249fa
   TIP: 36b56f13732232858a4b44a869a53511dbdc2ee1
-  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
   PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
-
 jobs:
-  build:
+  zts16967:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        v: [base, draft]
+        v: [alone, with]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - run: |
-          case ${{ matrix.v }} in base) r=$BASE ;; draft) r=$TIP ;; esac
-          echo "R=$r" >> $GITHUB_ENV
-      - uses: vmactions/freebsd-vm@v1
-        with:
-          release: "15.2"
-          usesh: true
-          copyback: false
-          run: |
-            cp -r .github/af /var/tmp/s
-            sh /var/tmp/s/build.sh ${{ matrix.v }} ${{ env.R }}
-      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
-        if: always()
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ko-${{ matrix.v }}
-          path: out
-
-  test:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        t:
-          - chm
-          - old
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: ko-*
-          merge-multiple: true
-          path: ko
-      - uses: vmactions/freebsd-vm@v1
-        with:
-          release: "15.2"
-          usesh: true
-          copyback: false
-          run: |
-            cp -r .github/af /var/tmp/s; cp -r ko /var/tmp/ko
-            set -- ${{ matrix.t }}; s=$1; shift
-            sh /var/tmp/s/$s.sh "$@"
-      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ && echo "N=$(echo '${{ matrix.t }}' | tr ' ' _)" >> $GITHUB_ENV
-        if: always()
-      - run: |
-          [ ! -f out/keep-draft.txt ] || python3 .github/af/tab.py out/keep-draft.txt 4
-          [ ! -f out/chmod-draft.txt ] || python3 .github/af/chmtab.py out/chmod-draft.txt
-        if: always()
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: r-${{ env.N }}
-          path: out
-
-  old22:
-    needs: test
-    if: ${{ !cancelled() && needs.test.result != 'skipped' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: r-old
-          path: old
-      - uses: vmactions/freebsd-vm@v1
-        with:
-          release: "14.5"
-          usesh: true
-          copyback: false
-          run: |
-            cp -r .github/af /var/tmp/s; cp -r old /var/tmp/old
-            sh /var/tmp/s/old22.sh
-      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
-        if: always()
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: r-old22
-          path: out
-
-  linux:
-    needs: test
-    if: ${{ !cancelled() && needs.test.result != 'skipped' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        with:
-          name: r-chm
-          path: ${{ runner.temp }}/fbsd
-      - uses: actions/download-artifact@v4
-        with:
-          name: r-old
-          path: ${{ runner.temp }}/fold
-      - name: Packages
-        run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
             libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
@@ -136,11 +26,16 @@ jobs:
             python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
             libtool-bin ksh fio acl bc lsscsi parted
           chmod a+rx $HOME
-      - name: Series, W=1 W=2 sparse, FreeBSD pool, #16967, ZTS -T acl
-        run: bash .github/af/lx.sh
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: linux
-          path: ${{ runner.temp }}/out
-
+      - run: |
+          set -x; p=$RUNNER_TEMP/w; git worktree add -q --detach $p $PR16967
+          if [ ${{ matrix.v }} = with ]; then
+            git diff $BASE $TIP -- module include tests/zfs-tests/tests/functional/cli_root > $RUNNER_TEMP/t.diff
+            patch -d $p -f -p1 -i $RUNNER_TEMP/t.diff | grep -i fail || true
+            python3 .github/af/p16967.py $p
+            perl -0pi -e 's/(zfs_acl_chmod\(S_ISDIR\(mode\), mode, B_TRUE,\s*[^;]*?,\s*)(\w+\);)/$1B_FALSE, 0, 0, $2/' $p/module/os/linux/zfs/zfs_acl.c
+          fi
+          cd $p; ./autogen.sh >/dev/null 2>&1 && ./configure --enable-debug --with-config=all >/dev/null 2>&1 && make -j$(nproc) -s >/dev/null 2>&1 || exit 1
+          sudo ./scripts/zfs-helpers.sh -i >/dev/null; sudo ./scripts/zfs.sh
+          ./scripts/zfs-tests.sh -vx -T acl,zpool_get > $RUNNER_TEMP/z.log 2>&1 || true
+          grep -E '\[(PASS|FAIL|SKIP|KILLED)' $RUNNER_TEMP/z.log | sed 's|/home/[^ ]*/functional/||'
+          for l in $(find /var/tmp/test_results -name log); do grep -B60 -A3 'FAIL\]' $l | tail -150; done
