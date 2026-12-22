@@ -1,0 +1,59 @@
+name: nfs4xdr-a
+on:
+  push:
+    branches: [nfs4xdr-ci-a]
+concurrency:
+  group: nfs4xdr-a
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [p, k]
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: sh ci/h.sh deps
+      - uses: actions/cache/restore@v4
+        id: lk
+        with:
+          path: ~/lk.tar.zst
+          key: lk-${{ matrix.v }}-${{ hashFiles('ci/ver', 'ci/kcfg.sh') }}
+      - name: kbuild
+        if: steps.lk.outputs.cache-hit != 'true'
+        run: sh ci/h.sh kbuild ${{ matrix.v }}
+      - uses: actions/cache/save@v4
+        if: steps.lk.outputs.cache-hit != 'true'
+        with:
+          path: ~/lk.tar.zst
+          key: ${{ steps.lk.outputs.cache-primary-key }}
+      - name: kunpack
+        if: steps.lk.outputs.cache-hit == 'true'
+        run: sh ci/h.sh kunpack
+      - uses: actions/cache/restore@v4
+        id: zb
+        with:
+          path: ~/zb.tar.zst
+          key: zb-${{ matrix.v }}-${{ hashFiles('ci/ver', 'ci/kcfg.sh', 'ci/instr.py') }}
+      - name: zbuild
+        if: steps.zb.outputs.cache-hit != 'true'
+        run: sh ci/h.sh zbuild ${{ matrix.v }}
+      - uses: actions/cache/save@v4
+        if: steps.zb.outputs.cache-hit != 'true'
+        with:
+          path: ~/zb.tar.zst
+          key: ${{ steps.zb.outputs.cache-primary-key }}
+      - name: zunpack
+        if: steps.zb.outputs.cache-hit == 'true'
+        run: sh ci/h.sh zunpack
+      - name: test
+        run: sh ci/h.sh test ${{ matrix.v }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.v }}
+          path: out/
+          retention-days: 3
