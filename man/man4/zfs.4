@@ -838,6 +838,14 @@ depends on kernel configuration.
 This is the minimum allocation size that will use scatter (page-based) ABDs.
 Smaller allocations will use linear ABDs.
 .
+.It Sy zfs_acl_mode_draft Ns = Ns Sy 0 Ns | Ns 1 Pq int
+Compute the read, write and execute bits of the mode of a file from its NFSv4
+ACL by the procedure of draft-ietf-nfsv4-acls-update-06 section 10.5.
+With that procedure the mode set by
+.Xr chmod 2
+does not always read back as it was set, where the owner or the group is
+given less than those after it.
+.
 .It Sy zfs_active_allocator Ns = Ns Sy dynamic Pq charp
 Select the SPA metaslab allocator.
 Valid values are

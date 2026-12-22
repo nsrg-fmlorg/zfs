@@ -870,6 +870,89 @@ zfs_set_ace(zfs_acl_t *aclp, void *acep, uint32_t access_mask,
 }
 
 /*
+ * With zfs_acl_mode_draft set, the rwx bits of the mode are computed from
+ * the ACL by the procedure of draft-ietf-nfsv4-acls-update-06 10.5, in
+ * place of the one in zfs_mode_compute().  It is off by default: for the
+ * group and other bits the procedure takes a DENY ACE of OWNER@ (and of
+ * GROUP@ for the other bits) as denying them, so the mode of the ACL that
+ * a chmod makes does not read back as it was set when the owner or the
+ * group has less than those after it (070 reads back as 000), which both
+ * RFC 8881 6.4.1.1 and 10.7.1 of the draft require.
+ */
+static int zfs_acl_mode_draft = 0;
+
+/*
+ * The rwx bits of the mode by draft-ietf-nfsv4-acls-update-06 10.5.  ACEs
+ * of named users and groups are not counted; the draft leaves that choice
+ * to the server.  The mask bits a mode bit stands for (BitsNeeded() of
+ * 8.3.16) are those of acl_trivial_access_masks().
+ */
+static mode_t
+zfs_mode_compute_draft(zfs_acl_t *aclp)
+{
+	static const struct {
+		mode_t		bit[3];
+		uint32_t	needed;
+	} priv[3] = {
+		{ { S_IRUSR, S_IRGRP, S_IROTH }, ACE_READ_DATA },
+		{ { S_IWUSR, S_IWGRP, S_IWOTH },
+		    ACE_WRITE_DATA|ACE_APPEND_DATA },
+		{ { S_IXUSR, S_IXGRP, S_IXOTH }, ACE_EXECUTE },
+	};
+	uint32_t	allowed[3] = { 0 }, denied[3] = { 0 }, m;
+	zfs_ace_hdr_t	*acep = NULL;
+	uint64_t	who;
+	uint16_t	iflags, type;
+	uint32_t	access_mask;
+	mode_t		mode = 0;
+	int		c, i, w;
+
+	while ((acep = zfs_acl_next_ace(aclp, acep, &who,
+	    &access_mask, &iflags, &type))) {
+		if (!zfs_acl_valid_ace_type(type, iflags) ||
+		    (iflags & ACE_INHERIT_ONLY_ACE) ||
+		    (type != ALLOW && type != DENY))
+			continue;
+		switch (iflags & ACE_TYPE_FLAGS) {
+		case ACE_OWNER:
+			w = 0;
+			break;
+		case OWNING_GROUP:
+			w = 1;
+			break;
+		case ACE_EVERYONE:
+			w = 2;
+			break;
+		default:
+			continue;
+		}
+		/*
+		 * c is the set of bits: owner, group, other.  A who is
+		 * taken in the positive sense, where its ALLOW ACEs count,
+		 * for its own set and those before it, and in the negative
+		 * sense, where only its DENY ACEs do, for those after.
+		 */
+		for (c = 0; c < 3; c++) {
+			if (type == ALLOW && w >= c) {
+				allowed[c] |= access_mask & ~denied[c];
+			} else if (type == DENY) {
+				m = allowed[c] & access_mask;
+				allowed[c] &= ~m;
+				denied[c] |= access_mask & ~m;
+			}
+		}
+	}
+	for (c = 0; c < 3; c++) {
+		m = allowed[c] & ~denied[c];
+		for (i = 0; i < 3; i++) {
+			if ((m & priv[i].needed) == priv[i].needed)
+				mode |= priv[i].bit[c];
+		}
+	}
+	return (mode);
+}
+
+/*
  * Determine mode of file based on ACL.
  */
 uint64_t
@@ -1033,6 +1116,14 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 		*pflags &= ~ZFS_NO_EXECS_DENIED;
 	else
 		*pflags |= ZFS_NO_EXECS_DENIED;
+
+	if (zfs_acl_mode_draft) {
+		mode &= ~(S_IRWXU | S_IRWXG | S_IRWXO);
+		mode |= zfs_mode_compute_draft(aclp);
+		/* The flag lets the check be skipped, so do not leave it. */
+		if ((mode & ALL_MODE_EXECS) != ALL_MODE_EXECS)
+			*pflags &= ~ZFS_NO_EXECS_DENIED;
+	}
 
 	return (mode);
 }
@@ -2807,3 +2898,7 @@ zfs_zaccess_rename(znode_t *sdzp, znode_t *szp, znode_t *tdzp,
 
 	return (error);
 }
+
+ZFS_MODULE_PARAM(zfs, zfs_, acl_mode_draft, INT, ZMOD_RW,
+	"Compute the mode from an ACL as draft-ietf-nfsv4-acls-update-06 "
+	"10.5 has it");
