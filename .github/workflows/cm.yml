@@ -1,0 +1,134 @@
+name: create-mode-inherit
+
+on:
+  push:
+    branches: [create-mode-inherit-ci]
+  workflow_dispatch:
+
+concurrency:
+  group: cm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE: e566d37be76dc7e143c0e9c19e122dbcf0bedea4
+  TIP: 6b7af7f90524052369115501083c18a91b29d79c
+  SQ: bbd511c639be1b14e052e49e09cad04f4d812ec7
+  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
+  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
+
+jobs:
+  fimg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            sh .github/workflows/scripts/cm-fimg.sh
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/amw-out/. out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fimg
+          path: out
+
+  fbsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Series, -Wextra, new test and measurement before and after, ZTS -T acl
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          cp .github/workflows/scripts/cm-freebsd.sh .github/workflows/scripts/cm-measure.sh /var/tmp/
+          sh /var/tmp/cm-freebsd.sh ${{ env.BASE }} ${{ env.TIP }}
+      - name: Fetch results
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/amw-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fbsd
+          path: out
+
+  lcheck:
+    needs: fimg
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: fimg
+          path: ${{ runner.temp }}/fbsd
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted
+          chmod a+rx $HOME
+      - name: Series, W=1 W=2 sparse, creation before and after, ZTS -T acl
+        run: |
+          cp .github/workflows/scripts/cm-lcheck.sh .github/workflows/scripts/fu-lx-setacl.c $RUNNER_TEMP/
+          bash $RUNNER_TEMP/cm-lcheck.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lcheck
+          path: ${{ runner.temp }}/out
+
+  style:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          git checkout -q $TIP
+          sudo apt-get purge -y snapd google-chrome-stable firefox
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck
+          sudo python -m pipx install --quiet flake8
+      - name: Build
+        run: |
+          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          git checkout config/zfs-build.m4
+      - name: Checkstyle
+        run: make -j$(nproc) --no-print-directory --silent checkstyle
+      - name: Manual
+        if: always()
+        run: |
+          mandoc -Tlint -Wwarning man/man7/zfsprops.7
+          MANWIDTH=80 man ./man/man7/zfsprops.7 | sed -n '/^ *aclinherit=/,/^ *acltype=/p'
+      - name: Commitcheck
+        if: always()
+        run: |
+          git diff --quiet $TIP $SQ || exit 1
+          for c in $(git rev-list --reverse $BASE~..$TIP) $SQ; do git log -1 --oneline $c; git checkout -q $c && make commitcheck || exit 1; done
+      - name: Lint
+        if: always()
+        run: make -j$(nproc) --no-print-directory --silent lint

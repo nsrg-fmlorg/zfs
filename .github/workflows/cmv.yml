@@ -1,0 +1,76 @@
+name: create-mode-verify
+
+on:
+  push:
+    branches: [create-mode-inherit-ci]
+  workflow_dispatch:
+
+concurrency:
+  group: cmv-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE: e566d37be76dc7e143c0e9c19e122dbcf0bedea4
+  TIP: ef122cff60fec070c312db48a8995a518ae48fb8
+  NEW: 6b7af7f90524052369115501083c18a91b29d79c
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/cmv /var/tmp/s
+            sh /var/tmp/s/build.sh ${{ env.BASE }} ${{ env.TIP }} ${{ env.NEW }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ko
+          path: out
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        t:
+          - acl restricted
+          - acl noallow discard
+          - acl passthrough passthrough-x
+          - special restricted
+          - special noallow passthrough passthrough-x
+          - replay
+          - recv
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ko
+          path: ko
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/cmv /var/tmp/s; cp -r ko /var/tmp/ko
+            sh /var/tmp/s/run.sh ${{ matrix.t }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ && echo "N=$(echo '${{ matrix.t }}' | tr ' ' _)" >> $GITHUB_ENV
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ env.N }}
+          path: out
