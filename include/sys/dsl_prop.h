@@ -90,6 +90,7 @@ int dsl_props_set_check(void *arg, dmu_tx_t *tx);
 void dsl_props_set_sync(void *arg, dmu_tx_t *tx);
 void dsl_props_set_sync_impl(struct dsl_dataset *ds, zprop_source_t source,
     nvlist_t *props, dmu_tx_t *tx);
+void dsl_prop_dir_destroy_sync(dsl_dir_t *dd, dmu_tx_t *tx);
 void dsl_prop_set_sync_impl(struct dsl_dataset *ds, const char *propname,
     zprop_source_t source, int intsz, int numints, const void *value,
     dmu_tx_t *tx);
