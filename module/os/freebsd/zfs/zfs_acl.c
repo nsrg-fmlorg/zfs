@@ -1633,6 +1633,304 @@ zfs_acl_chmod_full(boolean_t isdir, uint64_t mode, zfs_acl_t *aclp)
 	list_insert_tail(&aclp->z_acl, newnode);
 }
 
+/*
+ * One entry of an ACL, for zfs_acl_order() below.
+ */
+typedef struct zfs_ace_ref {
+	void		*ar_acep;
+	uint64_t	ar_who;
+	uint32_t	ar_mask;
+	uint16_t	ar_flags;
+	uint16_t	ar_type;
+	int		ar_new;		/* old ACL: its place in the new one */
+	boolean_t	ar_placed;	/* new ACL: found in the old one */
+	boolean_t	ar_split;	/* old ACL: was merged; store it */
+} zfs_ace_ref_t;
+
+#define	ZFS_ACE_RWX	\
+	(ACE_READ_DATA|ACE_WRITE_DATA|ACE_APPEND_DATA|ACE_EXECUTE)
+#define	ZFS_ACE_SAME_FLAGS	\
+	(ACE_TYPE_FLAGS|ACE_FILE_INHERIT_ACE|ACE_DIRECTORY_INHERIT_ACE| \
+	ACE_NO_PROPAGATE_INHERIT_ACE|ACE_INHERIT_ONLY_ACE)
+
+static boolean_t
+zfs_ace_ref_same(const zfs_ace_ref_t *a, const zfs_ace_ref_t *b)
+{
+	return (a->ar_type == b->ar_type && a->ar_who == b->ar_who &&
+	    (a->ar_flags & ZFS_ACE_SAME_FLAGS) ==
+	    (b->ar_flags & ZFS_ACE_SAME_FLAGS));
+}
+
+/*
+ * Find the ACEs that zfs_acl_chmod_full() put in an ACL: an ALLOW ACE and,
+ * where it has anything to deny, a DENY ACE for each of OWNER@, GROUP@ and
+ * EVERYONE@.  They are not at the head if ACEs were added since.  Mode 0777
+ * denies nothing, and is known by its three ALLOW ACEs.
+ */
+static boolean_t
+zfs_acl_find_pairs(const zfs_ace_ref_t *o, int on, int *startp, int *endp)
+{
+	static const uint16_t who[3] =
+	    { ACE_OWNER, OWNING_GROUP, ACE_EVERYONE };
+	int	i, j, w;
+	boolean_t deny, all;
+
+	for (i = 0; i < on; i++) {
+		deny = B_FALSE;
+		all = B_TRUE;
+		for (j = i, w = 0; w < 3; w++) {
+			if (j == on || o[j].ar_type != ALLOW ||
+			    (o[j].ar_flags & ZFS_ACE_SAME_FLAGS) != who[w])
+				break;
+			if ((o[j].ar_mask & ZFS_ACE_RWX) != ZFS_ACE_RWX)
+				all = B_FALSE;
+			j++;
+			if (j < on && o[j].ar_type == DENY &&
+			    (o[j].ar_flags & ZFS_ACE_SAME_FLAGS) == who[w]) {
+				deny = B_TRUE;
+				j++;
+			}
+		}
+		if (w == 3 && (deny || all)) {
+			*startp = i;
+			*endp = j;
+			return (B_TRUE);
+		}
+	}
+	return (B_FALSE);
+}
+
+/*
+ * To an SMB client OWNER@ and an ACE that names the owner are the same user,
+ * and Samba merges the two; the same goes for GROUP@.  om is what the chmod's
+ * ACE of n's type and who had, or 0 if there was none.  If n is what that and
+ * the ACEs behind those of the chmod give when merged, nobody edited it:
+ * take back from n what is not in om, and mark the others to be stored as
+ * they were.  Left merged, it would give the owner what the chmod took.
+ */
+static boolean_t
+zfs_acl_split_merged(zfs_ace_ref_t *o, int on, int end, uint32_t om,
+    zfs_ace_ref_t *n, uint64_t uid, uint64_t gid)
+{
+	uint32_t nm = n->ar_mask & ZFS_ACE_RWX;
+	uint32_t all = om;
+	uint16_t flags;
+	uint64_t who;
+	int	i, pass;
+
+	if ((n->ar_flags & ZFS_ACE_SAME_FLAGS) == ACE_OWNER) {
+		flags = 0;
+		who = uid;
+	} else if ((n->ar_flags & ZFS_ACE_SAME_FLAGS) == OWNING_GROUP) {
+		flags = ACE_IDENTIFIER_GROUP;
+		who = gid;
+	} else {
+		return (B_FALSE);
+	}
+	for (pass = 0; pass < 2; pass++) {
+		for (i = end; i < on; i++) {
+			if (o[i].ar_type != n->ar_type ||
+			    (o[i].ar_flags & ZFS_ACE_SAME_FLAGS) != flags ||
+			    o[i].ar_who != who)
+				continue;
+			if (pass == 0)
+				all |= o[i].ar_mask & ZFS_ACE_RWX;
+			else
+				o[i].ar_split = B_TRUE;
+		}
+		if (nm == om || nm != all)
+			return (B_FALSE);
+	}
+	n->ar_mask &= ~(nm & ~om);
+	return (B_TRUE);
+}
+
+/*
+ * SMB clients write an ACL back with the DENY ACEs first.  After a chmod
+ * with aclmode=full that puts the DENY ACE of EVERYONE@ ahead of the ALLOW
+ * ACE of OWNER@, and nobody is left with access.
+ *
+ * o is the ACL the file has and n the one being set.  If o has the ACEs of
+ * a chmod, and n has all its DENY ACEs first, fill in order[] with the
+ * order to store n in, and return B_TRUE:
+ *
+ *   - ACEs that were not behind those of the chmod: the ones added since,
+ *     and the ones that are new now, as they are ordered in n;
+ *   - the ACEs of the chmod, as they are ordered in o;
+ *   - the ACEs from before the chmod, as they are ordered in o, so that
+ *     what the chmod took from them stays taken.
+ *
+ * order[] has the index of an ACE in n, or -1 less that of one in o, and
+ * room for on + nn.  Only the order changes, except where an ACE is split as
+ * above.  An ACE is known by its type, who and
+ * inheritance, and by read, write and execute: Samba changes other bits of
+ * ACEs that nobody edited.  An ACE of the chmod is also known when it was
+ * edited, except for a DENY ACE that now denies more; in its old place that
+ * would have no effect where an ALLOW ACE is before it.
+ */
+static boolean_t
+zfs_acl_order(zfs_ace_ref_t *o, int on, zfs_ace_ref_t *n, int nn,
+    uint64_t uid, uint64_t gid, int *order, int *countp)
+{
+	int	start, end, i, j, k, rank, last = 0;
+	boolean_t found = B_FALSE;
+	uint32_t om, nm;
+
+	if (!zfs_acl_find_pairs(o, on, &start, &end))
+		return (B_FALSE);
+
+	/* Inherited ACEs go after the others, and are ordered likewise. */
+	for (i = 0; i < nn; i++) {
+		n[i].ar_placed = B_FALSE;
+		if (n[i].ar_type != ALLOW && n[i].ar_type != DENY)
+			continue;
+		rank = ((n[i].ar_flags & ACE_INHERITED_ACE) ? 2 : 0) +
+		    (n[i].ar_type == ALLOW);
+		if (rank < last)
+			return (B_FALSE);
+		last = rank;
+	}
+
+	/*
+	 * The ACEs ahead of the chmod's are looked up first: where one that
+	 * is also behind them was merged with it, the one in effect counts.
+	 */
+	for (j = 0; j < on; j++) {
+		o[j].ar_new = -1;
+		if (o[j].ar_split)
+			continue;
+		for (i = 0; i < nn; i++) {
+			if (!n[i].ar_placed && zfs_ace_ref_same(&o[j], &n[i]) &&
+			    ((o[j].ar_mask ^ n[i].ar_mask) & ZFS_ACE_RWX) == 0)
+				break;
+		}
+		if (i == nn && j >= start && j < end) {
+			for (i = 0; i < nn; i++) {
+				if (n[i].ar_placed ||
+				    !zfs_ace_ref_same(&o[j], &n[i]))
+					continue;
+				om = o[j].ar_mask & ZFS_ACE_RWX;
+				nm = n[i].ar_mask & ZFS_ACE_RWX;
+				if (zfs_acl_split_merged(o, on, end, om,
+				    &n[i], uid, gid) ||
+				    n[i].ar_type == ALLOW || (nm & ~om) == 0)
+					break;
+			}
+		}
+		if (i == nn)
+			continue;
+		n[i].ar_placed = B_TRUE;
+		o[j].ar_new = i;
+		if (j >= start && j < end)
+			found = B_TRUE;
+	}
+	if (!found)
+		return (B_FALSE);
+
+	/* Merged where the chmod had nothing to deny: only the old ones. */
+	for (i = 0; i < nn; i++) {
+		if (!n[i].ar_placed && n[i].ar_type == DENY &&
+		    zfs_acl_split_merged(o, on, end, 0, &n[i], uid, gid))
+			n[i].ar_placed = B_TRUE;
+	}
+
+	for (j = 0; j < start; j++) {
+		if (o[j].ar_new != -1)
+			n[o[j].ar_new].ar_placed = B_FALSE;
+	}
+	k = 0;
+	for (i = 0; i < nn; i++) {
+		if (!n[i].ar_placed)
+			order[k++] = i;
+	}
+	for (j = start; j < on; j++) {
+		if (o[j].ar_split)
+			order[k++] = -1 - j;
+		else if (o[j].ar_new != -1)
+			order[k++] = o[j].ar_new;
+	}
+	*countp = k;
+	return (B_TRUE);
+}
+
+static zfs_ace_ref_t *
+zfs_acl_refs(zfs_acl_t *aclp, int *np)
+{
+	zfs_ace_ref_t	*refs;
+	void		*acep = NULL;
+	uint64_t	who;
+	uint32_t	mask;
+	uint16_t	iflags, type;
+	int		n = 0;
+
+	refs = kmem_zalloc(aclp->z_acl_count * sizeof (*refs), KM_SLEEP);
+	while (n < aclp->z_acl_count && (acep = zfs_acl_next_ace(aclp, acep,
+	    &who, &mask, &iflags, &type))) {
+		refs[n].ar_acep = acep;
+		refs[n].ar_who = who;
+		refs[n].ar_mask = mask;
+		refs[n].ar_flags = iflags;
+		refs[n].ar_type = type;
+		n++;
+	}
+	*np = n;
+	return (refs);
+}
+
+/*
+ * aclmode=full: put the ACEs of an ACL that is about to be set in the order
+ * zfs_acl_order() finds for them, given the ACL that zp has.
+ */
+static int
+zfs_acl_keep_order(znode_t *zp, zfs_acl_t *aclp)
+{
+	zfs_acl_t	*oaclp;
+	zfs_ace_ref_t	*o, *n, *ar;
+	zfs_acl_node_t	*newnode;
+	int		*order;
+	int		on, nn, count, i, error;
+	size_t		size, osize, nsize, ordersize;
+	caddr_t		p;
+
+	mutex_enter(&zp->z_acl_lock);
+	error = zfs_acl_node_read(zp, B_TRUE, &oaclp, B_FALSE);
+	if (error != 0 || oaclp->z_version != aclp->z_version ||
+	    oaclp->z_acl_count == 0) {
+		mutex_exit(&zp->z_acl_lock);
+		return (error);
+	}
+	o = zfs_acl_refs(oaclp, &on);
+	n = zfs_acl_refs(aclp, &nn);
+	osize = oaclp->z_acl_count * sizeof (*o);
+	nsize = aclp->z_acl_count * sizeof (*n);
+	ordersize = (on + nn) * sizeof (*order);
+	order = kmem_zalloc(ordersize, KM_SLEEP);
+	if (nn == aclp->z_acl_count && zfs_acl_order(o, on, n, nn,
+	    zp->z_uid, zp->z_gid, order, &count) && count <= MAX_ACL_ENTRIES) {
+		newnode = zfs_acl_node_alloc(aclp->z_acl_bytes +
+		    oaclp->z_acl_bytes);
+		p = newnode->z_acldata;
+		for (i = 0; i < count; i++) {
+			ar = order[i] < 0 ? &o[-1 - order[i]] : &n[order[i]];
+			size = aclp->z_ops->ace_size(ar->ar_acep);
+			memcpy(p, ar->ar_acep, size);
+			aclp->z_ops->ace_mask_set(p, ar->ar_mask);
+			p += size;
+		}
+		newnode->z_ace_count = count;
+		newnode->z_size = p - (caddr_t)newnode->z_acldata;
+		zfs_acl_release_nodes(aclp);
+		aclp->z_acl_count = count;
+		aclp->z_acl_bytes = newnode->z_size;
+		list_insert_head(&aclp->z_acl, newnode);
+	}
+	kmem_free(order, ordersize);
+	kmem_free(n, nsize);
+	kmem_free(o, osize);
+	mutex_exit(&zp->z_acl_lock);
+	return (0);
+}
+
 int
 zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
 {
@@ -2177,6 +2475,14 @@ zfs_setacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 	if (!(vsecp->vsa_mask & VSA_ACE_ACLFLAGS)) {
 		aclp->z_hints |=
 		    (zp->z_pflags & V4_ACL_WIDE_FLAGS);
+	}
+
+	if (zfsvfs->z_acl_mode == ZFS_ACL_FULL &&
+	    (error = zfs_acl_keep_order(zp, aclp)) != 0) {
+		zfs_acl_free(aclp);
+		if (fuidp)
+			zfs_fuid_info_free(fuidp);
+		return (error);
 	}
 top:
 	mutex_enter(&zp->z_acl_lock);
