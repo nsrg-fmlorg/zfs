@@ -1,0 +1,81 @@
+name: aclmode-full
+
+on:
+  push:
+    branches: [aclmode-full-smb-ci]
+  workflow_dispatch:
+
+concurrency:
+  group: af-${{ github.sha }}
+
+env:
+  BASE: ee82a29c7d773cc6f3e0304ec959ec4d83c249fa
+  TIP: 686f5af28b735437f054e15491282800349a3268
+  PR20347: ef122cff60fec070c312db48a8995a518ae48fb8
+  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
+  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [draft]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          case ${{ matrix.v }} in base) r=$BASE ;; draft) r=$TIP ;; *) r=$PR20347 ;; esac
+          echo "R=$r" >> $GITHUB_ENV
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/af /var/tmp/s
+            sh /var/tmp/s/build.sh ${{ matrix.v }} ${{ env.R }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ko-${{ matrix.v }}
+          path: out
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        t:
+          - samba
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ko-*
+          merge-multiple: true
+          path: ko
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/af /var/tmp/s; cp -r ko /var/tmp/ko
+            set -- ${{ matrix.t }}; s=$1; shift
+            sh /var/tmp/s/$s.sh "$@"
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ && echo "N=$(echo '${{ matrix.t }}' | tr ' ' _)" >> $GITHUB_ENV
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ env.N }}
+          path: out
+
