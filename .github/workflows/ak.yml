@@ -1,0 +1,98 @@
+name: aclmode-keep
+on:
+  push:
+    branches: [aclmode-keep-inherit-ci]
+concurrency:
+  group: ak-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  OLD: e29075ca5
+  TIP: 52396af7f92f1963f1e3b18b5e60a24882c3bada
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [draft, strip]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          [ ${{ matrix.v }} = draft ] && r=$OLD || r=$TIP
+          echo "R=$r" >> $GITHUB_ENV
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/af /var/tmp/s
+            sh /var/tmp/s/build.sh ${{ matrix.v }} ${{ env.R }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ko-${{ matrix.v }}
+          path: out
+  keep:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [draft, strip]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ko-*
+          merge-multiple: true
+          path: ko
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/af /var/tmp/s; cp -r ko /var/tmp/ko
+            sh /var/tmp/s/keep.sh ${{ matrix.v }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - run: python3 .github/af/tab.py out/keep-${{ matrix.v }}.txt 4
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ matrix.v }}
+          path: out
+  fzts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: -Wextra, ZTS -T acl
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          cp .github/af/zts-freebsd.sh /var/tmp/
+          sh /var/tmp/zts-freebsd.sh ${{ env.OLD }} ${{ env.TIP }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/afout/. out/ || true
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fzts
+          path: out
