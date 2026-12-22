@@ -30,6 +30,8 @@
 #include <sys/dsl_synctask.h>
 #include <sys/spa.h>
 #include <sys/zap.h>
+#include <sys/zfeature.h>
+#include <sys/zfs_acl.h>
 #include <sys/fs/zfs.h>
 
 #include "zfs_prop.h"
@@ -736,6 +738,54 @@ dsl_prop_set_iuv(objset_t *mos, uint64_t zapobj, const char *propname,
 	kmem_strfree(iuvstr);
 }
 
+/*
+ * An implementation that does not know aclmode=full would change ACLs in
+ * another way, so SPA_FEATURE_ACLMODE_FULL keeps it from writing to the pool.
+ * The feature counts the dsl_dirs that have the value themselves, set or
+ * received.  Whatever inherits it does so from one of them.
+ */
+static boolean_t
+dsl_prop_dir_aclmode_full(dsl_dir_t *dd)
+{
+	objset_t	*mos = dd->dd_pool->dp_meta_objset;
+	uint64_t	zapobj = dsl_dir_phys(dd)->dd_props_zapobj;
+	const char	*propname = zfs_prop_to_name(ZFS_PROP_ACLMODE);
+	char		*recvdstr;
+	uint64_t	value;
+	int		err;
+
+	err = zap_lookup(mos, zapobj, propname, 8, 1, &value);
+	if (err == 0 && value == ZFS_ACL_FULL)
+		return (B_TRUE);
+
+	recvdstr = kmem_asprintf("%s%s", propname, ZPROP_RECVD_SUFFIX);
+	err = zap_lookup(mos, zapobj, recvdstr, 8, 1, &value);
+	kmem_strfree(recvdstr);
+
+	return (err == 0 && value == ZFS_ACL_FULL);
+}
+
+static void
+dsl_prop_aclmode_full_sync(spa_t *spa, boolean_t before, boolean_t after,
+    dmu_tx_t *tx)
+{
+	if (after && !before)
+		spa_feature_incr(spa, SPA_FEATURE_ACLMODE_FULL, tx);
+	else if (before && !after &&
+	    spa_feature_is_active(spa, SPA_FEATURE_ACLMODE_FULL))
+		spa_feature_decr(spa, SPA_FEATURE_ACLMODE_FULL, tx);
+}
+
+/*
+ * The properties of dd are about to be destroyed.
+ */
+void
+dsl_prop_dir_destroy_sync(dsl_dir_t *dd, dmu_tx_t *tx)
+{
+	dsl_prop_aclmode_full_sync(dd->dd_pool->dp_spa,
+	    dsl_prop_dir_aclmode_full(dd), B_FALSE, tx);
+}
+
 void
 dsl_prop_set_sync_impl(dsl_dataset_t *ds, const char *propname,
     zprop_source_t source, int intsz, int numints, const void *value,
@@ -752,6 +802,10 @@ dsl_prop_set_sync_impl(dsl_dataset_t *ds, const char *propname,
 	char *tbuf = NULL;
 	int err;
 	uint64_t version = spa_version(ds->ds_dir->dd_pool->dp_spa);
+	boolean_t is_aclmode = !ds->ds_is_snapshot &&
+	    zfs_name_to_prop(propname) == ZFS_PROP_ACLMODE;
+	boolean_t was_full = is_aclmode &&
+	    dsl_prop_dir_aclmode_full(ds->ds_dir);
 
 	isint = (dodefault(zfs_name_to_prop(propname), 8, 1, &intval) == 0);
 
@@ -861,6 +915,11 @@ dsl_prop_set_sync_impl(dsl_dataset_t *ds, const char *propname,
 	kmem_strfree(recvdstr);
 	kmem_strfree(iuvstr);
 
+	if (is_aclmode) {
+		dsl_prop_aclmode_full_sync(ds->ds_dir->dd_pool->dp_spa,
+		    was_full, dsl_prop_dir_aclmode_full(ds->ds_dir), tx);
+	}
+
 	/*
 	 * If we are left with an empty snap zap we can destroy it.
 	 * This will prevent unnecessary calls to zap_lookup() in
@@ -969,6 +1028,24 @@ dsl_prop_inherit(const char *dsname, const char *propname,
 	return (error);
 }
 
+static boolean_t
+dsl_prop_is_aclmode_full(nvpair_t *pair)
+{
+	uint64_t	value;
+
+	if (zfs_name_to_prop(nvpair_name(pair)) != ZFS_PROP_ACLMODE)
+		return (B_FALSE);
+
+	/* As in dsl_props_set_sync_impl(). */
+	if (nvpair_type(pair) == DATA_TYPE_NVLIST) {
+		pair = fnvlist_lookup_nvpair(fnvpair_value_nvlist(pair),
+		    ZPROP_VALUE);
+	}
+
+	return (nvpair_type(pair) == DATA_TYPE_UINT64 &&
+	    nvpair_value_uint64(pair, &value) == 0 && value == ZFS_ACL_FULL);
+}
+
 int
 dsl_props_set_check(void *arg, dmu_tx_t *tx)
 {
@@ -985,6 +1062,12 @@ dsl_props_set_check(void *arg, dmu_tx_t *tx)
 
 	version = spa_version(ds->ds_dir->dd_pool->dp_spa);
 	while ((elem = nvlist_next_nvpair(dpsa->dpsa_props, elem)) != NULL) {
+		if (dsl_prop_is_aclmode_full(elem) &&
+		    !spa_feature_is_enabled(dp->dp_spa,
+		    SPA_FEATURE_ACLMODE_FULL)) {
+			dsl_dataset_rele(ds, FTAG);
+			return (SET_ERROR(ENOTSUP));
+		}
 		if (strlen(nvpair_name(elem)) >= ZAP_MAXNAMELEN) {
 			dsl_dataset_rele(ds, FTAG);
 			return (SET_ERROR(ENAMETOOLONG));

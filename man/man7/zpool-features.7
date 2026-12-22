@@ -332,6 +332,25 @@ are destroyed.
 .Sh FEATURES
 The following features are supported on this system:
 .Bl -tag -width Ds
+.feature org.openzfs aclmode_full yes
+This feature allows the
+.Sy aclmode
+property to be set to
+.Sy full .
+An implementation without it does not know this value, and would have
+.Xr chmod 2
+change ACLs in another way, so it can import the pool read-only only.
+.Pp
+This feature becomes
+.Sy active
+when
+.Sy aclmode
+is set to
+.Sy full
+on a file system, or received with that value, and returns to being
+.Sy enabled
+once no file system has it any more.
+.
 .feature org.zfsonlinux allocation_classes yes
 This feature enables support for separate allocation classes.
 .Pp

@@ -138,6 +138,13 @@ typedef enum drr_headertype {
 #define	DMU_BACKUP_FEATURE_SWITCH_TO_LARGE_BLOCKS (1 << 27)
 #define	DMU_BACKUP_FEATURE_LONGNAME		(1 << 28)
 #define	DMU_BACKUP_FEATURE_LARGE_MICROZAP	(1 << 29)
+/*
+ * The file system had aclmode=full when it was sent.  Whoever receives it must
+ * not change its ACLs in another way, so it is given that value or refused.
+ * Flag #30 is left to aclscope=directory, which is proposed separately.  Before
+ * DMU_GET_FEATUREFLAGS() had 56 bits, it did not see either of them.
+ */
+#define	DMU_BACKUP_FEATURE_ACLMODE_FULL		(1ULL << 31)
 
 /*
  * Mask of all supported backup features
@@ -149,7 +156,7 @@ typedef enum drr_headertype {
     DMU_BACKUP_FEATURE_RAW | DMU_BACKUP_FEATURE_HOLDS | \
     DMU_BACKUP_FEATURE_REDACTED | DMU_BACKUP_FEATURE_SWITCH_TO_LARGE_BLOCKS | \
     DMU_BACKUP_FEATURE_ZSTD | DMU_BACKUP_FEATURE_LONGNAME | \
-    DMU_BACKUP_FEATURE_LARGE_MICROZAP)
+    DMU_BACKUP_FEATURE_LARGE_MICROZAP | DMU_BACKUP_FEATURE_ACLMODE_FULL)
 
 /* Are all features in the given flag word currently supported? */
 #define	DMU_STREAM_SUPPORTED(x)	(!((x) & ~DMU_BACKUP_FEATURE_MASK))

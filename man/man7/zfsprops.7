@@ -744,6 +744,14 @@ An
 that is set with the entries that deny moved ahead of those that allow, as SMB
 clients do, is stored so that the owner and the group keep the access they had
 before the move.
+.Pp
+This value requires the
+.Sy aclmode_full
+feature, see
+.Xr zpool-features 7 .
+A file system that has it can only be received by a pool with that feature
+enabled.
+Releases before OpenZFS 2.3 do not notice, and receive it without the value.
 .El
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.
