@@ -1,0 +1,177 @@
+name: aclmode-full
+
+on:
+  push:
+    branches: [aclmode-full-v5-ci]
+  workflow_dispatch:
+
+concurrency:
+  group: af-${{ github.sha }}
+
+env:
+  BASE: ee82a29c7d773cc6f3e0304ec959ec4d83c249fa
+  TIP: e8bc4f6453c349e807492e9f00860b5b238b51a9
+  PR20347: ef122cff60fec070c312db48a8995a518ae48fb8
+  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
+  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [base, pr, deny, draft]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          case ${{ matrix.v }} in base) r=$BASE ;; draft) r=$TIP ;; *) r=$PR20347 ;; esac
+          echo "R=$r" >> $GITHUB_ENV
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/af /var/tmp/s
+            sh /var/tmp/s/build.sh ${{ matrix.v }} ${{ env.R }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ko-${{ matrix.v }}
+          path: out
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        t:
+          - create restricted
+          - create noallow discard
+          - create passthrough passthrough-x
+          - chm
+          - samba
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ko-*
+          merge-multiple: true
+          path: ko
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/af /var/tmp/s; cp -r ko /var/tmp/ko
+            set -- ${{ matrix.t }}; s=$1; shift
+            sh /var/tmp/s/$s.sh "$@"
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ && echo "N=$(echo '${{ matrix.t }}' | tr ' ' _)" >> $GITHUB_ENV
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ env.N }}
+          path: out
+
+  fzts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Series, -Wextra, ZTS -T acl
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          cp .github/af/zts-freebsd.sh /var/tmp/
+          sh /var/tmp/zts-freebsd.sh ${{ env.BASE }} ${{ env.TIP }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/afout/. out/ || true
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fzts
+          path: out
+
+  linux:
+    needs: test
+    if: ${{ !cancelled() && needs.test.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: r-chm
+          path: ${{ runner.temp }}/fbsd
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted
+          chmod a+rx $HOME
+      - name: Series, W=1 W=2 sparse, FreeBSD pool, #16967, ZTS -T acl
+        run: bash .github/af/lx.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: ${{ runner.temp }}/out
+
+  style:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          git checkout -q $TIP
+          sudo apt-get purge -y snapd google-chrome-stable firefox
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck
+          sudo python -m pipx install --quiet flake8
+      - name: Build
+        run: |
+          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          git checkout config/zfs-build.m4
+      - name: Checkstyle
+        run: make -j$(nproc) --no-print-directory --silent checkstyle
+      - name: Manual
+        if: always()
+        run: |
+          mandoc -Tlint -Wwarning man/man7/zfsprops.7 man/man4/zfs.4
+          MANWIDTH=80 man ./man/man7/zfsprops.7 | sed -n '/^ *aclmode=/,/^ *acltype=/p'
+      - name: Commitcheck
+        if: always()
+        run: |
+          for c in $(git rev-list --reverse $BASE..$TIP); do git log -1 --oneline $c; git checkout -q $c && make commitcheck || exit 1; done
+      - name: Lint
+        if: always()
+        run: make -j$(nproc) --no-print-directory --silent lint
