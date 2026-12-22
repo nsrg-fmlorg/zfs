@@ -38,6 +38,7 @@
 #include <sys/zfs_ioctl.h>
 #include <sys/zap.h>
 #include <sys/zio_checksum.h>
+#include <sys/zfs_acl.h>
 #include <sys/zfs_znode.h>
 #include <zfs_fletcher.h>
 #include <sys/avl.h>
@@ -2014,6 +2015,14 @@ setup_featureflags(struct dmu_send_params *dspp, objset_t *os,
 
 		if (version >= ZPL_VERSION_SA)
 			*featureflags |= DMU_BACKUP_FEATURE_SA_SPILL;
+
+		uint64_t aclmode;
+		int err = dsl_prop_get_int_ds(to_ds,
+		    zfs_prop_to_name(ZFS_PROP_ACLMODE), &aclmode);
+		if (err != 0)
+			return (err);
+		if (aclmode == ZFS_ACL_FULL)
+			*featureflags |= DMU_BACKUP_FEATURE_ACLMODE_FULL;
 	}
 
 	/* raw sends imply large_block_ok */

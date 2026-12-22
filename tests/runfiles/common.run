@@ -839,6 +839,12 @@ pre =
 post =
 tags = ['functional', 'fault']
 
+[tests/functional/features/aclmode_full]
+tests = ['aclmode_full_001_pos', 'aclmode_full_002_pos']
+pre =
+post =
+tags = ['functional', 'features', 'aclmode_full']
+
 [tests/functional/features/async_destroy]
 tests = ['async_destroy_001_pos']
 tags = ['functional', 'features', 'async_destroy']

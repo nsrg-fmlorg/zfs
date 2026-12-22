@@ -44,6 +44,7 @@
 #include <sys/zap.h>
 #include <sys/zvol.h>
 #include <sys/zio_checksum.h>
+#include <sys/zfs_acl.h>
 #include <sys/zfs_znode.h>
 #include <zfs_fletcher.h>
 #include <sys/avl.h>
@@ -659,6 +660,10 @@ recv_begin_check_feature_flags_impl(uint64_t featureflags, spa_t *spa)
 	    !spa_feature_is_enabled(spa, SPA_FEATURE_LONGNAME))
 		return (SET_ERROR(ENOTSUP));
 
+	if ((featureflags & DMU_BACKUP_FEATURE_ACLMODE_FULL) &&
+	    !spa_feature_is_enabled(spa, SPA_FEATURE_ACLMODE_FULL))
+		return (SET_ERROR(ENOTSUP));
+
 	return (0);
 }
 
@@ -878,6 +883,36 @@ dmu_recv_begin_check(void *arg, dmu_tx_t *tx)
 	return (error);
 }
 
+/*
+ * The stream is of a file system that had aclmode=full.  Properties may be
+ * missing from it, or not include an inherited one, so give ds the value unless
+ * it inherits it.  It is a received value, which zfs receive -o and -x go
+ * before.
+ */
+static void
+dmu_recv_aclmode_full_sync(dsl_dataset_t *ds, dmu_tx_t *tx)
+{
+	const char *name = zfs_prop_to_name(ZFS_PROP_ACLMODE);
+	uint64_t value;
+
+	VERIFY0(dsl_prop_get_int_ds(ds, name, &value));
+	if (value == ZFS_ACL_FULL)
+		return;
+	value = ZFS_ACL_FULL;
+	dsl_prop_set_sync_impl(ds, name, ZPROP_SRC_RECEIVED,
+	    sizeof (value), 1, &value, tx);
+
+	/*
+	 * Without this zfs inherit does not go before a received value.  See
+	 * dsl_prop_set_hasrecvd().
+	 */
+	if (dsl_prop_get_int_ds(ds, ZPROP_HAS_RECVD, &value) != 0) {
+		value = 0;
+		dsl_prop_set_sync_impl(ds, ZPROP_HAS_RECVD, ZPROP_SRC_LOCAL,
+		    sizeof (value), 1, &value, tx);
+	}
+}
+
 static void
 dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 {
@@ -1089,6 +1124,13 @@ dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 		    (void *)B_TRUE, tx);
 		newds->ds_feature[SPA_FEATURE_LARGE_MICROZAP] = (void *)B_TRUE;
 	}
+
+	/*
+	 * Set it on the temporary clone of an existing file system as well,
+	 * for zfs send --saved to find.
+	 */
+	if ((featureflags & DMU_BACKUP_FEATURE_ACLMODE_FULL) && !drc->drc_heal)
+		dmu_recv_aclmode_full_sync(newds, tx);
 
 	/*
 	 * If we actually created a non-clone, we need to create the objset
@@ -5825,6 +5867,10 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 
 		newsnapobj =
 		    dsl_dataset_phys(origin_head)->ds_prev_snap_obj;
+
+		/* Not before now, as received properties are cleared first. */
+		if (drc->drc_featureflags & DMU_BACKUP_FEATURE_ACLMODE_FULL)
+			dmu_recv_aclmode_full_sync(origin_head, tx);
 
 		dsl_dataset_rele(origin_head, FTAG);
 		dsl_destroy_head_sync_impl(drc->drc_ds, tx);

@@ -5865,6 +5865,13 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 		local_delayprops = extract_delay_props(oprops);
 		(void) zfs_set_prop_nvlist(tofs, ZPROP_SRC_LOCAL,
 		    oprops, *errors);
+		/*
+		 * The value the stream sets by itself comes after this, and
+		 * -x only goes before it if this is set.
+		 */
+		if ((drc.drc_featureflags & DMU_BACKUP_FEATURE_ACLMODE_FULL) &&
+		    !nvlist_empty(xprops))
+			(void) dsl_prop_set_hasrecvd(tofs);
 		inherited_delayprops = extract_delay_props(xprops);
 		(void) zfs_set_prop_nvlist(tofs, ZPROP_SRC_INHERITED,
 		    xprops, *errors);
