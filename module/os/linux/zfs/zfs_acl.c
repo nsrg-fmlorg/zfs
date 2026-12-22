@@ -1499,7 +1499,7 @@ zfs_aclset_common(znode_t *zp, zfs_acl_t *aclp, cred_t *cr, dmu_tx_t *tx)
 
 static void
 zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
-    zfs_acl_t *aclp)
+    boolean_t strip, zfs_acl_t *aclp)
 {
 	void		*acep = NULL;
 	uint64_t	who;
@@ -1507,7 +1507,8 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
 	int		ace_size;
 	int		entry_type;
 	uint16_t	iflags, type;
-	uint32_t	access_mask;
+	uint32_t	access_mask, modebits;
+	size_t		bytes;
 	zfs_acl_node_t	*newnode;
 	size_t		abstract_size = aclp->z_ops->ace_abstract_size();
 	void		*zacep;
@@ -1517,7 +1518,13 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
 
 	acl_trivial_access_masks((mode_t)mode, isdir, &masks);
 
-	newnode = zfs_acl_node_alloc((abstract_size * 6) + aclp->z_acl_bytes);
+	modebits = ACE_READ_DATA|ACE_WRITE_DATA|ACE_APPEND_DATA|ACE_EXECUTE;
+	if (isdir)
+		modebits |= ACE_DELETE_CHILD;
+
+	/* With strip an ACE may become two. */
+	bytes = aclp->z_acl_bytes * (strip ? 2 : 1);
+	newnode = zfs_acl_node_alloc((abstract_size * 6) + bytes);
 
 	zacep = newnode->z_acldata;
 	if (masks.allow0) {
@@ -1593,6 +1600,32 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
 			 */
 			if ((type == ALLOW) && trim)
 				access_mask &= masks.group;
+
+			/*
+			 * With "aclmode" set to "full" only the mode decides
+			 * who may read, write or execute, so take those bits
+			 * out of the ACE.  What it passes on is not changed:
+			 * that goes to an inherit-only ACE of its own.
+			 */
+			if (strip && (access_mask & modebits)) {
+				if (isdir && (iflags & (ACE_FILE_INHERIT_ACE|
+				    ACE_DIRECTORY_INHERIT_ACE))) {
+					zfs_set_ace(aclp, zacep, access_mask,
+					    type, who,
+					    iflags | ACE_INHERIT_ONLY_ACE);
+					ace_size = aclp->z_ops->ace_size(acep);
+					zacep = (void *)((uintptr_t)zacep +
+					    ace_size);
+					new_count++;
+					new_bytes += ace_size;
+					iflags &= ~(ACE_FILE_INHERIT_ACE|
+					    ACE_DIRECTORY_INHERIT_ACE|
+					    ACE_NO_PROPAGATE_INHERIT_ACE);
+				}
+				access_mask &= ~modebits;
+				if (access_mask == 0)
+					continue;
+			}
 		}
 		zfs_set_ace(aclp, zacep, access_mask, type, who, iflags);
 		ace_size = aclp->z_ops->ace_size(acep);
@@ -1631,7 +1664,8 @@ zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
 	if (error == 0) {
 		(*aclp)->z_hints = zp->z_pflags & V4_ACL_WIDE_FLAGS;
 		zfs_acl_chmod(S_ISDIR(ZTOI(zp)->i_mode), mode, B_TRUE,
-		    (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_GROUPMASK), *aclp);
+		    (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_GROUPMASK),
+		    (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_FULL), *aclp);
 	}
 	mutex_exit(&zp->z_lock);
 	mutex_exit(&zp->z_acl_lock);
@@ -1907,7 +1941,20 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 		mutex_exit(&dzp->z_lock);
 		mutex_exit(&dzp->z_acl_lock);
 
-		if (need_chmod) {
+		/*
+		 * aclmode=full: the mode given at creation is applied to
+		 * the inherited ACL as a chmod would
+		 * (draft-ietf-nfsv4-acls-update-06 10.10, case 1), also
+		 * where aclinherit=passthrough would leave it as inherited.
+		 */
+		if (inherited && zfsvfs->z_acl_mode == ZFS_ACL_FULL) {
+			if (need_chmod && S_ISDIR(vap->va_mode))
+				acl_ids->z_aclp->z_hints |=
+				    ZFS_ACL_AUTO_INHERIT;
+			zfs_acl_chmod(S_ISDIR(vap->va_mode),
+			    acl_ids->z_mode, B_TRUE, B_FALSE, B_TRUE,
+			    acl_ids->z_aclp);
+		} else if (need_chmod) {
 			if (S_ISDIR(vap->va_mode))
 				acl_ids->z_aclp->z_hints |=
 				    ZFS_ACL_AUTO_INHERIT;
@@ -1917,7 +1964,7 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH_X)
 				trim = B_TRUE;
 			zfs_acl_chmod(S_ISDIR(vap->va_mode), acl_ids->z_mode,
-			    B_FALSE, trim, acl_ids->z_aclp);
+			    B_FALSE, trim, B_FALSE, acl_ids->z_aclp);
 		}
 	}
 
