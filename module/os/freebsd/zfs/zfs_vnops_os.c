@@ -2716,7 +2716,6 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 
 	if (mask & AT_MODE) {
 		uint64_t pmode = zp->z_mode;
-		uint64_t acl_obj;
 		new_mode = (pmode & S_IFMT) | (vap->va_mode & ~S_IFMT);
 
 		if (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_RESTRICTED &&
@@ -2725,8 +2724,19 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 			goto out;
 		}
 
-		if ((err = zfs_acl_chmod_setattr(zp, &aclp, new_mode)))
+		if ((err = zfs_acl_chmod_setattr(zp, &aclp, new_mode,
+		    (mask & AT_UID) ? new_uid : zp->z_uid,
+		    (mask & AT_GID) ? new_gid : zp->z_gid)))
 			goto out;
+	} else if ((mask & AT_GID) &&
+	    zp->z_zfsvfs->z_acl_mode == ZFS_ACL_FULL &&
+	    new_gid != zp->z_gid) {
+		if ((err = zfs_acl_chgrp_setattr(zp, &aclp, zp->z_gid)))
+			goto out;
+	}
+
+	if (aclp != NULL) {
+		uint64_t acl_obj;
 
 		if (!zp->z_is_sa && ((acl_obj = zfs_external_acl(zp)) != 0)) {
 			/*
@@ -2869,6 +2879,9 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 		    &new_mode, sizeof (new_mode));
 		zp->z_mode = new_mode;
 		ASSERT3P(aclp, !=, NULL);
+	}
+
+	if (aclp != NULL) {
 		err = zfs_aclset_common(zp, aclp, cr, tx);
 		ASSERT0(err);
 		if (zp->z_acl_cached)
