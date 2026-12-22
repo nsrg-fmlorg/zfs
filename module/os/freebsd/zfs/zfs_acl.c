@@ -1314,7 +1314,7 @@ zfs_aclset_common(znode_t *zp, zfs_acl_t *aclp, cred_t *cr, dmu_tx_t *tx)
 
 static void
 zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
-    zfs_acl_t *aclp)
+    boolean_t named, zfs_acl_t *aclp)
 {
 	void		*acep = NULL;
 	uint64_t	who;
@@ -1365,10 +1365,15 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 		 * into an equivalent pair of inherit-only and regular
 		 * ACEs, if they are inheritable.
 		 * Skip regular ACEs, which are replaced by the new mode.
+		 * With "aclmode" set to "full" this goes for the ACEs of
+		 * named users and groups as well.
 		 */
 		if (split && (entry_type == ACE_OWNER ||
 		    entry_type == OWNING_GROUP ||
-		    entry_type == ACE_EVERYONE)) {
+		    entry_type == ACE_EVERYONE ||
+		    (named && (type == ALLOW || type == DENY ||
+		    type == ACE_ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
+		    type == ACE_ACCESS_DENIED_OBJECT_ACE_TYPE)))) {
 			if (!isdir || !(iflags &
 			    (ACE_FILE_INHERIT_ACE|ACE_DIRECTORY_INHERIT_ACE)))
 				continue;
@@ -1449,7 +1454,8 @@ zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
 	if (error == 0) {
 		(*aclp)->z_hints = zp->z_pflags & V4_ACL_WIDE_FLAGS;
 		zfs_acl_chmod(ZTOV(zp)->v_type, mode, B_TRUE,
-		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK), *aclp);
+		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK),
+		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_FULL), *aclp);
 	}
 	mutex_exit(&zp->z_acl_lock);
 
@@ -1726,7 +1732,7 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH_X)
 				trim = B_TRUE;
 			zfs_acl_chmod(vap->va_type, acl_ids->z_mode, B_FALSE,
-			    trim, acl_ids->z_aclp);
+			    trim, B_FALSE, acl_ids->z_aclp);
 		}
 	}
 

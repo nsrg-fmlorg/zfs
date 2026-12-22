@@ -1,0 +1,127 @@
+#!/bin/ksh -p
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+. $STF_SUITE/tests/functional/acl/acl_common.kshlib
+
+#
+# DESCRIPTION:
+#	With aclmode=full chmod(2) replaces the ACL by the one the mode gives,
+#	and a directory keeps what it passes on.
+#
+# STRATEGY:
+#	1. chmod a file that has entries for named users, and check the ACL
+#	   and that the mode reads back as set.
+#	2. Check that modes where the owner or the group has less than
+#	   those after it read back as set.
+#	3. chmod a directory twice, and check that inheritable entries are
+#	   kept as inherit-only and other entries are gone.
+#	4. Create a file and a directory in it, and check that they inherit
+#	   the entry of the named user, and get the same ACL as with
+#	   aclmode=discard.
+#
+
+verify_runnable "both"
+
+fs=$TESTPOOL/$TESTFS
+top=$TESTDIR/full
+
+function cleanup
+{
+	rm -rf $top
+	log_must zfs inherit aclinherit $fs
+	log_must zfs set aclmode=discard $fs
+}
+
+function check_mode # <object> <mode> <what>
+{
+	typeset mode=$(stat -f %Lp $1)
+
+	if [[ $mode != $2 ]]; then
+		getfacl $1
+		log_fail "$3: mode is $mode, expected $2"
+	fi
+}
+
+function check_entry # <object> <position> <entry> <what>
+{
+	typeset entry=$(getfacl -q $1 | tr -d ' ' | sed -n "$2p")
+
+	if [[ $entry != $3 ]]; then
+		getfacl $1
+		log_fail "$4: entry $2 is $entry, expected $3"
+	fi
+}
+
+function check_count # <object> <entries> <what>
+{
+	typeset count=$(getfacl -q $1 | wc -l)
+
+	if [[ $count -ne $2 ]]; then
+		getfacl $1
+		log_fail "$3: $count entries, expected $2"
+	fi
+}
+
+log_assert "aclmode=full keeps only what a directory passes on"
+log_onexit cleanup
+
+log_must zfs set aclmode=full $fs
+log_must mkdir $top
+
+file=$top/file
+log_must touch $file
+log_must setfacl -a 0 user:2998:rwxpC:allow,user:2999:r:deny $file
+log_must chmod 640 $file
+check_mode $file 640 "chmod 640"
+check_entry $file 1 "owner@:rw-p--aARWcCos:-------:allow" "chmod 640"
+check_entry $file 2 "group@:r-----a-R-c--s:-------:allow" "chmod 640"
+check_entry $file 3 "everyone@:------a-R-c--s:-------:allow" "chmod 640"
+check_count $file 3 "chmod 640"
+
+for mode in 0 7 70 470 47 123 421 777; do
+	log_must chmod $mode $file
+	check_mode $file $mode "chmod $mode"
+done
+check_count $file 3 "chmod 777"
+
+dir=$top/dir
+log_must mkdir $dir
+log_must setfacl -a 0 owner@:rwxpD:fd:allow,user:2999:rwxp:fd:allow $dir
+log_must setfacl -a 2 user:2998:w:fdn:deny,user:2998:rwxp::allow $dir
+for i in 1 2; do
+	log_must chmod 750 $dir
+	check_mode $dir 750 "directory"
+	check_entry $dir 1 "owner@:rwxpD---------:fdi----:allow" "directory"
+	check_entry $dir 2 "user:2999:rwxp----------:fdi----:allow" "directory"
+	check_entry $dir 3 "user:2998:-w------------:fdin---:deny" "directory"
+	check_count $dir 6 "directory"
+done
+
+log_must mkdir $dir/dir1
+log_must touch $dir/file1
+log_must zfs set aclmode=discard $fs
+log_must mkdir $dir/dir2
+log_must touch $dir/file2
+for type in dir file; do
+	getfacl -q $dir/${type}1 | grep -q "user:2999:rw" ||
+	    log_fail "$type does not inherit the entry of the named user"
+	[[ "$(getfacl -q $dir/${type}1)" == "$(getfacl -q $dir/${type}2)" ]] ||
+	    log_fail "$type: aclmode changes the ACL at creation"
+done
+
+log_pass "aclmode=full keeps only what a directory passes on"
