@@ -1,0 +1,39 @@
+name: vm-check
+on:
+  push:
+    branches: [vm-check-ci]
+concurrency:
+  group: vm-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - env:
+          P: ${{ secrets.VMCHECK_IN }}
+        run: printf %s "$P" | base64 -d > in.bin
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          mem: 12288
+          copyback: false
+          run: |
+            mkdir -p /var/tmp/s /var/tmp/out; tar xzf in.bin -C /var/tmp/s 2>/dev/null || { echo "rc 90"; exit 90; }
+            sh /var/tmp/s/go.sh 3>&1 >/var/tmp/out/go.log 2>&1; rc=$?
+            tar czf /var/tmp/r.bin -C /var/tmp out; echo "rc $rc"; exit $rc
+      - if: always()
+        env:
+          K: ${{ secrets.VMCHECK_KEY }}
+        run: |
+          scp -q freebsd:/var/tmp/r.bin r.bin
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:K -in r.bin -out r.enc && rm r.bin in.bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r
+          path: r.enc
+          retention-days: 1
