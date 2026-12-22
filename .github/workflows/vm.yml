@@ -1,0 +1,39 @@
+name: smb-owner-order
+on:
+  push:
+    branches: [smb-owner-order-ci]
+concurrency:
+  group: so-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  order:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [stock, fixed]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          mem: 12288
+          copyback: false
+          run: |
+            cp -r af /var/tmp/s
+            [ ${{ matrix.v }} = stock ] || sh /var/tmp/s/smbbuild.sh || exit 1
+            sh /var/tmp/s/order.sh ${{ matrix.v }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ matrix.v }}
+          path: |
+            out
+            !out/samba.pkg
+          retention-days: 7
