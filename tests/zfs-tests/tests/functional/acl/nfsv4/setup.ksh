@@ -19,9 +19,14 @@
 . $STF_SUITE/tests/functional/acl/acl_common.kshlib
 
 DISK=${DISKS%% *}
+
+cleanup_user_group
+log_must add_group $ZFS_ACL_STAFF_GROUP
+log_must add_user $ZFS_ACL_STAFF_GROUP $ZFS_ACL_STAFF1
+
 default_setup_noexit $DISK
 
-# NFSv4 ACLs, with chmod(2) replacing the ACL by the one the mode gives.
+# NFSv4 ACLs
 log_must zfs set acltype=nfsv4 $TESTPOOL/$TESTFS
 log_must zfs set aclmode=discard $TESTPOOL/$TESTFS
 

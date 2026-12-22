@@ -1593,9 +1593,39 @@ zfs_acl_create_keep(int entry_type, uint32_t access_mask,
 	return (keep);
 }
 
+/*
+ * An ACE that names the owner or the owning group counts towards the mode, as
+ * one of owner@ or group@ does: see zfs_mode_compute().  Return the read,
+ * write and execute permissions of such an ACE that contradict the mode in
+ * masks: those it allows and the mode does not grant, or those it denies and
+ * the mode grants.
+ */
+static uint32_t
+zfs_ace_against_mode(int entry_type, uint64_t who, uint16_t type,
+    uint32_t access_mask, const trivial_acl_t *masks, uint64_t fuid,
+    uint64_t fgid)
+{
+	uint32_t	granted;
+
+	if (entry_type == 0 && who == fuid)
+		granted = masks->owner;
+	else if (entry_type == ACE_IDENTIFIER_GROUP && who == fgid)
+		granted = masks->group;
+	else
+		return (0);
+
+	if (type == ALLOW)
+		return (access_mask & OGE_CLEAR & ~granted);
+	if (type == DENY)
+		return (access_mask & OGE_CLEAR & granted);
+
+	return (0);
+}
+
 static void
 zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t create,
-    boolean_t split, boolean_t trim, zfs_acl_t *aclp)
+    boolean_t split, boolean_t trim, uint64_t fuid,
+    uint64_t fgid, zfs_acl_t *aclp)
 {
 	void		*acep = NULL;
 	uint64_t	who;
@@ -1611,13 +1641,15 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t create,
 	int		idx = 0, last_deny = 0;
 	uint32_t	keep;
 	boolean_t	effective;
+	uint32_t	against;
 
 	new_count = new_bytes = 0;
 
 	acl_trivial_access_masks((mode_t)mode, isdir, &masks);
 
+	/* Any ACE may become two.  See below. */
 	newnode = zfs_acl_node_alloc((abstract_size * 6) +
-	    aclp->z_acl_bytes * (create ? 2 : 1));
+	    aclp->z_acl_bytes * (split ? 2 : 1));
 
 	zacep = newnode->z_acldata;
 	if (masks.allow0) {
@@ -1700,6 +1732,38 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t create,
 		}
 
 		/*
+		 * Remove from an ACE that names the owner or the owning
+		 * group what contradicts the new mode.  On a directory, keep
+		 * an inheritable one unchanged as an inherit-only copy.
+		 * With trim, ALLOW ACEs are limited below.  Not at
+		 * creation: what is inherited for them stays.
+		 */
+		against = 0;
+		if (split && !create && !(iflags & ACE_INHERIT_ONLY_ACE) &&
+		    (type != ALLOW || !trim)) {
+			against = zfs_ace_against_mode(entry_type, who, type,
+			    access_mask, &masks, fuid, fgid);
+		}
+		if (against != 0) {
+			if (isdir && (iflags &
+			    (ACE_FILE_INHERIT_ACE|ACE_DIRECTORY_INHERIT_ACE))) {
+				zfs_set_ace(aclp, zacep, access_mask, type,
+				    who, iflags | ACE_INHERIT_ONLY_ACE);
+				ace_size = aclp->z_ops->ace_size(acep);
+				zacep = (void *)((uintptr_t)zacep + ace_size);
+				new_count++;
+				new_bytes += ace_size;
+				aclp->z_hints |= ZFS_INHERIT_ACE;
+				iflags &= ~(ACE_FILE_INHERIT_ACE |
+				    ACE_DIRECTORY_INHERIT_ACE |
+				    ACE_NO_PROPAGATE_INHERIT_ACE);
+			}
+			access_mask &= ~against;
+			if (access_mask == 0)
+				continue;
+		}
+
+		/*
 		 * If this ACL has any inheritable ACEs, mark that in
 		 * the hints (which are later masked into the pflags)
 		 * so create knows to do inheritance.
@@ -1751,8 +1815,13 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t create,
 	list_insert_tail(&aclp->z_acl, newnode);
 }
 
+/*
+ * The ACL for a new mode.  fuid and fgid are the owner and the group the
+ * file has afterwards, as one setattr may change them along with the mode.
+ */
 int
-zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
+zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode,
+    uint64_t fuid, uint64_t fgid)
 {
 	int error = 0;
 
@@ -1766,7 +1835,8 @@ zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
 	if (error == 0) {
 		(*aclp)->z_hints = zp->z_pflags & V4_ACL_WIDE_FLAGS;
 		zfs_acl_chmod(S_ISDIR(ZTOI(zp)->i_mode), mode, B_FALSE, B_TRUE,
-		    (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_GROUPMASK), *aclp);
+		    (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_GROUPMASK), fuid, fgid,
+		    *aclp);
 	}
 	mutex_exit(&zp->z_lock);
 	mutex_exit(&zp->z_acl_lock);
@@ -2055,7 +2125,8 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 					trim = B_TRUE;
 			}
 			zfs_acl_chmod(S_ISDIR(vap->va_mode), acl_ids->z_mode,
-			    B_TRUE, split, trim, acl_ids->z_aclp);
+			    B_TRUE, split, trim, acl_ids->z_fuid,
+			    acl_ids->z_fgid, acl_ids->z_aclp);
 		}
 	}
 

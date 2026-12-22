@@ -18,4 +18,6 @@
 . $STF_SUITE/include/libtest.shlib
 . $STF_SUITE/tests/functional/acl/acl_common.kshlib
 
+cleanup_user_group
+
 default_cleanup
