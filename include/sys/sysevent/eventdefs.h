@@ -119,6 +119,8 @@ extern "C" {
 #define	ESC_ZFS_ERRORSCRUB_ABORT	"errorscrub_abort"
 #define	ESC_ZFS_ERRORSCRUB_RESUME	"errorscrub_resume"
 #define	ESC_ZFS_ERRORSCRUB_PAUSED	"errorscrub_paused"
+#define	ESC_ZFS_DEDUP_PAUSED		"dedup_paused"
+#define	ESC_ZFS_DEDUP_RESUMED		"dedup_resumed"
 
 /*
  * datalink subclass definitions.

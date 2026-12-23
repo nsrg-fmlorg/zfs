@@ -4239,6 +4239,19 @@ zio_ddt_child_write_ready(zio_t *zio)
 	mutex_exit(&dde->dde_io->dde_io_lock);
 }
 
+/*
+ * Turn a dedup write into a regular one.
+ */
+static zio_t *
+zio_ddt_write_nodedup(zio_t *zio)
+{
+	zio->io_prop.zp_dedup = B_FALSE;
+	BP_SET_DEDUP(zio->io_bp, B_FALSE);
+	if (zio->io_bp_override == NULL)
+		zio->io_pipeline = ZIO_WRITE_PIPELINE;
+	return (zio);
+}
+
 static zio_t *
 zio_ddt_write(zio_t *zio)
 {
@@ -4261,6 +4274,14 @@ zio_ddt_write(zio_t *zio)
 	 */
 	ASSERT3B(zio->io_prop.zp_direct_write, ==, B_FALSE);
 
+	/*
+	 * Dedup is paused.  Rewriting a deduplicated block still looks it up,
+	 * or else each reference to it would be turned into a copy.
+	 */
+	if (!(zp->zp_rewrite && BP_GET_DEDUP(&zio->io_bp_orig)) &&
+	    ddt_autopause_skip(spa, bp))
+		return (zio_ddt_write_nodedup(zio));
+
 	ddt_enter(ddt);
 	/*
 	 * Search DDT for matching entry.  Skip DVAs verification here, since
@@ -4271,12 +4292,10 @@ zio_ddt_write(zio_t *zio)
 	dde = ddt_lookup(ddt, bp, B_FALSE);
 	if (dde == NULL) {
 		/* DDT size is over its quota so no new entries */
+		if (!zp->zp_rewrite)
+			ddt_autopause_account(ddt, zio->io_size, B_FALSE);
 		ddt_exit(ddt);
-		zp->zp_dedup = B_FALSE;
-		BP_SET_DEDUP(bp, B_FALSE);
-		if (zio->io_bp_override == NULL)
-			zio->io_pipeline = ZIO_WRITE_PIPELINE;
-		return (zio);
+		return (zio_ddt_write_nodedup(zio));
 	}
 
 	if (zp->zp_dedup_verify && zio_ddt_collision(zio, ddt, dde)) {
@@ -4362,6 +4381,12 @@ zio_ddt_write(zio_t *zio)
 	int have_dvas = ddt_phys_dva_count(ddp, v, BP_IS_ENCRYPTED(bp));
 	IMPLY(have_dvas == 0, ddt_phys_birth(ddp, v) == 0);
 	boolean_t is_ganged = ddt_phys_is_gang(ddp, v);
+
+	/* A block which exists, or is being written, was worth looking up. */
+	if (!zp->zp_rewrite) {
+		ddt_autopause_account(ddt, zio->io_size, have_dvas > 0 ||
+		    (dde_io != NULL && dde_io->dde_lead_zio[p] != NULL));
+	}
 
 	if (dde_io == NULL || dde_io->dde_lead_zio[p] == NULL) {
 		/*

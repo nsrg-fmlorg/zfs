@@ -274,6 +274,11 @@ typedef struct {
  */
 typedef struct {
 	kmutex_t	ddt_lock;	/* protects changes to all fields */
+
+	/* dedup_autopause: written this txg and saved; under ddt_lock */
+	uint64_t	ddt_txg_written;
+	uint64_t	ddt_txg_saved;
+
 	avl_tree_t	ddt_tree;	/* "live" (changed) entries this txg */
 	avl_tree_t	ddt_repair_tree;	/* entries being repaired */
 
@@ -397,6 +402,12 @@ extern int ddt_get_pool_dedup_cached(spa_t *spa, uint64_t *psize);
 extern uint64_t ddt_sync_dirty_est(spa_t *spa);
 
 extern ddt_t *ddt_select(spa_t *spa, const blkptr_t *bp);
+
+extern boolean_t ddt_autopause_active(const spa_t *spa);
+extern boolean_t ddt_autopause_skip(const spa_t *spa, const blkptr_t *bp);
+extern void ddt_autopause_account(ddt_t *ddt, uint64_t written,
+    boolean_t saved);
+
 extern void ddt_enter(ddt_t *ddt);
 extern void ddt_exit(ddt_t *ddt);
 extern void ddt_init(void);

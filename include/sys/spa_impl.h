@@ -498,6 +498,11 @@ struct spa {
 	uint64_t	spa_dedup_table_quota;	/* property DDT maximum size */
 	uint64_t	spa_dedup_dsize;	/* cached on-disk size of DDT */
 	uint64_t	spa_dedup_class_full_txg; /* txg dedup class was full */
+	uint64_t	spa_dedup_autopause;	/* property dedup_autopause */
+	uint64_t	spa_dedup_paused;	/* dedup is paused */
+	/* bytes written with dedup, and saved by it; syncing context only */
+	uint64_t	spa_dedup_window_written;
+	uint64_t	spa_dedup_window_saved;
 
 	/* stats for user-initiated condense operations */
 	spa_condense_stat_t	spa_condense_stats[SPA_CONDENSE_TYPES];

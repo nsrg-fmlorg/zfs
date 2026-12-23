@@ -1280,6 +1280,25 @@ the deadman will be invoked every
 .Sy zfs_deadman_checktime_ms
 milliseconds until the operation completes.
 .
+.It Sy zfs_dedup_autopause_pct Ns = Ns Sy 5 Ns % Pq uint
+With the
+.Sy dedup_autopause
+pool property enabled, pause dedup if it saves less than this percentage of the
+data written with it, and resume it at twice this percentage.
+Values are limited to the range from 1 to 50.
+.
+.It Sy zfs_dedup_autopause_sample_shift Ns = Ns Sy 6 Pq uint
+While dedup is paused, one in
+.No 2^ Ns Sy zfs_dedup_autopause_sample_shift
+blocks is still deduplicated, to find out how much dedup would save.
+Values are limited to 16.
+.
+.It Sy zfs_dedup_autopause_window Ns = Ns Sy 68719476736 Ns B Po 64 GiB Pc Pq u64
+Amount of data to be written with dedup enabled before deciding whether to pause
+or resume it.
+The first copy of any data is always unique, so this should be larger than the
+distance at which duplicates are expected.
+.
 .It Sy zfs_dedup_prefetch Ns = Ns Sy 0 Ns | Ns 1 Pq int
 Enable prefetching dedup-ed blocks which are going to be freed.
 .

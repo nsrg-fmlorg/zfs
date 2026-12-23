@@ -10964,6 +10964,10 @@ print_dedup_stats(zpool_handle_t *zhp, nvlist_t *config, boolean_t literal)
 		return;
 
 	(void) printf("\n");
+	if (zpool_get_prop_int(zhp, ZPOOL_PROP_DEDUP_PAUSED, NULL) != 0) {
+		(void) printf(" dedup: paused, since few duplicates were "
+		    "found (see dedup_autopause in zpoolprops(7))\n");
+	}
 	(void) printf(" dedup: ");
 	if (ddo->ddo_count == 0) {
 		(void) printf("no DDT entries\n");

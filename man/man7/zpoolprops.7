@@ -83,6 +83,10 @@ This property can also be referred to by its shortened column name,
 Total size of the deduplication table currently loaded into the ARC.
 See
 .Xr zpool-prefetch 8 .
+.It Sy dedup_paused
+Whether dedup is paused because of the
+.Sy dedup_autopause
+property.
 .It Sy dedup_table_size
 Total on-disk size of the deduplication table.
 .It Sy dedupratio
@@ -523,6 +527,32 @@ See
 and
 .Xr zpool-upgrade 8
 for more information on the operation of compatibility feature sets.
+.It Sy dedup_autopause Ns = Ns Sy on Ns | Ns Sy off
+When set to
+.Sy on ,
+dedup is paused for the whole pool if it finds few duplicates in the data
+written, and is resumed if there are more of them again.
+The default is
+.Sy off .
+.Pp
+While dedup is paused, new blocks are written as if the
+.Sy dedup
+dataset property was off, without looking them up in the dedup table, apart from
+a small sample that is used to decide when to resume.
+Duplicates among the other blocks are not found, even after dedup is resumed.
+Blocks which are already deduplicated stay so, and can be read and freed as
+usual.
+The table is not made smaller; see
+.Xr zpool-ddtprune 8 .
+.Pp
+Changes are reported by
+.Xr zpool-events 8
+and recorded in the internal history of the pool.
+The limits can be adjusted with the
+.Sy zfs_dedup_autopause_*
+parameters described in
+.Xr zfs 4 .
+Turning the property off resumes dedup.
 .It Sy dedup_table_quota Ns = Ns Ar number Ns | Ns Sy none Ns | Ns Sy auto
 This property sets a limit on the on-disk size of the pool's dedup table.
 Entries will not be added to the dedup table once this size is reached;

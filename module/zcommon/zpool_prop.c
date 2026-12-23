@@ -217,6 +217,14 @@ zpool_prop_init(void)
 	zprop_register_index(ZPOOL_PROP_AUTOTRIM, "autotrim",
 	    SPA_AUTOTRIM_OFF, PROP_DEFAULT, ZFS_TYPE_POOL,
 	    "on | off", "AUTOTRIM", boolean_table, sfeatures);
+	zprop_register_index(ZPOOL_PROP_DEDUP_AUTOPAUSE, "dedup_autopause", 0,
+	    PROP_DEFAULT, ZFS_TYPE_POOL, "on | off", "DDTAUTOPAUSE",
+	    boolean_table, sfeatures);
+
+	/* readonly index properties */
+	zprop_register_index(ZPOOL_PROP_DEDUP_PAUSED, "dedup_paused", 0,
+	    PROP_READONLY, ZFS_TYPE_POOL, "on | off", "DDTPAUSED",
+	    boolean_table, sfeatures);
 
 	/* hidden properties */
 	zprop_register_hidden(ZPOOL_PROP_NAME, "name", PROP_TYPE_STRING,

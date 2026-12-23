@@ -119,6 +119,31 @@
  * without which, no space would be recovered and the DDT would continue to be
  * considered "over quota". See zap_shrink_enabled.
  *
+ * ## Automatic pause
+ *
+ * Dedup costs a table entry and a lookup for every block, whether or not it
+ * ever finds a duplicate. If the dedup_autopause property is on, the pool
+ * watches how much of what is written with dedup enabled turns out to exist
+ * already, and stops deduplicating if that is not worth it.
+ *
+ * zio_ddt_write() counts the bytes written and the bytes saved. ddt_sync()
+ * adds them up, and compares them each time zfs_dedup_autopause_window bytes
+ * have been written. If less than zfs_dedup_autopause_pct percent was saved,
+ * dedup is paused: zio_ddt_write() turns dedup writes into regular ones
+ * without looking at the DDT. Unlike a full quota, this avoids the lookups as
+ * well. Existing entries are left alone, and blocks that refer to them are
+ * read, scrubbed, cloned and freed as usual.
+ *
+ * To find out if dedup would be of use again, blocks whose checksum falls in
+ * one of 2^zfs_dedup_autopause_sample_shift parts keep being deduplicated.
+ * Since equal blocks have equal checksums, all copies of a block are either in
+ * the sample or not, so the sample saves the same fraction as dedup would on
+ * everything. Dedup resumes once this is at least twice the percentage that
+ * pauses it, so that a workload near the limit does not flip back and forth.
+ *
+ * Whether dedup is paused is stored in the MOS, so that an import does not
+ * start over. Software that does not know about it ignores it, and dedups.
+ *
  * ## Dedup table pruning
  *
  * As a complement to the dedup quota feature, ddtprune allows removal of older
@@ -282,6 +307,23 @@ boolean_t zfs_dedup_log_hard_cap = B_FALSE;
  * Number of txgs to average flow rates across.
  */
 uint_t zfs_dedup_log_flush_flow_rate_txgs = 10;
+
+/*
+ * Pause dedup when it saves less than this percentage of what is written with
+ * it, and resume at twice that.
+ */
+static uint_t zfs_dedup_autopause_pct = 5;
+
+/*
+ * Bytes to write with dedup enabled before deciding. This has to be large
+ * enough to hold the duplicates: the first copy of anything is always unique.
+ */
+static uint64_t zfs_dedup_autopause_window = 64ULL << 30;
+
+/*
+ * While paused, keep deduplicating one in 2^N blocks to see what it saves.
+ */
+static uint_t zfs_dedup_autopause_sample_shift = 6;
 
 static const ddt_ops_t *const ddt_ops[DDT_TYPES] = {
 	&ddt_zap_ops,
@@ -1155,6 +1197,128 @@ ddt_over_quota(spa_t *spa)
 	return (B_FALSE);
 }
 
+boolean_t
+ddt_autopause_active(const spa_t *spa)
+{
+	return (spa->spa_dedup_autopause != 0 && spa->spa_dedup_paused != 0);
+}
+
+/*
+ * The part of the checksums that is sampled is one in 2^this.
+ */
+static uint_t
+ddt_autopause_shift(void)
+{
+	return (MIN(zfs_dedup_autopause_sample_shift, 16));
+}
+
+/*
+ * Should this block be written without dedup because dedup is paused?
+ */
+boolean_t
+ddt_autopause_skip(const spa_t *spa, const blkptr_t *bp)
+{
+	if (!ddt_autopause_active(spa))
+		return (B_FALSE);
+	return (P2PHASE(bp->blk_cksum.zc_word[0],
+	    1ULL << ddt_autopause_shift()) != 0);
+}
+
+void
+ddt_autopause_account(ddt_t *ddt, uint64_t written, boolean_t saved)
+{
+	ASSERT(MUTEX_HELD(&ddt->ddt_lock));
+
+	if (ddt->ddt_spa->spa_dedup_autopause == 0)
+		return;
+
+	ddt->ddt_txg_written += written;
+	if (saved)
+		ddt->ddt_txg_saved += written;
+}
+
+static void
+ddt_autopause_set(spa_t *spa, uint64_t paused, dmu_tx_t *tx)
+{
+	VERIFY0(zap_update(spa->spa_meta_objset, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_DDT_PAUSED, sizeof (paused), 1, &paused, tx));
+	spa->spa_dedup_paused = paused;
+
+	spa_history_log_internal(spa, paused ? "dedup paused" :
+	    "dedup resumed", tx, "saved %llu of %llu bytes",
+	    (u_longlong_t)spa->spa_dedup_window_saved,
+	    (u_longlong_t)spa->spa_dedup_window_written);
+	spa_event_notify(spa, NULL, NULL,
+	    paused ? ESC_ZFS_DEDUP_PAUSED : ESC_ZFS_DEDUP_RESUMED);
+}
+
+/*
+ * This is the only place that decides whether to pause or to resume.
+ */
+static boolean_t
+ddt_autopause_decide(const spa_t *spa)
+{
+	uint64_t pct = MIN(MAX(zfs_dedup_autopause_pct, 1), 50);
+	uint64_t unit = MAX(spa->spa_dedup_window_written / 100, 1);
+
+	if (spa->spa_dedup_paused)
+		pct *= 2;
+	return (spa->spa_dedup_window_saved / unit < pct);
+}
+
+static void
+ddt_autopause_sync(spa_t *spa, dmu_tx_t *tx)
+{
+	uint64_t window = zfs_dedup_autopause_window;
+
+	for (enum zio_checksum c = 0; c < ZIO_CHECKSUM_FUNCTIONS; c++) {
+		ddt_t *ddt = spa->spa_ddt[c];
+		if (ddt == NULL)
+			continue;
+		ddt_enter(ddt);
+		spa->spa_dedup_window_written += ddt->ddt_txg_written;
+		spa->spa_dedup_window_saved += ddt->ddt_txg_saved;
+		ddt->ddt_txg_written = ddt->ddt_txg_saved = 0;
+		ddt_exit(ddt);
+	}
+
+	if (spa->spa_dedup_autopause == 0) {
+		if (spa->spa_dedup_paused)
+			ddt_autopause_set(spa, 0, tx);
+		spa->spa_dedup_window_written = 0;
+		spa->spa_dedup_window_saved = 0;
+		return;
+	}
+
+	/* Only the sample is counted while paused. */
+	if (spa->spa_dedup_paused)
+		window >>= ddt_autopause_shift();
+	if (spa->spa_dedup_window_written < MAX(window, 1))
+		return;
+
+	uint64_t paused = ddt_autopause_decide(spa);
+	if (paused != spa->spa_dedup_paused)
+		ddt_autopause_set(spa, paused, tx);
+	spa->spa_dedup_window_written = 0;
+	spa->spa_dedup_window_saved = 0;
+}
+
+/*
+ * Any value other than zero means paused. It has no effect unless the
+ * dedup_autopause property is on.
+ */
+static int
+ddt_autopause_load(spa_t *spa)
+{
+	uint64_t paused = 0;
+	int error;
+
+	error = zap_lookup(spa->spa_meta_objset, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_DDT_PAUSED, sizeof (paused), 1, &paused);
+	spa->spa_dedup_paused = (error == 0 && paused != 0);
+	return (error == ENOENT ? 0 : error);
+}
+
 void
 ddt_prefetch_all(spa_t *spa)
 {
@@ -1814,6 +1978,10 @@ ddt_load(spa_t *spa)
 	int error;
 
 	ddt_create(spa);
+
+	error = ddt_autopause_load(spa);
+	if (error != 0)
+		return (error);
 
 	error = zap_lookup(spa->spa_meta_objset, DMU_POOL_DIRECTORY_OBJECT,
 	    DMU_POOL_DDT_STATS, sizeof (uint64_t), 1,
@@ -2618,6 +2786,8 @@ ddt_sync(spa_t *spa, uint64_t txg)
 	(void) zio_wait(rio);
 	scn->scn_zio_root = NULL;
 
+	ddt_autopause_sync(spa, tx);
+
 	dmu_tx_commit(tx);
 }
 
@@ -3041,6 +3211,15 @@ out:
 
 ZFS_MODULE_PARAM(zfs_dedup, zfs_dedup_, prefetch, INT, ZMOD_RW,
 	"Enable prefetching dedup-ed blks");
+
+ZFS_MODULE_PARAM(zfs_dedup, zfs_dedup_, autopause_pct, UINT, ZMOD_RW,
+	"Pause dedup if it saves less than this percentage, resume at twice");
+
+ZFS_MODULE_PARAM(zfs_dedup, zfs_dedup_, autopause_window, U64, ZMOD_RW,
+	"Bytes to write with dedup before deciding whether to pause it");
+
+ZFS_MODULE_PARAM(zfs_dedup, zfs_dedup_, autopause_sample_shift, UINT, ZMOD_RW,
+	"Dedup one in 2^N blocks while dedup is paused");
 
 ZFS_MODULE_PARAM(zfs_dedup, zfs_dedup_, log_flush_min_time_ms, UINT, ZMOD_RW,
 	"Min time to spend on incremental dedup log flush each transaction");
