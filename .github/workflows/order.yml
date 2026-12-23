@@ -1,0 +1,26 @@
+name: smb-order-series
+on:
+  push:
+    branches: [smb-order-series-ci]
+permissions:
+  contents: read
+jobs:
+  series:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r af /var/tmp/s; sh /var/tmp/s/series.sh
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: series
+          path: out
