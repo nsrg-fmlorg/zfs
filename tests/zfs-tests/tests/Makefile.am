@@ -459,6 +459,7 @@ ZTS_DATA_FILES = \
 	functional/trim/trim.cfg \
 	functional/trim/trim.kshlib \
 	functional/truncate/truncate.cfg \
+	functional/syncrepl/syncrepl.kshlib \
 	functional/upgrade/upgrade_common.kshlib \
 	functional/user_namespace/user_namespace.cfg \
 	functional/user_namespace/user_namespace_common.kshlib \
@@ -2628,6 +2629,10 @@ ZTS_SCRIPT_FILES = \
 	functional/stat/statx_dioalign.ksh \
 	functional/stat/statx_dioreadalign.ksh \
 	functional/syncfs/syncfs_suspend.ksh \
+	functional/syncrepl/cleanup.ksh \
+	functional/syncrepl/setup.ksh \
+	functional/syncrepl/syncrepl_failover.ksh \
+	functional/syncrepl/syncrepl_refuse.ksh \
 	functional/suid/cleanup.ksh \
 	functional/suid/setup.ksh \
 	functional/suid/suid_write_to_none.ksh \

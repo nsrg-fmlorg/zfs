@@ -1207,6 +1207,10 @@ tests = ['suid_write_to_suid', 'suid_write_to_sgid', 'suid_write_to_suid_sgid',
     'suid_write_to_none', 'suid_write_zil_replay']
 tags = ['functional', 'suid']
 
+[tests/functional/syncrepl]
+tests = ['syncrepl_failover', 'syncrepl_refuse']
+tags = ['functional', 'syncrepl']
+
 [tests/functional/test_runner]
 tests = ['test_runner_by_name', 'test_runner_report', 'test_runner_rerun',
     'test_runner_selection', 'test_runner_timeout']

@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# http://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright (c) 2026 Showta Ishizaki <zakinko@snowrabbit.org>
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+# A volume that is replicated between two pools of this host.
+export SR_DIR=$TEST_BASE_DIR/syncrepl
+export SR_LEDGER=$SR_DIR/ledger
+export SR_A=$TESTPOOL/vol
+export SR_B=$TESTPOOL2/vol
+SR_CONNECT=
+SR_WRITER=
+
+function syncrepl_setup # options of zfs create
+{
+	log_must mkdir -p $SR_DIR
+	log_must truncate -s 1G $SR_DIR/a $SR_DIR/b
+	log_must rm -f $SR_LEDGER
+	log_must zpool create -O compression=off $TESTPOOL $SR_DIR/a
+	log_must zpool create -O compression=off $TESTPOOL2 $SR_DIR/b
+	log_must zfs create -V 64M "$@" $SR_A
+	block_device_wait $ZVOL_DEVDIR/$SR_A
+}
+
+function syncrepl_cleanup
+{
+	syncrepl_stop_writer
+	syncrepl_disconnect
+	poolexists $TESTPOOL && destroy_pool $TESTPOOL
+	poolexists $TESTPOOL2 && destroy_pool $TESTPOOL2
+	rm -rf $SR_DIR
+}
+
+function syncrepl_state # volume
+{
+	zfs syncrepl status $1 | awk '$1 == "state:" { print $2 }'
+}
+
+function syncrepl_has_state # volume state
+{
+	[[ $(syncrepl_state $1) == $2 ]]
+}
+
+function syncrepl_connect # primary secondary
+{
+	zfs syncrepl connect -e "zfs syncrepl serve $2" $1 &
+	SR_CONNECT=$!
+	log_must wait_for 60 syncrepl_has_state $1 insync
+}
+
+function syncrepl_disconnect
+{
+	[[ -n $SR_CONNECT ]] || return 0
+	kill $SR_CONNECT
+	wait $SR_CONNECT
+	SR_CONNECT=
+}
+
+function syncrepl_start_writer # volume
+{
+	syncrepl_io write $ZVOL_DEVDIR/$1 $SR_LEDGER &
+	SR_WRITER=$!
+}
+
+function syncrepl_stop_writer
+{
+	[[ -n $SR_WRITER ]] || return 0
+	kill $SR_WRITER
+	wait $SR_WRITER
+	SR_WRITER=
+}
+
+function syncrepl_verify # volume
+{
+	block_device_wait $ZVOL_DEVDIR/$1
+	log_must syncrepl_io verify $ZVOL_DEVDIR/$1 $SR_LEDGER
+}
+
+function syncrepl_same_content
+{
+	typeset a=$(dd if=$ZVOL_DEVDIR/$SR_A bs=1M 2>/dev/null | xxh128digest)
+	typeset b=$(dd if=$ZVOL_DEVDIR/$SR_B bs=1M 2>/dev/null | xxh128digest)
+
+	log_must test -n "$a"
+	log_must test "$a" = "$b"
+}

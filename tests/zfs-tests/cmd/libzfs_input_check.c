@@ -24,6 +24,7 @@
 #include <sys/vdev_impl.h>
 #include <sys/zfs_ioctl.h>
 #include <sys/zfs_bootenv.h>
+#include <sys/zfs_syncrepl.h>
 #include <sys/fs/zfs.h>
 
 /*
@@ -974,6 +975,29 @@ test_zpool_get(const char *pool)
 }
 
 static void
+test_syncrepl(const char *dataset)
+{
+	nvlist_t *required = fnvlist_alloc();
+	nvlist_t *optional = fnvlist_alloc();
+	uint64_t peer[SYNCREPL_PHYS_WORDS] = { 0 };
+
+	fnvlist_add_string(required, SYNCREPL_CMD, SYNCREPL_CMD_GET);
+	fnvlist_add_boolean(optional, SYNCREPL_ARG_FORCE);
+	fnvlist_add_uint64(optional, SYNCREPL_ARG_POLICY, 1);
+	fnvlist_add_uint64_array(optional, SYNCREPL_ARG_PEER, peer,
+	    SYNCREPL_PHYS_WORDS);
+	fnvlist_add_int32(optional, SYNCREPL_ARG_FD, -1);
+	fnvlist_add_int32(optional, SYNCREPL_ARG_ACKFD, -1);
+	fnvlist_add_string(optional, SYNCREPL_ARG_SNAP, "snap");
+
+	/* Only volumes can be replicated. */
+	IOC_INPUT_TEST(ZFS_IOC_SYNCREPL, dataset, required, optional, ENOTSUP);
+
+	nvlist_free(required);
+	nvlist_free(optional);
+}
+
+static void
 zfs_ioc_input_tests(const char *pool)
 {
 	char filepath[] = "/tmp/ioc_test_file_XXXXXX";
@@ -1068,6 +1092,8 @@ zfs_ioc_input_tests(const char *pool)
 	test_scrub(pool);
 
 	test_zpool_get(pool);
+
+	test_syncrepl(dataset);
 	/*
 	 * cleanup
 	 */
@@ -1223,6 +1249,7 @@ validate_ioc_values(void)
 	CHECK(ZFS_IOC_BASE + 83 == ZFS_IOC_WAIT);
 	CHECK(ZFS_IOC_BASE + 84 == ZFS_IOC_WAIT_FS);
 	CHECK(ZFS_IOC_BASE + 87 == ZFS_IOC_POOL_SCRUB);
+	CHECK(ZFS_IOC_BASE + 92 == ZFS_IOC_SYNCREPL);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 1 == ZFS_IOC_EVENTS_NEXT);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 2 == ZFS_IOC_EVENTS_CLEAR);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 3 == ZFS_IOC_EVENTS_SEEK);

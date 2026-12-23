@@ -62,6 +62,8 @@
 /statx
 /statfs_nomount
 /stride_dd
+/syncrepl_frame
+/syncrepl_io
 /threadsappend
 /user_ns_exec
 /vdev_set_props
