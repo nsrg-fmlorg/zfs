@@ -2931,7 +2931,11 @@ dsl_dataset_stats(dsl_dataset_t *ds, nvlist_t *nv)
 	    dsl_get_used(ds));
 
 	if (ds->ds_is_snapshot) {
+		uint64_t secs;
+
 		get_clones_stat(ds, nv);
+		if (dsl_worm_lock_remaining(ds, &secs) == 0)
+			dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_WORMLOCK, secs);
 	} else {
 		char buf[ZFS_MAX_DATASET_NAME_LEN];
 		if (dsl_get_prev_snap(ds, buf) == 0)

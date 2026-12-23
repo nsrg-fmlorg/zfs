@@ -326,6 +326,9 @@ get_special_prop(lua_State *state, dsl_dataset_t *ds, const char *dsname,
 		else
 			error = ENOENT;
 		break;
+	case ZFS_PROP_WORMLOCK:
+		error = dsl_worm_lock_remaining(ds, &numval);
+		break;
 	case ZFS_PROP_DEFER_DESTROY:
 		numval = dsl_get_defer_destroy(ds);
 		break;

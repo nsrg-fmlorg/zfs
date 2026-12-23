@@ -7801,6 +7801,28 @@ zfs_ioc_worm_log(const char *pool, nvlist_t *innvl, nvlist_t *outnvl)
 	return (error);
 }
 
+/*
+ * innvl: {
+ *     "snaps" -> { snapshot name -> (value ignored) }
+ *     "period" -> seconds, or ZFS_WORM_FOREVER (uint64)
+ * }
+ *
+ * outnvl: snapshot name -> error code (int32)
+ */
+static const zfs_ioc_key_t zfs_keys_worm_lock[] = {
+	{ZFS_WORM_LOCK_SNAPS,	DATA_TYPE_NVLIST,	0},
+	{ZFS_WORM_LOCK_PERIOD,	DATA_TYPE_UINT64,	0},
+};
+
+static int
+zfs_ioc_worm_lock(const char *pool, nvlist_t *innvl, nvlist_t *errlist)
+{
+	(void) pool;
+
+	return (dsl_worm_lock(fnvlist_lookup_nvlist(innvl, ZFS_WORM_LOCK_SNAPS),
+	    fnvlist_lookup_uint64(innvl, ZFS_WORM_LOCK_PERIOD), errlist));
+}
+
 static const zfs_ioc_key_t zfs_keys_pool_sync[] = {
 	{"force",	DATA_TYPE_BOOLEAN_VALUE,	0},
 };
@@ -8276,6 +8298,10 @@ zfs_ioctl_init(void)
 	    zfs_ioc_worm_log, zfs_secpolicy_config, POOL_NAME,
 	    POOL_CHECK_SUSPENDED, B_FALSE, B_FALSE,
 	    zfs_keys_worm_log, ARRAY_SIZE(zfs_keys_worm_log));
+	zfs_ioctl_register("worm_lock", ZFS_IOC_WORM_LOCK,
+	    zfs_ioc_worm_lock, zfs_secpolicy_config, POOL_NAME,
+	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_TRUE, B_TRUE,
+	    zfs_keys_worm_lock, ARRAY_SIZE(zfs_keys_worm_lock));
 	zfs_ioctl_register("condense", ZFS_IOC_POOL_CONDENSE,
 	    zfs_ioc_pool_condense, zfs_secpolicy_none, POOL_NAME,
 	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_FALSE, B_FALSE,

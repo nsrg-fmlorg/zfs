@@ -259,8 +259,10 @@ dsl_worm_log_end(dsl_dataset_t *ds, nvlist_t *nvl, int result, dmu_tx_t *tx)
 	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_GUID,
 	    dsl_dataset_phys(ds)->ds_guid);
 	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_TIME, gethrestime_sec());
-	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_CLOCK,
-	    NSEC2SEC(dsl_worm_clock(ds)));
+	/* What is done to a snapshot goes by the clock of the pool. */
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_CLOCK, NSEC2SEC(
+	    ds->ds_is_snapshot ? spa_worm_clock(dsl_dataset_get_spa(ds)) :
+	    dsl_worm_clock(ds)));
 	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_RESULT, result);
 
 	if (dmu_tx_is_syncing(tx))

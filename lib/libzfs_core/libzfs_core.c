@@ -2108,3 +2108,36 @@ lzc_worm_log(const char *pool, uint64_t offset, nvlist_t **result)
 
 	return (error);
 }
+
+/*
+ * Lock the snapshots that are the keys of snaps, all of which have to be in the
+ * same pool, for period seconds or ZFS_WORM_FOREVER.  Either all of them are
+ * locked or none.
+ *
+ * The return value is 0 if they were.  Otherwise it is the errno of a
+ * (unspecified) snapshot that could not be, and errlist has the names of all of
+ * these, with the errno as int32.  The caller has to free it.
+ */
+int
+lzc_worm_lock(nvlist_t *snaps, uint64_t period, nvlist_t **errlist)
+{
+	char pool[ZFS_MAX_DATASET_NAME_LEN];
+	nvlist_t *args;
+	nvpair_t *elem;
+	int error;
+
+	/* determine the pool name */
+	elem = nvlist_next_nvpair(snaps, NULL);
+	if (elem == NULL)
+		return (0);
+	(void) strlcpy(pool, nvpair_name(elem), sizeof (pool));
+	pool[strcspn(pool, "/@")] = '\0';
+
+	args = fnvlist_alloc();
+	fnvlist_add_nvlist(args, ZFS_WORM_LOCK_SNAPS, snaps);
+	fnvlist_add_uint64(args, ZFS_WORM_LOCK_PERIOD, period);
+	error = lzc_ioctl(ZFS_IOC_WORM_LOCK, pool, args, errlist);
+	fnvlist_free(args);
+
+	return (error);
+}

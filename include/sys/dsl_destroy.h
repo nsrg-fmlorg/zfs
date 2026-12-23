@@ -43,6 +43,7 @@ void dsl_dir_remove_clones_key(dsl_dir_t *, uint64_t, dmu_tx_t *);
 typedef struct dsl_destroy_snapshot_arg {
 	const char *ddsa_name;
 	boolean_t ddsa_defer;
+	nvlist_t *ddsa_worm_log;	/* or NULL */
 } dsl_destroy_snapshot_arg_t;
 
 int dsl_destroy_snapshot_check(void *, dmu_tx_t *);

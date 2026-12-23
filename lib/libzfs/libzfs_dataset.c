@@ -2935,6 +2935,18 @@ zfs_prop_get(zfs_handle_t *zhp, zfs_prop_t prop, char *propbuf, size_t proplen,
 		zcp_check(zhp, prop, val, NULL);
 		break;
 
+	case ZFS_PROP_WORMLOCK:
+		if (get_numeric_property(zhp, prop, src, &source, &val) != 0 ||
+		    val == 0)
+			return (-1);
+		if (val == ZFS_WORM_FOREVER)
+			(void) strlcpy(propbuf, "forever", proplen);
+		else
+			(void) snprintf(propbuf, proplen, "%llu",
+			    (u_longlong_t)val);
+		/* No zcp_check(), as the value changes all the time. */
+		break;
+
 	default:
 		switch (zfs_prop_get_type(prop)) {
 		case PROP_TYPE_NUMBER:

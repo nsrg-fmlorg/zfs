@@ -72,6 +72,7 @@ dsl_worm_state_unknown(const dsl_worm_state_t *dws)
 /*
  * The WORM clock of a pool.
  */
+uint64_t spa_worm_clock(struct spa *spa);
 void spa_worm_clock_start(struct spa *spa);
 void spa_worm_clock_load(struct spa *spa);
 void spa_worm_clock_flush(struct spa *spa, uint64_t txg, boolean_t force);
@@ -121,6 +122,13 @@ int dsl_worm_recv_end_check(struct dsl_dataset *head,
     struct dsl_dataset *newds);
 void dsl_worm_recv_end_sync(struct dsl_dataset *ds, struct dsl_dataset *newds,
     uint64_t clock, struct dmu_tx *tx);
+
+int dsl_worm_lock(nvlist_t *snaps, uint64_t period, nvlist_t *errlist);
+int dsl_worm_lock_get(struct dsl_dataset *ds, uint64_t *expiry);
+int dsl_worm_lock_remaining(struct dsl_dataset *ds, uint64_t *secs);
+int dsl_worm_lock_destroy_check(struct dsl_dataset *ds);
+void dsl_worm_lock_destroy_sync(struct dsl_dataset *ds, const nvlist_t *nvl,
+    struct dmu_tx *tx);
 
 int dsl_worm_log_check(struct spa *spa);
 int dsl_worm_log_ds_check(struct dsl_dataset *ds);

@@ -828,6 +828,9 @@ zfs_prop_init(void)
 	zprop_register_impl(ZFS_PROP_WORMCLOCK, "wormclock", PROP_TYPE_NUMBER,
 	    0, NULL, PROP_READONLY, ZFS_TYPE_FILESYSTEM, "<seconds>",
 	    "WORMCLOCK", B_FALSE, B_TRUE, B_TRUE, NULL, sfeatures);
+	zprop_register_impl(ZFS_PROP_WORMLOCK, "wormlock", PROP_TYPE_NUMBER,
+	    0, NULL, PROP_READONLY, ZFS_TYPE_SNAPSHOT, "<seconds> | forever",
+	    "WORMLOCK", B_FALSE, B_TRUE, B_TRUE, NULL, sfeatures);
 
 	zprop_register_index(ZFS_PROP_LONGNAME, "longname", 0, PROP_INHERIT,
 	    ZFS_TYPE_FILESYSTEM, "on | off", "LONGNAME", boolean_table,

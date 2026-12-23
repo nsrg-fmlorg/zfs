@@ -160,6 +160,7 @@ _LIBZFS_CORE_H int lzc_ddt_prune(const char *, zpool_ddt_prune_unit_t,
 _LIBZFS_CORE_H int lzc_wait_inject(uint64_t *state, hrtime_t timeout);
 
 _LIBZFS_CORE_H int lzc_worm_log(const char *, uint64_t, nvlist_t **);
+_LIBZFS_CORE_H int lzc_worm_lock(nvlist_t *, uint64_t, nvlist_t **);
 
 #ifdef	__cplusplus
 }

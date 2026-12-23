@@ -44,6 +44,10 @@
 .Nm zfs
 .Cm worm remove
 .Ar file Ns …
+.Nm zfs
+.Cm worm lock
+.Fl r Ar period
+.Ar snapshot Ns …
 .
 .Sh DESCRIPTION
 On a file system with the
@@ -183,6 +187,34 @@ First the retention of the file is ended, which is recorded in the log as
 and then it is removed.
 A copy of the file that was sent somewhere else is still retained there, and
 until that has expired too, no incremental streams can be received on top of it.
+.It Xo
+.Nm zfs
+.Cm worm lock
+.Fl r Ar period
+.Ar snapshot Ns …
+.Xc
+Lock snapshots, so that nobody can destroy them until the period, which is given
+as for
+.Nm zfs Cm worm commit ,
+has passed.
+The dataset that a locked snapshot belongs to cannot be destroyed either, nor
+rolled back to an earlier snapshot.
+Any snapshot in a pool with the
+.Sy worm
+feature enabled can be locked, including those of volumes and of file systems
+that do not have the
+.Sy worm
+property set.
+Either all of the snapshots are locked or none.
+.Pp
+Locking a snapshot again extends the lock.
+It can be neither shortened nor released.
+The
+.Sy wormlock
+property shows how much time is left.
+Only privileged users can lock snapshots.
+A lock is not part of what is sent, a copy has to be locked by itself.
+The space that a locked snapshot uses cannot be freed.
 .El
 .
 .Sh NOTES
@@ -268,6 +300,9 @@ One of the
 properties was changed.
 .It Sy receive , rollback , destroy
 A stream was received into a file system, or it was rolled back or destroyed.
+The latter is also written for a snapshot that was locked.
+.It Sy lock
+A snapshot was locked, or its lock was extended.
 .El
 .Pp
 A record is written together with the operation, so after a crash there is
@@ -310,7 +345,7 @@ which loses the commits of the last seconds, or since the given transaction
 group.
 Rewinding to a checkpoint is refused if files are retained in
 .Sy compliance
-mode, but not for the sake of holds.
+mode, or if there are locked snapshots, but not for the sake of holds.
 .It
 Making the files of an encrypted file system unreadable by losing its key.
 .It

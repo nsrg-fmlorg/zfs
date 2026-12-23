@@ -64,6 +64,11 @@ dsl_destroy_snapshot_check_impl(dsl_dataset_t *ds, boolean_t defer)
 			return (SET_ERROR(EBUSY));
 	}
 
+	/* A deferred destroy would only be a way around the lock. */
+	int error = dsl_worm_lock_destroy_check(ds);
+	if (error != 0)
+		return (error);
+
 	/*
 	 * Only allow deferred destroy on pools that support it.
 	 * NOTE: deferred destroy is only supported on snapshots.
@@ -346,6 +351,8 @@ dsl_destroy_snapshot_sync_impl(dsl_dataset_t *ds, boolean_t defer, dmu_tx_t *tx)
 	ASSERT(zfs_refcount_is_zero(&ds->ds_longholds));
 	ASSERT3U(dsl_dataset_phys(ds)->ds_num_children, <=, 1);
 
+	dsl_worm_lock_destroy_sync(ds, NULL, tx);
+
 	if (zfs_snapshot_history_enabled) {
 		/* We need to log before removing it from the namespace. */
 		spa_history_log_internal_ds(ds, "destroy", tx, " ");
@@ -593,6 +600,7 @@ dsl_destroy_snapshot_sync(void *arg, dmu_tx_t *tx)
 	if (error == ENOENT)
 		return;
 	ASSERT0(error);
+	dsl_worm_lock_destroy_sync(ds, ddsa->ddsa_worm_log, tx);
 	dsl_destroy_snapshot_sync_impl(ds, defer, tx);
 	zvol_remove_minors(dp->dp_spa, dsname, B_TRUE);
 	dsl_dataset_rele(ds, FTAG);
@@ -602,6 +610,7 @@ typedef struct dsl_destroy_snapshots_arg {
 	nvlist_t *ddsa_snaps;
 	nvlist_t *ddsa_errlist;
 	boolean_t ddsa_defer;
+	nvlist_t *ddsa_worm_log;
 } dsl_destroy_snapshots_arg_t;
 
 static int
@@ -645,7 +654,8 @@ dsl_destroy_snapshots_sync(void *arg, dmu_tx_t *tx)
 	    pair = nvlist_next_nvpair(ddsa->ddsa_snaps, pair)) {
 		dsl_destroy_snapshot_arg_t snap = {
 			.ddsa_name = nvpair_name(pair),
-			.ddsa_defer = ddsa->ddsa_defer
+			.ddsa_defer = ddsa->ddsa_defer,
+			.ddsa_worm_log = ddsa->ddsa_worm_log
 		};
 
 		dsl_destroy_snapshot_sync(&snap, tx);
@@ -676,10 +686,12 @@ dsl_destroy_snapshots_nvl(nvlist_t *snaps, boolean_t defer,
 	dsl_destroy_snapshots_arg_t ddsa = {
 		.ddsa_snaps = snaps,
 		.ddsa_errlist = errlist,
-		.ddsa_defer = defer
+		.ddsa_defer = defer,
+		.ddsa_worm_log = dsl_worm_log_begin("destroy")
 	};
 	int error = dsl_sync_task(pool, dsl_destroy_snapshots_check,
 	    dsl_destroy_snapshots_sync, &ddsa, 0, ZFS_SPACE_CHECK_DESTROY);
+	fnvlist_free(ddsa.ddsa_worm_log);
 
 	/* A task-level failure applies to every snapshot in the batch. */
 	if (error != 0 && nvlist_empty(errlist)) {

@@ -73,7 +73,7 @@ static uint_t zfs_worm_clock_flush_secs = 10 * 60;
  * of two clocks fits a signed number.  spa_worm_clock_load() has checked the
  * base, so the sum cannot wrap.
  */
-static uint64_t
+uint64_t
 spa_worm_clock(spa_t *spa)
 {
 	uint64_t elapsed = gethrtime() - spa->spa_worm_clock_hrtime;
@@ -489,20 +489,26 @@ typedef struct dsl_worm_until_arg {
 } dsl_worm_until_arg_t;
 
 static void
-dsl_worm_compliance_until_sync(void *arg, dmu_tx_t *tx)
+dsl_worm_until_raise(dsl_pool_t *dp, uint64_t until, dmu_tx_t *tx)
 {
-	dsl_worm_until_arg_t *dwua = arg;
-	objset_t *mos = dmu_tx_pool(tx)->dp_meta_objset;
-	uint64_t until;
+	objset_t *mos = dp->dp_meta_objset;
+	uint64_t old;
 	int error;
 
 	error = zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
-	    DMU_POOL_WORM_CUNTIL, sizeof (until), 1, &until);
-	if (error == ENOENT || (error == 0 && until < dwua->dwua_until)) {
+	    DMU_POOL_WORM_CUNTIL, sizeof (old), 1, &old);
+	if (error == ENOENT || (error == 0 && old < until)) {
 		VERIFY0(zap_update(mos, DMU_POOL_DIRECTORY_OBJECT,
-		    DMU_POOL_WORM_CUNTIL, sizeof (until), 1,
-		    &dwua->dwua_until, tx));
+		    DMU_POOL_WORM_CUNTIL, sizeof (until), 1, &until, tx));
 	}
+}
+
+static void
+dsl_worm_compliance_until_sync(void *arg, dmu_tx_t *tx)
+{
+	dsl_worm_until_arg_t *dwua = arg;
+
+	dsl_worm_until_raise(dmu_tx_pool(tx), dwua->dwua_until, tx);
 	kmem_free(dwua, sizeof (*dwua));
 }
 
@@ -784,6 +790,257 @@ dsl_worm_recv_end_sync(dsl_dataset_t *ds, dsl_dataset_t *newds,
 		dws.dws_cuntil = UINT64_MAX;
 	if (dws.dws_cuntil != 0)
 		dsl_worm_compliance_until(ds, dws.dws_cuntil, tx);
+}
+
+/*
+ * Locked snapshots
+ * ----------------
+ *
+ * A snapshot cannot be changed anyway, so all that a lock has to do is to keep
+ * it from being destroyed until some time.  That time can only be moved to
+ * later.  It is measured with the clock of the pool, as this works for volumes
+ * and for file systems without WORM too, which have no clock of their own.
+ *
+ * It is in the ZAP of the dataset of the snapshot, and there it stays when it
+ * has passed, until the snapshot is destroyed.  Each lock is a reference to the
+ * feature, so the pool cannot be written to by an implementation that would
+ * not know about it.  Locks are not part of what is sent.
+ */
+typedef struct dsl_worm_lock_arg {
+	nvlist_t	*dwla_snaps;
+	uint64_t	dwla_period;
+	nvlist_t	*dwla_errlist;
+	nvlist_t	*dwla_log;
+} dsl_worm_lock_arg_t;
+
+/*
+ * Until when the snapshot is locked.  This is ENOENT if it never was.
+ */
+int
+dsl_worm_lock_get(dsl_dataset_t *ds, uint64_t *expiry)
+{
+	if (!dsl_dataset_is_zapified(ds))
+		return (SET_ERROR(ENOENT));
+
+	return (zap_lookup(ds->ds_dir->dd_pool->dp_meta_objset, ds->ds_object,
+	    DS_FIELD_WORM_LOCK, sizeof (*expiry), 1, expiry));
+}
+
+/*
+ * For how many seconds it is still locked, or ENOENT if it is not.
+ */
+int
+dsl_worm_lock_remaining(dsl_dataset_t *ds, uint64_t *secs)
+{
+	uint64_t clock = spa_worm_clock(dsl_dataset_get_spa(ds));
+	uint64_t expiry;
+	int error;
+
+	error = dsl_worm_lock_get(ds, &expiry);
+	if (error == ENOENT || (error == 0 && expiry <= clock))
+		return (SET_ERROR(ENOENT));
+
+	if (error != 0 || expiry == UINT64_MAX)
+		*secs = ZFS_WORM_FOREVER;
+	else
+		*secs = NSEC2SEC(expiry - clock + NANOSEC - 1);
+
+	return (0);
+}
+
+/*
+ * Check whether a snapshot can be destroyed.  If it was locked that needs a
+ * record.
+ */
+int
+dsl_worm_lock_destroy_check(dsl_dataset_t *ds)
+{
+	uint64_t expiry;
+
+	if (dsl_worm_lock_get(ds, &expiry) == ENOENT)
+		return (0);
+	if (dsl_worm_lock_remaining(ds, &expiry) != ENOENT)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
+	return (dsl_worm_log_check(dsl_dataset_get_spa(ds)));
+}
+
+/*
+ * Take the lock off a snapshot that is being destroyed, or is going to be as
+ * soon as nothing uses it any more.  Without nvl it is not known by whom.
+ */
+void
+dsl_worm_lock_destroy_sync(dsl_dataset_t *ds, const nvlist_t *nvl,
+    dmu_tx_t *tx)
+{
+	spa_t *spa = dsl_dataset_get_spa(ds);
+	nvlist_t *copy;
+	uint64_t expiry;
+
+	if (dsl_worm_lock_get(ds, &expiry) != 0)
+		return;
+
+	if (nvl != NULL) {
+		copy = fnvlist_dup(nvl);
+	} else {
+		copy = dsl_worm_log_begin("destroy");
+		fnvlist_remove(copy, ZFS_WORM_LOG_UID);
+		fnvlist_remove(copy, ZFS_WORM_LOG_PID);
+		fnvlist_remove(copy, ZFS_WORM_LOG_COMMAND);
+	}
+	fnvlist_add_uint64(copy, ZFS_WORM_LOG_EXPIRY, NSEC2SEC(expiry));
+	dsl_worm_log_end(ds, copy, 0, tx);
+
+	VERIFY0(zap_remove(spa_meta_objset(spa), ds->ds_object,
+	    DS_FIELD_WORM_LOCK, tx));
+	spa_feature_decr(spa, SPA_FEATURE_WORM, tx);
+}
+
+/*
+ * The new expiry of a lock.  This cannot wrap, see zfs_worm_commit_impl().
+ */
+static uint64_t
+dsl_worm_lock_expiry(spa_t *spa, uint64_t period)
+{
+	if (period == ZFS_WORM_FOREVER)
+		return (UINT64_MAX);
+
+	return (spa_worm_clock(spa) + period * NANOSEC);
+}
+
+static int
+dsl_worm_lock_check_one(const dsl_worm_lock_arg_t *dwla, const char *name,
+    dmu_tx_t *tx)
+{
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_dataset_t *ds;
+	uint64_t old;
+	int error;
+
+	error = dsl_dataset_hold(dp, name, FTAG, &ds);
+	if (error != 0)
+		return (error);
+
+	if (!ds->ds_is_snapshot) {
+		error = SET_ERROR(EINVAL);
+	} else if (DS_IS_DEFER_DESTROY(ds)) {
+		error = SET_ERROR(EBUSY);
+	} else {
+		error = dsl_worm_lock_get(ds, &old);
+		if (error == ENOENT)
+			error = 0;
+		else if (error == 0 && old >
+		    dsl_worm_lock_expiry(dp->dp_spa, dwla->dwla_period))
+			error = SET_ERROR(EPERM);
+	}
+	dsl_dataset_rele(ds, FTAG);
+
+	return (error);
+}
+
+static int
+dsl_worm_lock_check(void *arg, dmu_tx_t *tx)
+{
+	dsl_worm_lock_arg_t *dwla = arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	nvpair_t *pair;
+	int error, rv = 0;
+
+	if (!spa_feature_is_enabled(spa, SPA_FEATURE_WORM))
+		return (SET_ERROR(ENOTSUP));
+	if (dwla->dwla_period == 0 || (dwla->dwla_period != ZFS_WORM_FOREVER &&
+	    dwla->dwla_period > ZFS_WORM_RETENTION_MAX))
+		return (SET_ERROR(ERANGE));
+	if ((error = dsl_worm_log_check(spa)) != 0)
+		return (error);
+
+	/* dsl_sync_task() may call the check more than once. */
+	while ((pair = nvlist_next_nvpair(dwla->dwla_errlist, NULL)) != NULL)
+		fnvlist_remove_nvpair(dwla->dwla_errlist, pair);
+
+	for (pair = nvlist_next_nvpair(dwla->dwla_snaps, NULL); pair != NULL;
+	    pair = nvlist_next_nvpair(dwla->dwla_snaps, pair)) {
+		error = dsl_worm_lock_check_one(dwla, nvpair_name(pair), tx);
+		if (error != 0) {
+			fnvlist_add_int32(dwla->dwla_errlist,
+			    nvpair_name(pair), error);
+			rv = error;
+		}
+	}
+
+	return (rv);
+}
+
+static void
+dsl_worm_lock_sync_one(const dsl_worm_lock_arg_t *dwla, const char *name,
+    dmu_tx_t *tx)
+{
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	spa_t *spa = dp->dp_spa;
+	dsl_dataset_t *ds;
+	nvlist_t *nvl;
+	uint64_t old, expiry;
+
+	VERIFY0(dsl_dataset_hold(dp, name, FTAG, &ds));
+
+	if (dsl_worm_lock_get(ds, &old) == ENOENT) {
+		old = 0;
+		dsl_dataset_zapify(ds, tx);
+		spa_feature_incr(spa, SPA_FEATURE_WORM, tx);
+	}
+	expiry = MAX(old, dsl_worm_lock_expiry(spa, dwla->dwla_period));
+	VERIFY0(zap_update(dp->dp_meta_objset, ds->ds_object,
+	    DS_FIELD_WORM_LOCK, sizeof (expiry), 1, &expiry, tx));
+
+	/*
+	 * Neither a crash nor a checkpoint can take the lock back.  The clock
+	 * is stored along with it, as a lock may be the first use of it.
+	 */
+	spa_worm_clock_sync(spa, B_TRUE, tx);
+	dsl_worm_until_raise(dp, expiry, tx);
+
+	nvl = fnvlist_dup(dwla->dwla_log);
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_PERIOD, dwla->dwla_period);
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_EXPIRY, NSEC2SEC(expiry));
+	dsl_worm_log_end(ds, nvl, 0, tx);
+
+	dsl_dataset_rele(ds, FTAG);
+}
+
+static void
+dsl_worm_lock_sync(void *arg, dmu_tx_t *tx)
+{
+	dsl_worm_lock_arg_t *dwla = arg;
+
+	for (nvpair_t *pair = nvlist_next_nvpair(dwla->dwla_snaps, NULL);
+	    pair != NULL; pair = nvlist_next_nvpair(dwla->dwla_snaps, pair))
+		dsl_worm_lock_sync_one(dwla, nvpair_name(pair), tx);
+}
+
+/*
+ * Lock all of the snapshots that are the keys of snaps, or none.
+ */
+int
+dsl_worm_lock(nvlist_t *snaps, uint64_t period, nvlist_t *errlist)
+{
+	dsl_worm_lock_arg_t dwla = {
+		.dwla_snaps = snaps,
+		.dwla_period = period,
+		.dwla_errlist = errlist,
+	};
+	nvpair_t *first = nvlist_next_nvpair(snaps, NULL);
+	int error;
+
+	if (first == NULL)
+		return (0);
+
+	dwla.dwla_log = dsl_worm_log_begin("lock");
+	error = dsl_sync_task(nvpair_name(first), dsl_worm_lock_check,
+	    dsl_worm_lock_sync, &dwla, 3 * fnvlist_num_pairs(snaps),
+	    ZFS_SPACE_CHECK_NORMAL);
+	fnvlist_free(dwla.dwla_log);
+
+	return (error);
 }
 
 ZFS_MODULE_PARAM(zfs, zfs_, worm_clock_flush_secs, UINT, ZMOD_RW,

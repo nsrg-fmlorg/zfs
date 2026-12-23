@@ -77,6 +77,7 @@
 #include <sys/blkptr.h>
 #include <sys/dsl_crypt.h>
 #include <sys/dsl_scan.h>
+#include <sys/dsl_worm.h>
 #include <sys/btree.h>
 #include <sys/brt.h>
 #include <sys/brt_impl.h>
@@ -6372,6 +6373,11 @@ dump_one_objset(const char *dsname, void *arg)
 	if (dsl_dataset_remap_deadlist_exists(dmu_objset_ds(os))) {
 		remap_deadlist_count++;
 	}
+
+	/* A lock is a reference in addition to that of the dataset. */
+	uint64_t worm_lock;
+	if (dsl_worm_lock_get(dmu_objset_ds(os), &worm_lock) == 0)
+		dataset_feature_count[SPA_FEATURE_WORM]++;
 
 	for (dsl_bookmark_node_t *dbn =
 	    avl_first(&dmu_objset_ds(os)->ds_bookmarks); dbn != NULL;

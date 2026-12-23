@@ -32,6 +32,7 @@
 #include <sys/fs/zfs.h>
 
 #include <libzfs.h>
+#include <libzfs_core.h>
 
 #include "zfs_wormutil.h"
 
@@ -378,6 +379,79 @@ worm_do_release(int argc, char **argv)
 	return (worm_do_simple(argc, argv, ZFS_WORM_CMD_RELEASE));
 }
 
+static const char *
+worm_lock_strerror(int error)
+{
+	switch (error) {
+	case EINVAL:
+		return ("not a snapshot");
+	case ENOENT:
+		return ("no such snapshot");
+	case EPERM:
+		return ("not privileged, or it is locked for longer already");
+	case EBUSY:
+		return ("the snapshot is going to be destroyed");
+	case ERANGE:
+		return ("invalid period");
+	case EXDEV:
+		return ("not in the same pool as the first one");
+	case ENOSPC:
+		return ("out of space, or the WORM log is full");
+	case ENOTSUP:
+		return ("the worm feature is not enabled on the pool");
+	default:
+		return (strerror(error));
+	}
+}
+
+static int
+worm_do_lock(int argc, char **argv)
+{
+	uint64_t period = 0;
+	nvlist_t *snaps, *errlist = NULL;
+	int c, error;
+
+	while ((c = getopt(argc, argv, ":r:")) != -1) {
+		if (c != 'r') {
+			(void) fprintf(stderr, "%s '%c'\n", c == ':' ?
+			    "missing argument for option" : "invalid option",
+			    optopt);
+			return (ZFS_WORM_USAGE);
+		}
+		if (worm_parse_period(optarg, &period) != 0 || period == 0) {
+			(void) fprintf(stderr, "invalid period '%s'\n",
+			    optarg);
+			return (ZFS_WORM_USAGE);
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	if (period == 0 || argc == 0) {
+		(void) fprintf(stderr, "missing %s\n", period == 0 ?
+		    "period" : "snapshot argument");
+		return (ZFS_WORM_USAGE);
+	}
+
+	snaps = fnvlist_alloc();
+	for (int i = 0; i < argc; i++)
+		fnvlist_add_boolean(snaps, argv[i]);
+	error = lzc_worm_lock(snaps, period, &errlist);
+	if (error != 0 && nvlist_empty(errlist)) {
+		(void) fprintf(stderr, "cannot lock snapshots: %s\n",
+		    worm_lock_strerror(error));
+	}
+	for (nvpair_t *nvp = nvlist_next_nvpair(errlist, NULL); nvp != NULL;
+	    nvp = nvlist_next_nvpair(errlist, nvp)) {
+		(void) fprintf(stderr, "cannot lock '%s': %s\n",
+		    nvpair_name(nvp),
+		    worm_lock_strerror(fnvpair_value_int32(nvp)));
+	}
+	nvlist_free(errlist);
+	nvlist_free(snaps);
+
+	return (error != 0);
+}
+
 typedef struct worm_command {
 	const char	*wc_name;
 	int		(*wc_func)(int argc, char **argv);
@@ -387,6 +461,7 @@ static const worm_command_t worm_commands[] = {
 	{ "commit",	worm_do_commit },
 	{ "fingerprint", zfs_worm_do_fingerprint },
 	{ "hold",	worm_do_hold },
+	{ "lock",	worm_do_lock },
 	{ "log",	zfs_worm_do_log },
 	{ "release",	worm_do_release },
 	{ "remove",	worm_do_remove },

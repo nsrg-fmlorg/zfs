@@ -201,6 +201,7 @@ typedef enum {
 	ZFS_PROP_WORMRETENTIONMAX,
 	ZFS_PROP_WORMCLOCK,
 	ZFS_PROP_WORMAUTOCOMMIT,
+	ZFS_PROP_WORMLOCK,
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -1736,6 +1737,7 @@ typedef enum zfs_ioc {
 	ZFS_IOC_POOL_CONDENSE,			/* 0x5a5a */
 	ZFS_IOC_WAIT_INJECT,			/* 0x5a5b */
 	ZFS_IOC_WORM_LOG,			/* 0x5a5c */
+	ZFS_IOC_WORM_LOCK,			/* 0x5a5d */
 
 	/*
 	 * Per-platform (Optional) - 8/128 numbers reserved.
@@ -1879,6 +1881,10 @@ typedef struct dsl_worm_log_rec {
 #define	ZFS_WORM_LOG_OLD	"old"
 #define	ZFS_WORM_LOG_NEW	"new"
 #define	ZFS_WORM_LOG_SNAPSHOT	"snapshot"
+
+/* innvl of ZFS_IOC_WORM_LOCK */
+#define	ZFS_WORM_LOCK_SNAPS	"snaps"
+#define	ZFS_WORM_LOCK_PERIOD	"period"	/* in seconds */
 
 /* innvl and outnvl of ZFS_IOC_WORM_LOG */
 #define	ZFS_WORM_LOG_OFFSET	"offset"

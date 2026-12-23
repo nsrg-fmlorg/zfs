@@ -121,6 +121,12 @@ struct zfs_bookmark_phys;
 #define	DS_FIELD_IVSET_GUID	"com.datto:ivset_guid"
 
 /*
+ * Until when a snapshot is locked, in nanoseconds on the WORM clock of the
+ * pool, or UINT64_MAX.
+ */
+#define	DS_FIELD_WORM_LOCK	"org.openzfs:worm_lock"
+
+/*
  * This field, when present, marks a snapshot that was received raw. A later
  * non-raw incremental receive onto such a snapshot re-stamps its ivset guid
  * and so diverges it from the sending lineage, which makes any subsequent raw
