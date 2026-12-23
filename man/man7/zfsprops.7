@@ -1508,6 +1508,28 @@ This feature must be enabled to be used
 .Po see
 .Xr zpool-features 7
 .Pc .
+.It Sy ioweight Ns = Ns Ar weight
+The share of the pool that the dataset gets when others compete for it, relative
+to their weights.
+It is a number from 1 to 1000, and the default is
+.Sy 100 .
+.Pp
+A dataset with this property set shares its weight with all the descendants that
+inherit it.
+Everything without a weight, set or inherited, makes one more group with the
+default weight.
+At most 63 datasets can have a weight of their own, and any further ones belong
+to that group too.
+.Pp
+Weights apply to reads and synchronous writes in the queue of every disk, and to
+other writes when they are delayed because there is too much dirty data.
+A dataset gets all it can use as long as nobody else is waiting.
+While any weight is in use, I/O to non-rotating disks is queued as well, unless
+the
+.Sy scheduler
+vdev property is
+.Sy off ,
+in which case weights have no effect on that disk.
 .It Sy special_small_blocks Ns = Ns Ar size
 This value represents the threshold block size for including small file
 or zvol blocks into the special allocation class.

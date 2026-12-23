@@ -534,6 +534,7 @@ struct zio {
 	metaslab_class_t *io_metaslab_class;	/* dva throttle class */
 
 	enum zio_qstate	io_queue_state;	/* vdev queue state */
+	uint8_t		io_ioweight;	/* ioweight group in vdev queue */
 	union {
 		list_node_t l;
 		avl_node_t a;

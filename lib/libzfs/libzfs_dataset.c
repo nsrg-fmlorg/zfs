@@ -50,6 +50,7 @@
 #include <sys/zap.h>
 #include <sys/dsl_crypt.h>
 #include <sys/zfs_iolimit.h>
+#include <sys/zfs_ioweight.h>
 #include <libzfs.h>
 #include <libzutil.h>
 
@@ -1081,6 +1082,18 @@ zfs_valid_proplist(libzfs_handle_t *hdl, zfs_type_t type, nvlist_t *nvl,
 			}
 			break;
 		}
+
+		case ZFS_PROP_IOWEIGHT:
+			if (intval < ZFS_IOWEIGHT_MIN ||
+			    intval > ZFS_IOWEIGHT_MAX) {
+				zfs_error_aux(hdl,
+				    "invalid '%s' property: must be between "
+				    "%d and %d", propname, ZFS_IOWEIGHT_MIN,
+				    ZFS_IOWEIGHT_MAX);
+				(void) zfs_error(hdl, EZFS_BADPROP, errbuf);
+				goto error;
+			}
+			break;
 
 		case ZFS_PROP_MLSLABEL:
 		{

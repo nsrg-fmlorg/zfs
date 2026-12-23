@@ -31,6 +31,7 @@
 #include <sys/zfs_acl.h>
 #include <sys/zfs_ioctl.h>
 #include <sys/zfs_iolimit.h>
+#include <sys/zfs_ioweight.h>
 #include <sys/zfs_znode.h>
 #include <sys/dsl_crypt.h>
 #include <sys/simd.h>
@@ -768,6 +769,10 @@ zfs_prop_init(void)
 	    "special_small_blocks", 0, PROP_INHERIT,
 	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME, "0 to 16M",
 	    "SPECIAL_SMALL_BLOCKS", B_FALSE, sfeatures);
+	zprop_register_number(ZFS_PROP_IOWEIGHT, "ioweight",
+	    ZFS_IOWEIGHT_DEFAULT, PROP_INHERIT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME, "1 to 1000", "IOWEIGHT",
+	    B_FALSE, sfeatures);
 
 	/* hidden properties */
 	zprop_register_hidden(ZFS_PROP_NUMCLONES, "numclones", PROP_TYPE_NUMBER,

@@ -43,6 +43,7 @@
 #include <sys/bpobj.h>
 #include <sys/dsl_crypt.h>
 #include <sys/zfeature.h>
+#include <sys/zfs_ioweight.h>
 #include <sys/zthr.h>
 #include <sys/arc_impl.h>
 #include <sys/dsl_deadlist.h>
@@ -489,6 +490,7 @@ struct spa {
 
 	rrmlock_t	spa_iolimit_lock;	/* dd_iolimit* of all dirs */
 	uint64_t	spa_iolimit_gen;	/* bumped when limits change */
+	zfs_ioweight_t	spa_ioweight;		/* groups by ioweight */
 
 	/* synchronization for threads in spa_wait */
 	kmutex_t	spa_activities_lock;

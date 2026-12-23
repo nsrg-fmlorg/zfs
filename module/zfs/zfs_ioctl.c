@@ -157,6 +157,7 @@
 #include <sys/cmn_err.h>
 #include <sys/stat.h>
 #include <sys/zfs_ioctl.h>
+#include <sys/zfs_ioweight.h>
 #include <sys/zfs_quota.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_znode.h>
@@ -734,6 +735,12 @@ zfs_secpolicy_setprop(const char *dsname, zfs_prop_t prop, nvpair_t *propval,
 			if (!zoned || strlen(dsname) <= strlen(setpoint))
 				return (SET_ERROR(EPERM));
 		}
+		break;
+
+	case ZFS_PROP_IOWEIGHT:
+		/* A share is taken from others, and nothing above caps it. */
+		if (!INGLOBALZONE(curproc))
+			return (SET_ERROR(EPERM));
 		break;
 
 	case ZFS_PROP_MLSLABEL:
@@ -5447,6 +5454,12 @@ zfs_check_settable(const char *dsname, nvpair_t *pair, cred_t *cr)
 			}
 			spa_close(spa, FTAG);
 		}
+		break;
+
+	case ZFS_PROP_IOWEIGHT:
+		if (nvpair_value_uint64(pair, &intval) == 0 &&
+		    (intval < ZFS_IOWEIGHT_MIN || intval > ZFS_IOWEIGHT_MAX))
+			return (SET_ERROR(ERANGE));
 		break;
 
 	case ZFS_PROP_DNODESIZE:

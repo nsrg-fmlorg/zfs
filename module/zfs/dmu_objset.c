@@ -244,6 +244,32 @@ primary_cache_changed_cb(void *arg, uint64_t newval)
 	os->os_primary_cache = newval;
 }
 
+/*
+ * The value alone doesn't tell which group we belong to, so look up where it
+ * comes from. We are called again whenever that may have changed.
+ */
+static void
+ioweight_changed_cb(void *arg, uint64_t newval)
+{
+	objset_t *os = arg;
+	dsl_dataset_t *ds = os->os_dsl_dataset;
+	zfs_ioweight_t *ziw = &os->os_spa->spa_ioweight;
+	char *setpoint = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
+
+	if (dsl_prop_get_ds(ds, zfs_prop_to_name(ZFS_PROP_IOWEIGHT),
+	    sizeof (newval), 1, &newval, setpoint) != 0)
+		setpoint[0] = '\0';
+	if (strcmp(setpoint, ZPROP_SOURCE_VAL_RECVD) == 0)
+		dsl_dir_name(ds->ds_dir, setpoint);
+
+	if (setpoint[0] != '\0')
+		zfs_ioweight_join(ziw, ds->ds_object, os, setpoint, newval);
+	else
+		zfs_ioweight_leave(ziw, ds->ds_object, os);
+
+	kmem_free(setpoint, ZFS_MAX_DATASET_NAME_LEN);
+}
+
 static void
 secondary_cache_changed_cb(void *arg, uint64_t newval)
 {
@@ -571,6 +597,11 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 			    zfs_prop_to_name(ZFS_PROP_PREFETCH),
 			    prefetch_changed_cb, os);
 		}
+		if (err == 0) {
+			err = dsl_prop_register(ds,
+			    zfs_prop_to_name(ZFS_PROP_IOWEIGHT),
+			    ioweight_changed_cb, os);
+		}
 		if (!ds->ds_is_snapshot) {
 			if (err == 0) {
 				err = dsl_prop_register(ds,
@@ -632,6 +663,8 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 		}
 		if (err != 0) {
 			dsl_prop_unregister_all(ds, os);
+			zfs_ioweight_leave(&spa->spa_ioweight, ds->ds_object,
+			    os);
 			arc_buf_destroy(os->os_phys_buf, &os->os_phys_buf);
 			kmem_free(os, sizeof (objset_t));
 			return (err);
@@ -1099,8 +1132,11 @@ dmu_objset_evict(objset_t *os)
 	for (int t = 0; t < TXG_SIZE; t++)
 		ASSERT(!dmu_objset_is_dirty(os, t));
 
-	if (ds)
+	if (ds) {
 		dsl_prop_unregister_all(ds, os);
+		zfs_ioweight_leave(&os->os_spa->spa_ioweight, ds->ds_object,
+		    os);
+	}
 
 	if (os->os_sa)
 		sa_tear_down(os);
@@ -3148,6 +3184,8 @@ dmu_objset_willuse_space(objset_t *os, int64_t space, dmu_tx_t *tx)
 	if (ds != NULL) {
 		dsl_dir_willuse_space(ds->ds_dir, aspace, tx);
 		dsl_pool_dirty_space(dmu_tx_pool(tx), space, tx);
+		if (space > 0)
+			dmu_tx_ioweight_dirtied(os, space);
 	} else {
 		dsl_pool_dirty_mos_space(dmu_tx_pool(tx), space, tx);
 	}

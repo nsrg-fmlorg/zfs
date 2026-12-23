@@ -26,6 +26,7 @@
 #include <sys/dsl_pool.h>
 #include <sys/zap_impl.h>
 #include <sys/spa.h>
+#include <sys/spa_impl.h>
 #include <sys/brt.h>
 #include <sys/brt_impl.h>
 #include <sys/sa.h>
@@ -870,6 +871,183 @@ dmu_tx_dirty_buf(dmu_tx_t *tx, dmu_buf_impl_t *db)
 static const hrtime_t zfs_delay_max_ns = 100 * MICROSEC; /* 100 milliseconds */
 
 /*
+ * Sharing the write throttle by weight
+ *
+ * With the ioweight property in use, each group of datasets (see
+ * zfs_ioweight.c) has a line of its own to wait in. All of them together move
+ * on at the rate that the single line would, one transaction every tx_time, and
+ * each gets the part of it that its weight is of those of the groups that
+ * compete, which are those that are waiting or wrote something a moment ago.
+ *
+ * That alone is not enough, as most transactions don't wait at all: whenever
+ * there is room for dirty data, whoever is there first takes it. So we count
+ * what each group has dirtied for its weight, dp_ioweight_dirtied, whether it
+ * had to wait for it or not. A group that is ahead of others is slowed
+ * down more, the further ahead the more, and one that is behind less.
+ *
+ * A group doesn't ask for more than it needs, so it may well fall behind.
+ * Others are held back by no more than IOWEIGHT_LEAD_MAX times for that. This
+ * lowers the amount of dirty data, and with it tx_time, so that the disks
+ * remain busy.
+ */
+#define	IOWEIGHT_LEAD_MAX	16
+#define	IOWEIGHT_SHIFT		10
+
+/* The amount of dirty data that matters, in units of dp_ioweight_dirtied. */
+static inline uint64_t
+ioweight_lead_unit(uint64_t weight)
+{
+	return ((MAX(zfs_dirty_data_max / 64, 1) << IOWEIGHT_SHIFT) / weight);
+}
+
+static boolean_t
+ioweight_competes(dsl_pool_t *dp, int g, hrtime_t now)
+{
+	return (dp->dp_ioweight_wakeup[g] > now ||
+	    now - (hrtime_t)atomic_load_64(&dp->dp_ioweight_last[g]) <=
+	    NANOSEC);
+}
+
+/*
+ * Count what is being dirtied. A group that comes back after a while starts at
+ * the level of the others: neither can it save up what it didn't use, nor does
+ * it have to pay for what it got while it was alone.
+ */
+void
+dmu_tx_ioweight_dirtied(objset_t *os, uint64_t space)
+{
+	dsl_pool_t *dp = dmu_objset_pool(os);
+	zfs_ioweight_t *ziw = &os->os_spa->spa_ioweight;
+	uint8_t group;
+	hrtime_t now;
+
+	if (!zfs_ioweight_active(ziw))
+		return;
+
+	group = zfs_ioweight_lookup(ziw, dmu_objset_id(os));
+	now = gethrtime();
+
+	if (now - (hrtime_t)atomic_load_64(&dp->dp_ioweight_last[group]) >
+	    NANOSEC) {
+		uint64_t least = 0;
+		boolean_t found = B_FALSE;
+
+		mutex_enter(&dp->dp_lock);
+		for (int g = 0; g < ZFS_IOWEIGHT_GROUPS; g++) {
+			uint64_t dirtied =
+			    atomic_load_64(&dp->dp_ioweight_dirtied[g]);
+
+			if (g == group || !ioweight_competes(dp, g, now))
+				continue;
+			if (!found || (int64_t)(dirtied - least) < 0)
+				least = dirtied;
+			found = B_TRUE;
+		}
+		if (found)
+			atomic_store_64(&dp->dp_ioweight_dirtied[group], least);
+		mutex_exit(&dp->dp_lock);
+	}
+
+	atomic_store_64(&dp->dp_ioweight_last[group], now);
+	atomic_add_64(&dp->dp_ioweight_dirtied[group],
+	    (space << IOWEIGHT_SHIFT) / zfs_ioweight_get(ziw, group));
+}
+
+/*
+ * How far the group is ahead of the one that got the least for its weight, and
+ * how far it is behind the one that got the most.
+ */
+static void
+ioweight_compare(dsl_pool_t *dp, uint8_t group, hrtime_t now, int64_t *leadp,
+    int64_t *lagp, uint64_t *totalp)
+{
+	zfs_ioweight_t *ziw = &dp->dp_spa->spa_ioweight;
+	uint64_t dirtied = atomic_load_64(&dp->dp_ioweight_dirtied[group]);
+	int64_t unit = ioweight_lead_unit(zfs_ioweight_get(ziw, group));
+	int64_t lead = 0, lag = 0;
+	uint64_t total = 0;
+
+	for (int g = 0; g < ZFS_IOWEIGHT_GROUPS; g++) {
+		int64_t ahead;
+
+		if (g != group && !ioweight_competes(dp, g, now))
+			continue;
+		total += zfs_ioweight_get(ziw, g);
+
+		/* Forget about more than what makes a difference. */
+		ahead = dirtied - atomic_load_64(&dp->dp_ioweight_dirtied[g]);
+		if (ahead > unit * IOWEIGHT_LEAD_MAX) {
+			ahead = unit * IOWEIGHT_LEAD_MAX;
+			atomic_store_64(&dp->dp_ioweight_dirtied[g],
+			    dirtied - ahead);
+		}
+		lead = MAX(lead, ahead);
+		lag = MAX(lag, -ahead);
+	}
+
+	*leadp = lead / unit;
+	*lagp = MIN(lag / unit, IOWEIGHT_LEAD_MAX);
+	*totalp = total;
+}
+
+static uint8_t
+dmu_tx_ioweight_group(dmu_tx_t *tx)
+{
+	if (tx->tx_objset == NULL)
+		return (0);
+
+	return (zfs_ioweight_lookup(&tx->tx_pool->dp_spa->spa_ioweight,
+	    dmu_objset_id(tx->tx_objset)));
+}
+
+/*
+ * As long as nobody has to wait, a single thread can take all the room there
+ * is for dirty data at once. So those ahead of others have to wait from half of
+ * the usual amount on. With the defaults that still is more than it takes to
+ * start the next sync, so this doesn't make the disks wait for work.
+ */
+static boolean_t
+dmu_tx_ioweight_early(dmu_tx_t *tx, uint64_t dirty)
+{
+	dsl_pool_t *dp = tx->tx_pool;
+	int64_t lead, lag;
+	uint64_t total;
+
+	if (!zfs_ioweight_active(&dp->dp_spa->spa_ioweight) ||
+	    dirty <= zfs_dirty_data_max * zfs_delay_min_dirty_percent / 200)
+		return (B_FALSE);
+
+	ioweight_compare(dp, dmu_tx_ioweight_group(tx), gethrtime(), &lead,
+	    &lag, &total);
+
+	return (lead > 0);
+}
+
+static hrtime_t
+dmu_tx_delay_weighted(dmu_tx_t *tx, hrtime_t tx_time, hrtime_t now)
+{
+	dsl_pool_t *dp = tx->tx_pool;
+	uint8_t group = dmu_tx_ioweight_group(tx);
+	uint64_t total;
+	int64_t lead, lag;
+	hrtime_t share, wakeup;
+
+	ASSERT(MUTEX_HELD(&dp->dp_lock));
+
+	ioweight_compare(dp, group, now, &lead, &lag, &total);
+
+	tx_time = MIN(tx_time * (1 + lead) / (1 + lag), zfs_delay_max_ns);
+	share = MIN(tx_time * total /
+	    zfs_ioweight_get(&dp->dp_spa->spa_ioweight, group),
+	    zfs_delay_max_ns);
+	wakeup = MAX(tx->tx_start + tx_time,
+	    dp->dp_ioweight_wakeup[group] + share);
+	dp->dp_ioweight_wakeup[group] = wakeup;
+
+	return (wakeup);
+}
+
+/*
  * We delay transactions when we've determined that the backend storage
  * isn't able to accommodate the rate of incoming writes.
  *
@@ -970,6 +1148,8 @@ dmu_tx_delay(dmu_tx_t *tx, uint64_t dirty)
 	/* Calculate minimum transaction time for the dirty data amount. */
 	delay_min_bytes =
 	    zfs_dirty_data_max * zfs_delay_min_dirty_percent / 100;
+	if (dmu_tx_ioweight_early(tx, dirty))
+		delay_min_bytes /= 2;
 	if (dirty >= zfs_dirty_data_max) {
 		/*
 		 * The sync context reservations added on top of the dirty
@@ -998,15 +1178,22 @@ dmu_tx_delay(dmu_tx_t *tx, uint64_t dirty)
 
 	tx_time = MIN(tx_time, zfs_delay_max_ns);
 	now = gethrtime();
-	if (now > tx->tx_start + tx_time)
+	if (now > tx->tx_start + tx_time &&
+	    !zfs_ioweight_active(&dp->dp_spa->spa_ioweight))
 		return;
 
 	DTRACE_PROBE3(delay__mintime, dmu_tx_t *, tx, uint64_t, dirty,
 	    uint64_t, tx_time);
 
 	mutex_enter(&dp->dp_lock);
-	wakeup = MAX(tx->tx_start + tx_time, dp->dp_last_wakeup + tx_time);
-	dp->dp_last_wakeup = wakeup;
+	if (zfs_ioweight_active(&dp->dp_spa->spa_ioweight)) {
+		wakeup = dmu_tx_delay_weighted(tx, tx_time, now);
+		dp->dp_last_wakeup = MAX(dp->dp_last_wakeup, wakeup);
+	} else {
+		wakeup = MAX(tx->tx_start + tx_time,
+		    dp->dp_last_wakeup + tx_time);
+		dp->dp_last_wakeup = wakeup;
+	}
 	mutex_exit(&dp->dp_lock);
 
 	zfs_sleep_until(wakeup);
@@ -1081,7 +1268,8 @@ dmu_tx_try_assign(dmu_tx_t *tx)
 	}
 
 	if (!tx->tx_dirty_delayed &&
-	    dsl_pool_need_dirty_delay(tx->tx_pool)) {
+	    (dsl_pool_need_dirty_delay(tx->tx_pool) ||
+	    dmu_tx_ioweight_early(tx, tx->tx_pool->dp_dirty_total))) {
 		tx->tx_wait_dirty = B_TRUE;
 		DMU_TX_STAT_BUMP(dmu_tx_dirty_delay);
 		return (SET_ERROR(ERESTART));

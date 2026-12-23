@@ -375,6 +375,7 @@ SRCS+=	abd.c \
 	zfs_impl.c \
 	zfs_ioctl.c \
 	zfs_iolimit.c \
+	zfs_ioweight.c \
 	zfs_log.c \
 	zfs_onexit.c \
 	zfs_quota.c \

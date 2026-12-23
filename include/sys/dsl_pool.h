@@ -29,6 +29,7 @@
 #include <sys/bpobj.h>
 #include <sys/bptree.h>
 #include <sys/rrwlock.h>
+#include <sys/zfs_ioweight.h>
 #include <sys/dsl_synctask.h>
 #include <sys/mmp.h>
 #include <sys/aggsum.h>
@@ -127,6 +128,9 @@ typedef struct dsl_pool {
 	 * wakeup for delayed transactions.
 	 */
 	hrtime_t dp_last_wakeup;
+	hrtime_t dp_ioweight_wakeup[ZFS_IOWEIGHT_GROUPS];
+	uint64_t dp_ioweight_last[ZFS_IOWEIGHT_GROUPS];	/* hrtime_t */
+	uint64_t dp_ioweight_dirtied[ZFS_IOWEIGHT_GROUPS]; /* by weight */
 
 	/* Has its own locking */
 	tx_state_t dp_tx;

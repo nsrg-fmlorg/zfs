@@ -234,32 +234,189 @@ vdev_queue_class_fifo(zio_priority_t p)
 	    p == ZIO_PRIORITY_TRIM);
 }
 
+/*
+ * Sharing by weight
+ *
+ * The number of active I/Os of a class is what the classes compete for. Within
+ * a class, the I/Os are issued in the order they come, or in the order of their
+ * offsets. If datasets have the ioweight property set, the reads and the
+ * synchronous writes of each group of datasets (see zfs_ioweight.c) are queued
+ * separately, and then the group to issue from is the one that got the least
+ * for its weight so far. The order within the group remains the same.
+ *
+ * vqw_next[p][group] is what the group got, in units of cost / weight. A group
+ * that had nothing to issue comes back at the level of the one last issued
+ * from, vqw_now[p], and not lower, as time not used can't be saved.
+ *
+ * Aggregation goes across groups: an I/O that comes along with another one is
+ * cheap, but its group is still charged for it.
+ */
+static uint_t zfs_vdev_ioweight_op_cost = 32 << 10;
+
+/* Enough for the smallest cost to matter at the biggest weight. */
+#define	VDQ_W_SHIFT	10
+
+static inline boolean_t
+vdev_queue_is_weighted(vdev_queue_t *vq, zio_priority_t p)
+{
+	return (vq->vq_weights != NULL && p < VDEV_QUEUE_WEIGHTED);
+}
+
+static inline vdev_queue_class_t *
+vdev_queue_class_of(vdev_queue_t *vq, zio_priority_t p, uint8_t group)
+{
+	if (group == 0 || !vdev_queue_is_weighted(vq, p))
+		return (&vq->vq_class[p]);
+
+	return (&vq->vq_weights->vqw_class[p][group]);
+}
+
+static void
+vdev_queue_class_create(vdev_queue_class_t *vqc, zio_priority_t p)
+{
+	if (vdev_queue_class_fifo(p)) {
+		list_create(&vqc->vqc_list, sizeof (zio_t),
+		    offsetof(struct zio, io_queue_node.l));
+	} else {
+		avl_create(&vqc->vqc_tree, vdev_queue_to_compare,
+		    sizeof (zio_t), offsetof(struct zio, io_queue_node.a));
+	}
+}
+
+static void
+vdev_queue_class_destroy(vdev_queue_class_t *vqc, zio_priority_t p)
+{
+	if (vdev_queue_class_fifo(p))
+		list_destroy(&vqc->vqc_list);
+	else
+		avl_destroy(&vqc->vqc_tree);
+}
+
+static void
+vdev_queue_weights_free(vdev_queue_weights_t *vqw)
+{
+	for (zio_priority_t p = 0; p < VDEV_QUEUE_WEIGHTED; p++) {
+		for (int g = 1; g < ZFS_IOWEIGHT_GROUPS; g++)
+			vdev_queue_class_destroy(&vqw->vqw_class[p][g], p);
+	}
+	vmem_free(vqw, sizeof (*vqw));
+}
+
+/*
+ * The first I/O with a weight is about to be queued. Until now all were in
+ * group 0, and those in the queue still are.
+ */
+static void
+vdev_queue_weights_alloc(vdev_queue_t *vq)
+{
+	vdev_queue_weights_t *vqw = vmem_zalloc(sizeof (*vqw), KM_SLEEP);
+
+	for (zio_priority_t p = 0; p < VDEV_QUEUE_WEIGHTED; p++) {
+		for (int g = 1; g < ZFS_IOWEIGHT_GROUPS; g++)
+			vdev_queue_class_create(&vqw->vqw_class[p][g], p);
+	}
+
+	mutex_enter(&vq->vq_lock);
+	if (vq->vq_weights == NULL) {
+		for (zio_priority_t p = 0; p < VDEV_QUEUE_WEIGHTED; p++) {
+			if (vq->vq_cqueued & (1U << p))
+				vqw->vqw_queued[p] = 1;
+		}
+		vq->vq_weights = vqw;
+		vqw = NULL;
+	}
+	mutex_exit(&vq->vq_lock);
+
+	if (vqw != NULL)
+		vdev_queue_weights_free(vqw);
+}
+
+/*
+ * Return the class to issue from: vq_class[p], or the queue in it of the group
+ * that is the furthest behind.
+ */
+static vdev_queue_class_t *
+vdev_queue_class_pick(vdev_queue_t *vq, zio_priority_t p)
+{
+	vdev_queue_weights_t *vqw = vq->vq_weights;
+	int group = -1;
+
+	if (!vdev_queue_is_weighted(vq, p))
+		return (&vq->vq_class[p]);
+
+	for (uint64_t left = vqw->vqw_queued[p]; left != 0; ) {
+		int g = highbit64(left) - 1;
+
+		left &= ~(1ULL << g);
+		if (group == -1 || (int64_t)(vqw->vqw_next[p][g] -
+		    vqw->vqw_next[p][group]) < 0)
+			group = g;
+	}
+	ASSERT3S(group, !=, -1);
+	vqw->vqw_now[p] = vqw->vqw_next[p][group];
+
+	return (vdev_queue_class_of(vq, p, group));
+}
+
+/*
+ * Charge the group for an I/O that is being issued. Seeks, and everything else
+ * a disk needs time for whatever the size, are covered by a constant.
+ */
+static void
+vdev_queue_weights_charge(vdev_queue_t *vq, zio_t *zio)
+{
+	zio_priority_t p = zio->io_priority;
+
+	if (!vdev_queue_is_weighted(vq, p) ||
+	    (zio->io_flags & ZIO_FLAG_NODATA))
+		return;
+
+	vq->vq_weights->vqw_next[p][zio->io_ioweight] +=
+	    ((zio->io_size + zfs_vdev_ioweight_op_cost) << VDQ_W_SHIFT) /
+	    zfs_ioweight_get(&zio->io_spa->spa_ioweight, zio->io_ioweight);
+}
+
 static void
 vdev_queue_class_add(vdev_queue_t *vq, zio_t *zio)
 {
 	zio_priority_t p = zio->io_priority;
+	uint8_t group = zio->io_ioweight;
+	vdev_queue_class_t *vqc = vdev_queue_class_of(vq, p, group);
 	vq->vq_cqueued |= 1U << p;
+	if (vdev_queue_is_weighted(vq, p)) {
+		vdev_queue_weights_t *vqw = vq->vq_weights;
+		if (!(vqw->vqw_queued[p] & (1ULL << group)) &&
+		    (int64_t)(vqw->vqw_next[p][group] - vqw->vqw_now[p]) < 0)
+			vqw->vqw_next[p][group] = vqw->vqw_now[p];
+		vqw->vqw_queued[p] |= 1ULL << group;
+	}
 	if (vdev_queue_class_fifo(p)) {
-		list_insert_tail(&vq->vq_class[p].vqc_list, zio);
-		vq->vq_class[p].vqc_list_numnodes++;
+		list_insert_tail(&vqc->vqc_list, zio);
+		vqc->vqc_list_numnodes++;
 	} else
-		avl_add(&vq->vq_class[p].vqc_tree, zio);
+		avl_add(&vqc->vqc_tree, zio);
 }
 
 static void
 vdev_queue_class_remove(vdev_queue_t *vq, zio_t *zio)
 {
 	zio_priority_t p = zio->io_priority;
+	vdev_queue_class_t *vqc = vdev_queue_class_of(vq, p, zio->io_ioweight);
 	uint32_t empty;
 	if (vdev_queue_class_fifo(p)) {
-		list_t *list = &vq->vq_class[p].vqc_list;
+		list_t *list = &vqc->vqc_list;
 		list_remove(list, zio);
 		empty = list_is_empty(list);
-		vq->vq_class[p].vqc_list_numnodes--;
+		vqc->vqc_list_numnodes--;
 	} else {
-		avl_tree_t *tree = &vq->vq_class[p].vqc_tree;
+		avl_tree_t *tree = &vqc->vqc_tree;
 		avl_remove(tree, zio);
 		empty = avl_is_empty(tree);
+	}
+	if (vdev_queue_is_weighted(vq, p)) {
+		uint64_t *queued = &vq->vq_weights->vqw_queued[p];
+		*queued &= ~((uint64_t)empty << zio->io_ioweight);
+		empty = (*queued == 0);
 	}
 	vq->vq_cqueued &= ~(empty << p);
 }
@@ -446,15 +603,7 @@ vdev_queue_init(vdev_t *vd)
 	vq->vq_vdev = vd;
 
 	for (p = 0; p < ZIO_PRIORITY_NUM_QUEUEABLE; p++) {
-		if (vdev_queue_class_fifo(p)) {
-			list_create(&vq->vq_class[p].vqc_list,
-			    sizeof (zio_t),
-			    offsetof(struct zio, io_queue_node.l));
-		} else {
-			avl_create(&vq->vq_class[p].vqc_tree,
-			    vdev_queue_to_compare, sizeof (zio_t),
-			    offsetof(struct zio, io_queue_node.a));
-		}
+		vdev_queue_class_create(&vq->vq_class[p], p);
 	}
 	avl_create(&vq->vq_read_offset_tree,
 	    vdev_queue_offset_compare, sizeof (zio_t),
@@ -474,11 +623,11 @@ vdev_queue_fini(vdev_t *vd)
 {
 	vdev_queue_t *vq = &vd->vdev_queue;
 
-	for (zio_priority_t p = 0; p < ZIO_PRIORITY_NUM_QUEUEABLE; p++) {
-		if (vdev_queue_class_fifo(p))
-			list_destroy(&vq->vq_class[p].vqc_list);
-		else
-			avl_destroy(&vq->vq_class[p].vqc_tree);
+	for (zio_priority_t p = 0; p < ZIO_PRIORITY_NUM_QUEUEABLE; p++)
+		vdev_queue_class_destroy(&vq->vq_class[p], p);
+	if (vq->vq_weights != NULL) {
+		vdev_queue_weights_free(vq->vq_weights);
+		vq->vq_weights = NULL;
 	}
 	avl_destroy(&vq->vq_read_offset_tree);
 	avl_destroy(&vq->vq_write_offset_tree);
@@ -501,6 +650,7 @@ vdev_queue_io_add(vdev_queue_t *vq, zio_t *zio)
 static void
 vdev_queue_io_remove(vdev_queue_t *vq, zio_t *zio)
 {
+	vdev_queue_weights_charge(vq, zio);
 	vdev_queue_class_remove(vq, zio);
 	if (zio->io_type == ZIO_TYPE_READ)
 		avl_remove(&vq->vq_read_offset_tree, zio);
@@ -804,6 +954,7 @@ vdev_queue_io_to_issue(vdev_queue_t *vq)
 	zio_priority_t p;
 	avl_index_t idx;
 	avl_tree_t *tree;
+	vdev_queue_class_t *vqc;
 
 again:
 	ASSERT(MUTEX_HELD(&vq->vq_lock));
@@ -815,8 +966,9 @@ again:
 		return (NULL);
 	}
 
+	vqc = vdev_queue_class_pick(vq, p);
 	if (vdev_queue_class_fifo(p)) {
-		zio = list_head(&vq->vq_class[p].vqc_list);
+		zio = list_head(&vqc->vqc_list);
 	} else {
 		/*
 		 * For LBA-ordered queues (async / scrub / initializing),
@@ -824,7 +976,7 @@ again:
 		 * in LBA (offset) order, but to avoid starvation only within
 		 * the same 0.5 second interval as the first I/O.
 		 */
-		tree = &vq->vq_class[p].vqc_tree;
+		tree = &vqc->vqc_tree;
 		zio = aio = avl_first(tree);
 		if (zio->io_offset < vq->vq_last_offset) {
 			vq->vq_io_search.io_timestamp = zio->io_timestamp;
@@ -884,7 +1036,9 @@ vdev_should_queue_io(zio_t *zio)
 
 	switch (vd->vdev_scheduler) {
 	case VDEV_SCHEDULER_AUTO:
-		if (vd->vdev_nonrot && vd->vdev_is_blkdev)
+		/* Sharing the disk by weight takes a queue. */
+		if (vd->vdev_nonrot && vd->vdev_is_blkdev &&
+		    !zfs_ioweight_active(&vd->vdev_spa->spa_ioweight))
 			should_queue = B_FALSE;
 		break;
 	case VDEV_SCHEDULER_ON:
@@ -957,6 +1111,11 @@ vdev_queue_io(zio_t *zio)
 	zio_t *batch = zio_batch_leave(zio);
 	if (batch != NULL)
 		zio_execute(batch);
+
+	zio->io_ioweight = zfs_ioweight_lookup(&zio->io_spa->spa_ioweight,
+	    zio->io_bookmark.zb_objset);
+	if (zio->io_ioweight != 0 && vq->vq_weights == NULL)
+		vdev_queue_weights_alloc(vq);
 
 	mutex_enter(&vq->vq_lock);
 	vdev_queue_io_add(vq, zio);
@@ -1106,11 +1265,21 @@ uint64_t
 vdev_queue_class_length(vdev_t *vd, zio_priority_t p)
 {
 	vdev_queue_t *vq = &vd->vdev_queue;
-	if (vdev_queue_class_fifo(p))
-		return (vq->vq_class[p].vqc_list_numnodes);
-	else
-		return (avl_numnodes(&vq->vq_class[p].vqc_tree));
+	int groups = vdev_queue_is_weighted(vq, p) ? ZFS_IOWEIGHT_GROUPS : 1;
+	uint64_t length = 0;
+
+	for (int g = 0; g < groups; g++) {
+		vdev_queue_class_t *vqc = vdev_queue_class_of(vq, p, g);
+
+		length += vdev_queue_class_fifo(p) ? vqc->vqc_list_numnodes :
+		    avl_numnodes(&vqc->vqc_tree);
+	}
+
+	return (length);
 }
+
+ZFS_MODULE_PARAM(zfs_vdev, zfs_vdev_, ioweight_op_cost, UINT, ZMOD_RW,
+	"Bytes charged to the ioweight group for an I/O on top of its size");
 
 ZFS_MODULE_PARAM(zfs_vdev, zfs_vdev_, aggregation_limit, UINT, ZMOD_RW,
 	"Max vdev I/O aggregation size");

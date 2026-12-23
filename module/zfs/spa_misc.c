@@ -839,6 +839,7 @@ spa_add(const char *name, nvlist_t *config, const char *altroot)
 	mutex_init(&spa->spa_condense_stats_lock, NULL, MUTEX_DEFAULT, NULL);
 
 	rrm_init(&spa->spa_iolimit_lock, B_FALSE);
+	zfs_ioweight_init(&spa->spa_ioweight);
 
 	cv_init(&spa->spa_async_cv, NULL, CV_DEFAULT, NULL);
 	cv_init(&spa->spa_evicting_os_cv, NULL, CV_DEFAULT, NULL);
@@ -1017,6 +1018,7 @@ spa_remove(spa_t *spa)
 	cv_destroy(&spa->spa_activities_cv);
 	cv_destroy(&spa->spa_waiters_cv);
 
+	zfs_ioweight_fini(&spa->spa_ioweight);
 	rrm_destroy(&spa->spa_iolimit_lock);
 
 	mutex_destroy(&spa->spa_flushed_ms_lock);

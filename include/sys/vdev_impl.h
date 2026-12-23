@@ -31,6 +31,7 @@
 #include <sys/vdev_indirect_births.h>
 #include <sys/vdev_rebuild.h>
 #include <sys/vdev_removal.h>
+#include <sys/zfs_ioweight.h>
 #include <sys/zfs_ratelimit.h>
 
 #ifdef	__cplusplus
@@ -132,9 +133,24 @@ typedef union vdev_queue_class {
 	avl_tree_t	vqc_tree;
 } vdev_queue_class_t;
 
+/* The classes shared by weight come first in zio_priority_t. */
+#define	VDEV_QUEUE_WEIGHTED	(ZIO_PRIORITY_ASYNC_READ + 1)
+
+/*
+ * What it takes to share the queues by weight, allocated once it is needed.
+ * Group 0 stays in vq_class, so its class here is unused.
+ */
+typedef struct vdev_queue_weights {
+	uint64_t	vqw_queued[VDEV_QUEUE_WEIGHTED];  /* groups with I/Os */
+	uint64_t	vqw_now[VDEV_QUEUE_WEIGHTED];	/* virtual time */
+	uint64_t	vqw_next[VDEV_QUEUE_WEIGHTED][ZFS_IOWEIGHT_GROUPS];
+	vdev_queue_class_t vqw_class[VDEV_QUEUE_WEIGHTED][ZFS_IOWEIGHT_GROUPS];
+} vdev_queue_weights_t;
+
 struct vdev_queue {
 	vdev_t		*vq_vdev;
 	vdev_queue_class_t vq_class[ZIO_PRIORITY_NUM_QUEUEABLE];
+	vdev_queue_weights_t *vq_weights;
 	avl_tree_t	vq_read_offset_tree;
 	avl_tree_t	vq_write_offset_tree;
 	uint64_t	vq_last_offset;
