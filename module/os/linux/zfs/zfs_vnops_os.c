@@ -56,6 +56,7 @@
 #include <sys/zfs_quota.h>
 #include <sys/zfs_sa.h>
 #include <sys/zfs_vnops.h>
+#include <sys/zfs_worm.h>
 #include <sys/zfs_rlock.h>
 #include <sys/cred.h>
 #include <sys/zpl.h>
@@ -2116,6 +2117,12 @@ zfs_setattr_idmap(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 	bulk = kmem_alloc(sizeof (sa_bulk_attr_t) * bulks, KM_SLEEP);
 	xattr_bulk = kmem_alloc(sizeof (sa_bulk_attr_t) * bulks, KM_SLEEP);
 
+	/* Committed files cannot alter anything. */
+	if (zfs_worm_frozen(zp)) {
+		err = SET_ERROR(EPERM);
+		goto out3;
+	}
+
 	/*
 	 * Immutable files can only alter immutable bit and atime
 	 */
@@ -3116,6 +3123,10 @@ top:
 	if ((error = zfs_zaccess_rename(sdzp, szp, tdzp, tzp, cr, idmap)))
 		goto out;
 
+	if ((error = zfs_worm_check_rename(szp, tzp,
+	    (rflags & RENAME_EXCHANGE) != 0)))
+		goto out;
+
 	if (S_ISDIR(ZTOI(szp)->i_mode)) {
 		/*
 		 * Check to make sure rename is valid.
@@ -3694,6 +3705,11 @@ zfs_link(znode_t *tdzp, znode_t *szp, char *name, cred_t *cr,
 		return (error);
 	}
 
+	if (zfs_worm_frozen(szp)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EPERM));
+	}
+
 	/*
 	 * If we are using project inheritance, means if the directory has
 	 * ZFS_PROJINHERIT set, then its descendant directories will inherit
@@ -3921,6 +3937,19 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	}
 
 	ASSERT(PageLocked(pp));
+
+	/*
+	 * The commit has written back everything that was dirty, and nothing
+	 * can be dirtied through a mapping since.  What is left is a page that
+	 * was pinned before the commit and is unpinned after it.  Its changes
+	 * are too late, so do not let them reach the file.
+	 */
+	if (zfs_worm_frozen(zp)) {
+		(void) clear_page_dirty_for_io(pp);
+		unlock_page(pp);
+		zfs_exit(zfsvfs, FTAG);
+		return (0);
+	}
 
 	pgoff = page_offset(pp);	/* Page byte-offset in file */
 	offset = i_size_read(ip);	/* File length in bytes */
@@ -4205,6 +4234,21 @@ zfs_dirty_inode(struct inode *ip, int flags)
 
 	mutex_enter(&zp->z_lock);
 	zp->z_atime_dirty = B_FALSE;
+
+	/*
+	 * The VFS does not hold any of our locks when it changes the inode, so
+	 * the change can be from before the file was committed.  Of those, only
+	 * the atime may still be stored.
+	 */
+	if (zfs_worm_frozen(zp)) {
+		tmp_ts = zpl_inode_get_atime(ip);
+		ZFS_TIME_ENCODE(&tmp_ts, atime);
+		error = sa_update(zp->z_sa_hdl, SA_ZPL_ATIME(zfsvfs), &atime,
+		    sizeof (atime), tx);
+		mutex_exit(&zp->z_lock);
+		dmu_tx_commit(tx);
+		goto out;
+	}
 
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_MODE(zfsvfs), NULL, &mode, 8);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_ATIME(zfsvfs), NULL, &atime, 16);
@@ -4548,7 +4592,8 @@ zfs_map(struct inode *ip, offset_t off, caddr_t *addrp, size_t len,
 		return (error);
 
 	if ((vm_flags & VM_WRITE) && (vm_flags & VM_SHARED) &&
-	    (zp->z_pflags & (ZFS_IMMUTABLE | ZFS_READONLY | ZFS_APPENDONLY))) {
+	    (zfs_worm_frozen(zp) ||
+	    (zp->z_pflags & (ZFS_IMMUTABLE | ZFS_READONLY | ZFS_APPENDONLY)))) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EPERM));
 	}

@@ -41,6 +41,7 @@ zfs_worm_frozen(const znode_t *zp)
 boolean_t zfs_worm_retained(znode_t *zp);
 int zfs_worm_check_rename(znode_t *szp, znode_t *tzp, boolean_t exchange);
 int zfs_worm_commit(znode_t *zp, uint64_t period);
+int zfs_worm_check_args(const zfs_worm_args_t *zwa);
 int zfs_worm_status(znode_t *zp, zfs_worm_args_t *zwa);
 
 void zfs_worm_forget_hold(znode_t *zp, dmu_tx_t *tx);

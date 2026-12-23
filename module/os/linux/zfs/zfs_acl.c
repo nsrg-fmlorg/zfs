@@ -32,6 +32,7 @@
 #include <sys/fs/zfs.h>
 #include <sys/policy.h>
 #include <sys/zfs_znode.h>
+#include <sys/zfs_worm.h>
 #include <sys/zfs_fuid.h>
 #include <sys/zfs_acl_impl.h>
 #include <sys/zfs_dir.h>
@@ -2129,7 +2130,7 @@ zfs_setacl(znode_t *zp, vsecattr_t *vsecp, boolean_t skipaclchk, cred_t *cr)
 	if (mask == 0)
 		return (SET_ERROR(ENOSYS));
 
-	if (zp->z_pflags & ZFS_IMMUTABLE)
+	if ((zp->z_pflags & ZFS_IMMUTABLE) || zfs_worm_frozen(zp))
 		return (SET_ERROR(EPERM));
 
 	if ((error = zfs_zaccess(zp, ACE_WRITE_ACL, 0, skipaclchk, cr)))
@@ -2236,6 +2237,10 @@ zfs_zaccess_dataset_check(znode_t *zp, uint32_t v4_mode)
 	    (zp->z_pflags & ZFS_IMMUTABLE)) {
 		return (SET_ERROR(EPERM));
 	}
+
+	/* Whether it can be removed is up to zfs_zaccess_delete(). */
+	if ((v4_mode & WRITE_MASK & ~ACE_DELETE) && zfs_worm_frozen(zp))
+		return (SET_ERROR(EPERM));
 
 	if ((v4_mode & (ACE_DELETE | ACE_DELETE_CHILD)) &&
 	    (zp->z_pflags & ZFS_NOUNLINK)) {
@@ -2853,6 +2858,10 @@ zfs_zaccess_delete(znode_t *dzp, znode_t *zp, cred_t *cr, const zidmap_t *idmap)
 	boolean_t zpcheck_privs;
 
 	if (zp->z_pflags & (ZFS_IMMUTABLE | ZFS_NOUNLINK))
+		return (SET_ERROR(EPERM));
+
+	/* An extended attribute only goes away together with its file. */
+	if (zfs_worm_retained(zp) || zfs_worm_frozen(dzp))
 		return (SET_ERROR(EPERM));
 
 	/*

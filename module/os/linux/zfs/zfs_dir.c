@@ -35,6 +35,7 @@
 #include <sys/zfs_dir.h>
 #include <sys/zfs_acl_impl.h>
 #include <sys/zfs_vnops.h>
+#include <sys/zfs_worm.h>
 #include <sys/fs/zfs.h>
 #include <sys/zap.h>
 #include <sys/dmu.h>
@@ -719,6 +720,7 @@ zfs_rmnode(znode_t *zp)
 	}
 	if (acl_obj)
 		dmu_tx_hold_free(tx, acl_obj, 0, DMU_OBJECT_END);
+	zfs_worm_forget_hold(zp, tx);
 
 	zfs_sa_upgrade_txholds(tx, zp);
 	error = dmu_tx_assign(tx, DMU_TX_WAIT);
@@ -768,6 +770,7 @@ zfs_rmnode(znode_t *zp)
 
 	dataset_kstats_update_nunlinked_kstat(&zfsvfs->z_kstat, 1);
 
+	zfs_worm_forget(zp, tx);
 	zfs_znode_delete(zp, tx);
 
 	dmu_tx_commit(tx);
@@ -1260,6 +1263,11 @@ top:
 	if (zfs_is_readonly(zfsvfs)) {
 		zfs_dirent_unlock(dl);
 		return (SET_ERROR(EROFS));
+	}
+
+	if (zfs_worm_frozen(zp)) {
+		zfs_dirent_unlock(dl);
+		return (SET_ERROR(EPERM));
 	}
 
 	/*

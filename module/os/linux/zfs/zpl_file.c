@@ -27,6 +27,7 @@
 #include <sys/zfs_znode.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_vnops.h>
+#include <sys/zfs_worm.h>
 #include <sys/zfs_project.h>
 #include <linux/mm_compat.h>
 #include <linux/pagemap_compat.h>
@@ -488,6 +489,13 @@ static vm_fault_t
 zpl_page_mkwrite(struct vm_fault *vmf)
 {
 	znode_t *zp = ITOZ(file_inode(vmf->vma->vm_file));
+
+	/*
+	 * A file cannot be committed while there is a mapping that can become
+	 * writable, so either it already is, or it will not be.
+	 */
+	if (zfs_worm_frozen(zp))
+		return (VM_FAULT_SIGBUS);
 
 	atomic_inc_64(&zp->z_seq);
 
@@ -1334,6 +1342,72 @@ zpl_ioctl_getfsuuid(struct file *filp, void __user *arg)
 	return (0);
 }
 
+/*
+ * Commit a file as WORM.  Only what goes through system calls is stopped by
+ * zfs_worm_commit(), so first see to it that nobody has the file mapped for
+ * writing, and write back what was changed that way.
+ */
+static int
+zpl_worm_commit(struct file *filp, uint64_t period)
+{
+	struct inode *ip = file_inode(filp);
+	struct address_space *mapping = ip->i_mapping;
+	fstrans_cookie_t cookie;
+	int err;
+
+	if (!zpl_inode_owner_or_capable(zfs_init_idmap, ip))
+		return (-EPERM);
+	if (!S_ISREG(ip->i_mode))
+		return (-EINVAL);
+
+	/* mnt_want_write_file() can only be used by GPL modules. */
+	if (filp->f_path.mnt->mnt_flags & MNT_READONLY)
+		return (-EROFS);
+
+	err = mapping_deny_writable(mapping);
+	if (err)
+		return (err);
+
+	err = filemap_write_and_wait(mapping);
+	if (err == 0) {
+		cookie = spl_fstrans_mark();
+		err = -zfs_worm_commit(ITOZ(ip), period);
+		spl_fstrans_unmark(cookie);
+	}
+
+	mapping_allow_writable(mapping);
+	return (err);
+}
+
+static int
+zpl_ioctl_worm(struct file *filp, void __user *arg)
+{
+	zfs_worm_args_t args;
+	fstrans_cookie_t cookie;
+	int err;
+
+	if (copy_from_user(&args, arg, sizeof (args)))
+		return (-EFAULT);
+
+	err = -zfs_worm_check_args(&args);
+	if (err)
+		return (err);
+
+	if (args.zwa_cmd == ZFS_WORM_CMD_COMMIT) {
+		err = zpl_worm_commit(filp, args.zwa_period);
+		if (err)
+			return (err);
+	}
+
+	cookie = spl_fstrans_mark();
+	err = -zfs_worm_status(ITOZ(file_inode(filp)), &args);
+	spl_fstrans_unmark(cookie);
+	if (err == 0 && copy_to_user(arg, &args, sizeof (args)))
+		err = -EFAULT;
+
+	return (err);
+}
+
 static long
 zpl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
@@ -1356,6 +1430,8 @@ zpl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return (zpl_ioctl_setdosflags(filp, (void *)arg));
 	case ZFS_IOC_REWRITE:
 		return (zpl_ioctl_rewrite(filp, (void *)arg));
+	case ZFS_IOC_WORM:
+		return (zpl_ioctl_worm(filp, (void *)arg));
 	default:
 		return (-ENOTTY);
 	}
@@ -1386,6 +1462,7 @@ zpl_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case ZFS_IOC_FSGETXATTR:
 	case ZFS_IOC_FSSETXATTR:
 	case FS_IOC_GETFSUUID:
+	case ZFS_IOC_WORM:
 		/* The ioctl is the same in 32-bit and 64-bit mode. */
 		break;
 	default:

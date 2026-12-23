@@ -35,6 +35,7 @@
 #include <sys/zfs_rlock.h>
 #include <sys/zfs_fuid.h>
 #include <sys/zfs_vnops.h>
+#include <sys/zfs_worm.h>
 #include <sys/zfs_ctldir.h>
 #include <sys/dnode.h>
 #include <sys/fs/zfs.h>
@@ -1647,6 +1648,9 @@ zfs_extend(znode_t *zp, uint64_t end, boolean_t log)
 	zfs_locked_range_t *lr;
 	int error;
 
+	if (zfs_worm_frozen(zp))
+		return (SET_ERROR(EPERM));
+
 	lr = zfs_rangelock_enter(&zp->z_rangelock, 0, UINT64_MAX, RL_WRITER);
 	error = zfs_extend_locked(zp, lr, end, log);
 	zfs_rangelock_exit(lr);
@@ -1897,6 +1901,10 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	sa_bulk_attr_t bulk[4];
 	int count = 0;
 	int error;
+
+	/* Not every way to get here has checked the permission. */
+	if (zfs_worm_frozen(zp))
+		return (SET_ERROR(EPERM));
 
 	if ((error = sa_lookup(zp->z_sa_hdl, SA_ZPL_MODE(zfsvfs), &mode,
 	    sizeof (mode))) != 0)

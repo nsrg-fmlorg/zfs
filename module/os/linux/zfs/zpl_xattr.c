@@ -69,6 +69,7 @@
  */
 
 #include <sys/zfs_znode.h>
+#include <sys/zfs_worm.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_vnops.h>
 #include <sys/zap.h>
@@ -701,6 +702,11 @@ zpl_xattr_set(struct inode *ip, const char *name, const void *value,
 	cookie = spl_fstrans_mark();
 	if ((error = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		goto out1;
+	if (zfs_worm_frozen(zp)) {
+		zpl_exit(zfsvfs, FTAG);
+		error = -EPERM;
+		goto out1;
+	}
 	rw_enter(&zp->z_xattr_lock, RW_WRITER);
 
 	/*
@@ -1105,6 +1111,9 @@ zpl_set_posix_acl_mode(struct inode *ip, umode_t mode, const zidmap_t *idmap)
 	fstrans_cookie_t cookie;
 	int flags = ATTR_NOSETIDCHECK;
 	int error;
+
+	if (zfs_worm_frozen(zp))
+		return (-EPERM);
 
 	mode = (ip->i_mode & ~S_IRWXUGO) | (mode & S_IRWXUGO);
 

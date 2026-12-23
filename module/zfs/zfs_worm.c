@@ -433,6 +433,9 @@ zfs_worm_check_commit(znode_t *zp)
 		return (SET_ERROR(ENOENT));
 	if (ZTONLNK(zp) != 1)
 		return (SET_ERROR(EMLINK));
+	/* These could not be cleared again when the file has expired. */
+	if (zp->z_pflags & (ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_NOUNLINK))
+		return (SET_ERROR(EPERM));
 
 	return (0);
 }
@@ -498,6 +501,23 @@ zfs_worm_commit(znode_t *zp, uint64_t period)
 		txg_wait_synced(dmu_objset_pool(os), txg);
 
 	return (error);
+}
+
+/*
+ * Check what comes from userland, so that what is not defined yet can be told
+ * from what was left uninitialized.
+ */
+int
+zfs_worm_check_args(const zfs_worm_args_t *zwa)
+{
+	if (zwa->zwa_cmd > ZFS_WORM_CMD_COMMIT || zwa->zwa_flags != 0)
+		return (SET_ERROR(EINVAL));
+	for (int i = 0; i < ARRAY_SIZE(zwa->zwa_pad); i++) {
+		if (zwa->zwa_pad[i] != 0)
+			return (SET_ERROR(EINVAL));
+	}
+
+	return (0);
 }
 
 int
