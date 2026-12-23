@@ -1,0 +1,160 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\" Copyright (c) 2026, Showta Ishizaki <zakinko@snowrabbit.org>
+.\"
+.Dd December 24, 2026
+.Dt ZFS-WORM 8
+.Os
+.
+.Sh NAME
+.Nm zfs-worm
+.Nd commit files so that they cannot be changed or removed
+.Sh SYNOPSIS
+.Nm zfs
+.Cm worm commit
+.Op Fl r Ar period
+.Ar file Ns …
+.Nm zfs
+.Cm worm status
+.Op Fl p
+.Ar file Ns …
+.
+.Sh DESCRIPTION
+On a file system with the
+.Sy worm
+property set to
+.Sy enterprise
+or
+.Sy compliance ,
+regular files can be committed as WORM
+.Pq write once, read many .
+From then on neither the contents nor the attributes of the file can be
+changed by anyone, and it cannot be removed or renamed until its retention
+period has passed.
+After that it still cannot be changed or renamed, but it can be removed.
+.Bl -tag -width ""
+.It Xo
+.Nm zfs
+.Cm worm commit
+.Op Fl r Ar period
+.Ar file Ns …
+.Xc
+Commit the files, or extend the retention of files that have been committed
+before.
+It cannot be shortened.
+Only the owner of a file or a privileged user can do this.
+When the command returns, the commit is on stable storage.
+.Bl -tag -width "-r"
+.It Fl r Ar period
+Retain the files for this long, counted from now.
+It is in seconds, or in another unit if it ends in one of
+.Sy s , m , h , d , w ,
+or
+.Sy y
+.Pq 365 days .
+By default the
+.Sy wormretention
+property is used.
+.El
+.Pp
+The extended attributes of the file are committed along with it.
+A file cannot be committed if it has more than one hard link, if it is mapped
+for writing by a process, or if it has the immutable, append-only, or nounlink
+flag.
+Processes that have the file open for writing get an error on the next write.
+.It Xo
+.Nm zfs
+.Cm worm status
+.Op Fl p
+.Ar file Ns …
+.Xc
+Show whether the files are committed, and for how many seconds they are still
+retained.
+.Bl -tag -width "-p"
+.It Fl p
+Print in a form for scripts: without a header, separated by tabs, and with the
+time at which the retention ends on the WORM clock of the file system instead of
+an estimated date.
+.El
+.El
+.
+.Sh NOTES
+.Ss The clock
+Retention is measured with a clock that is kept in the pool.
+It does not depend on the system clock, and nobody can set it.
+It only advances while the pool is imported.
+When the pool is exported, or the system is off, retention gets longer by that
+time, so any date that is shown is only an estimate.
+After a crash the clock may have lost up to
+.Sy zfs_worm_clock_flush_secs
+seconds, see
+.Xr zfs 4 .
+.Ss Directories
+As long as there are retained files in a file system, directories in it can only
+be renamed while they are empty, as the path of a file tells what it is.
+.Ss File systems and snapshots
+A file system cannot be destroyed, nor rolled back to a snapshot from before a
+commit, if it has files that are still retained.
+In
+.Sy enterprise
+mode a user who is allowed to can set the
+.Sy worm
+property to
+.Sy off
+first.
+Snapshots can be destroyed at any time, as the file system itself has all files
+that are retained.
+.Pp
+The files stay protected when the file system is sent to another pool, which has
+to have the
+.Sy worm
+feature enabled.
+The time that is left for each file is the same there, or longer.
+Receiving an incremental stream fails if it would change or remove files that
+are still retained on the receiving side, even if they have expired where it was
+sent from.
+It can be received when they have expired on both sides.
+.Ss Limits
+The following is not prevented, not even in
+.Sy compliance
+mode:
+.Bl -bullet -compact
+.It
+.Nm zpool Cm destroy ,
+and any other access to the disks that does not go through ZFS.
+.It
+Importing a pool with
+.Fl F
+or
+.Fl T ,
+which loses the commits of the last seconds, or since the given transaction
+group.
+Rewinding to a checkpoint is refused if files are retained in
+.Sy compliance
+mode.
+.It
+Making the files of an encrypted file system unreadable by losing its key.
+.It
+Receiving a stream that was manipulated, if it only changes attributes like the
+owner of a file.
+Its contents and its retention are protected.
+.El
+.
+.Sh EXAMPLES
+.Dl # Nm zfs Cm create Fl o Sy worm Ns = Ns Sy enterprise Ar tank/records
+.Dl # Nm zfs Cm worm commit Fl r Ar 7y Ar /tank/records/2026.pdf
+.Dl # Nm zfs Cm worm status Ar /tank/records/2026.pdf
+.
+.Sh SEE ALSO
+.Xr zfsprops 7 ,
+.Xr zpool-features 7 ,
+.Xr zfs-rewrite 8

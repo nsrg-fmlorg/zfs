@@ -8,7 +8,9 @@ zfs_SOURCES = \
 	%D%/zfs_main.c \
 	%D%/zfs_project.c \
 	%D%/zfs_projectutil.h \
-	%D%/zfs_util.h
+	%D%/zfs_util.h \
+	%D%/zfs_worm.c \
+	%D%/zfs_wormutil.h
 
 zfs_LDADD = \
 	libzfs.la \

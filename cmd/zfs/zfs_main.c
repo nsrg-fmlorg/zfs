@@ -71,6 +71,7 @@
 #include "zfs_util.h"
 #include "zfs_comutil.h"
 #include "zfs_projectutil.h"
+#include "zfs_wormutil.h"
 
 libzfs_handle_t *g_zfs;
 
@@ -111,6 +112,7 @@ static int zfs_do_project(int argc, char **argv);
 static int zfs_do_version(int argc, char **argv);
 static int zfs_do_redact(int argc, char **argv);
 static int zfs_do_rewrite(int argc, char **argv);
+static int zfs_do_worm(int argc, char **argv);
 static int zfs_do_wait(int argc, char **argv);
 
 #ifdef __FreeBSD__
@@ -166,6 +168,7 @@ typedef enum {
 	HELP_VERSION,
 	HELP_REDACT,
 	HELP_REWRITE,
+	HELP_WORM,
 	HELP_JAIL,
 	HELP_UNJAIL,
 	HELP_WAIT,
@@ -237,6 +240,7 @@ static zfs_command_t command_table[] = {
 	{ NULL },
 	{ "program",	zfs_do_channel_program,	HELP_CHANNEL_PROGRAM	},
 	{ "rewrite",	zfs_do_rewrite,		HELP_REWRITE		},
+	{ "worm",	zfs_do_worm,		HELP_WORM		},
 	{ "wait",	zfs_do_wait,		HELP_WAIT		},
 
 #ifdef __FreeBSD__
@@ -414,6 +418,9 @@ get_usage(zfs_help_t idx)
 	case HELP_REWRITE:
 		return ("\trewrite [-CPSWrvx] [-o <offset>] "
 		    "[-l <length>] <directory|file ...>\n");
+	case HELP_WORM:
+		return ("\tworm commit [-r <period>] <file ...>\n"
+		    "\tworm status [-p] <file ...>\n");
 	case HELP_JAIL:
 		return ("\tjail <jailid|jailname> <filesystem>\n");
 	case HELP_UNJAIL:
@@ -9283,6 +9290,18 @@ zfs_do_rewrite(int argc, char **argv)
 		fnvlist_remove_nvpair(dirs, dir);
 	}
 	fnvlist_free(dirs);
+
+	return (ret);
+}
+
+static int
+zfs_do_worm(int argc, char **argv)
+{
+	int ret;
+
+	ret = zfs_worm_command(argc, argv);
+	if (ret == ZFS_WORM_USAGE)
+		usage(B_FALSE);
 
 	return (ret);
 }
