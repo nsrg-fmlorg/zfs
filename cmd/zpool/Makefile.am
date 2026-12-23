@@ -95,7 +95,8 @@ dist_zpoolexec_SCRIPTS = \
 	%D%/zpool.d/upath \
 	%D%/zpool.d/vendor \
 	%D%/zpool.d/w_proc \
-	%D%/zpool.d/w_ucor
+	%D%/zpool.d/w_ucor \
+	%D%/zpool.d/wear
 
 zpoolconfdefaults = \
 	dm-deps \
@@ -146,6 +147,7 @@ zpoolconfdefaults = \
 	ata_err \
 	nvme_err \
 	pwr_cyc \
+	wear \
 	upath \
 	vendor \
 	smart_test \

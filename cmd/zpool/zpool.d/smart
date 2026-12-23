@@ -22,6 +22,7 @@ pend_sec:	Show SMART current pending sector count (ATA).
 off_ucor:	Show SMART offline uncorrectable errors (ATA).
 ata_err:	Show SMART ATA errors (ATA).
 pwr_cyc:	Show SMART power cycle count (ATA).
+wear:		Show percentage of rated endurance used (SSDs).
 serial:		Show disk serial number.
 nvme_err:	Show SMART NVMe errors (NVMe).
 smart_test:	Show SMART self-test results summary.
@@ -87,6 +88,14 @@ if [ -b "$somepath" ] && PATH="/usr/sbin:$PATH" command -v smartctl > /dev/null 
 		raw_out=$(cat "$samples/$file")
 	else
 		raw_out=$(sudo smartctl -a "$somepath")
+
+		# ATA drives report their wear in the device statistics log,
+		# which -a does not print.
+		if [ "$script" = "wear" ] &&
+		    echo "$raw_out" | grep -q "SATA" ; then
+			raw_out="$raw_out
+$(sudo smartctl -l devstat "$somepath")"
+		fi
 	fi
 
 	# What kind of drive are we?  Look for the right line in smartctl:
@@ -112,6 +121,7 @@ if [ -b "$somepath" ] && PATH="/usr/sbin:$PATH" command -v smartctl > /dev/null 
 /Drive Temperature:/{print "temp="$4}
 # Status can be a long string, substitute spaces for '_'
 /SMART Health Status:/{printf "health="; for(i=4;i<=NF-1;i++){printf "%s_", $i}; printf "%s\n", $i}
+/Percentage used endurance indicator:/{print "wear="$5}
 /number of hours powered up/{print "hours_on="$7; hours_on=int($7)}
 /Serial number:/{print "serial="$3}
 
@@ -130,6 +140,8 @@ if [ -b "$somepath" ] && PATH="/usr/sbin:$PATH" command -v smartctl > /dev/null 
 /Airflow_Temperature_Cel/{print "temp="$10}
 /Current Temperature:/{print "temp="$3}
 /SMART overall-health self-assessment test result:/{print "health="$6}
+# Page Offset Size Value Flags Description
+/Percentage Used Endurance Indicator/{if ($4 ~ /^[0-9]+$/) print "wear="$4"%"}
 /Power_On_Hours/{print "hours_on="$10; hours_on=int($10)}
 /Serial Number:/{print "serial="$3}
 
@@ -142,6 +154,7 @@ if [ -b "$somepath" ] && PATH="/usr/sbin:$PATH" command -v smartctl > /dev/null 
 /Power Cycles:/{print "pwr_cyc="$3}
 
 # NVMe specific
+/Percentage Used:/{print "wear="$3}
 /Media and Data Integrity Errors:/{print "nvme_err="$6}
 
 # SMART self-test info
