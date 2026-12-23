@@ -52,6 +52,7 @@
 #include <sys/sa.h>
 #include <sys/zfs_sa.h>
 #include <sys/zfs_stat.h>
+#include <sys/zfs_worm.h>
 
 #include "zfs_prop.h"
 #include "zfs_comutil.h"
@@ -1749,6 +1750,10 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	sa_bulk_attr_t bulk[4];
 	int count = 0;
 	int error;
+
+	/* Not every way to get here has checked the permission. */
+	if (zfs_worm_frozen(zp))
+		return (SET_ERROR(EPERM));
 
 	if ((error = sa_lookup(zp->z_sa_hdl, SA_ZPL_MODE(zfsvfs), &mode,
 	    sizeof (mode))) != 0)

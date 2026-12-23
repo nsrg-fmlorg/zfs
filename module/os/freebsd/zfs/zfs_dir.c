@@ -47,6 +47,7 @@
 #include <sys/zfs_fuid.h>
 #include <sys/sa.h>
 #include <sys/zfs_sa.h>
+#include <sys/zfs_worm.h>
 #include <sys/dmu_objset.h>
 #include <sys/dsl_dir.h>
 
@@ -491,6 +492,7 @@ zfs_rmnode(znode_t *zp)
 		dmu_tx_hold_zap(tx, zfsvfs->z_unlinkedobj, TRUE, NULL);
 	if (acl_obj)
 		dmu_tx_hold_free(tx, acl_obj, 0, DMU_OBJECT_END);
+	zfs_worm_forget_hold(zp, tx);
 
 	zfs_sa_upgrade_txholds(tx, zp);
 	error = dmu_tx_assign(tx, DMU_TX_WAIT);
@@ -537,6 +539,7 @@ zfs_rmnode(znode_t *zp)
 
 	dataset_kstats_update_nunlinked_kstat(&zfsvfs->z_kstat, 1);
 
+	zfs_worm_forget(zp, tx);
 	zfs_znode_delete(zp, tx);
 	zfs_znode_free(zp);
 
@@ -960,6 +963,9 @@ top:
 	if (zfsvfs->z_vfs->vfs_flag & VFS_RDONLY) {
 		return (SET_ERROR(EROFS));
 	}
+
+	if (zfs_worm_frozen(zp))
+		return (SET_ERROR(EPERM));
 
 	/*
 	 * The ability to 'create' files in an attribute

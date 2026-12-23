@@ -76,6 +76,7 @@
 #include <vm/vm_param.h>
 #include <sys/zil.h>
 #include <sys/zfs_vnops.h>
+#include <sys/zfs_worm.h>
 #include <sys/module.h>
 #include <sys/sysent.h>
 #include <sys/dmu_impl.h>
@@ -320,6 +321,64 @@ zfs_ioctl_setxattr(vnode_t *vp, zfsxattr_t *fsx, cred_t *cr)
 	return (err);
 }
 
+/*
+ * Commit a file as WORM.  Only what goes through system calls is stopped by
+ * zfs_worm_commit(), so first see to it that nobody has the file mapped for
+ * writing, and write back what was changed that way.  The vnode lock keeps new
+ * mappings away, and later ones are refused for the immutable flag that
+ * zfs_getattr() reports.
+ */
+static int
+zfs_ioctl_worm_commit(vnode_t *vp, uint64_t period, cred_t *cr)
+{
+	znode_t *zp = VTOZ(vp);
+	vm_object_t object = vp->v_object;
+	boolean_t mapped = B_FALSE;
+	int error;
+
+	ASSERT_VOP_ELOCKED(vp, __func__);
+
+	if (vp->v_type != VREG)
+		return (SET_ERROR(EINVAL));
+	if ((error = VOP_ACCESS(vp, VADMIN, cr, curthread)) != 0)
+		return (error);
+
+	if (object != NULL) {
+		zfs_vmobject_wlock(object);
+		if (object->type == OBJT_VNODE)
+			mapped = object->un_pager.vnp.writemappings != 0;
+		zfs_vmobject_wunlock(object);
+	}
+	if (mapped)
+		return (SET_ERROR(EBUSY));
+
+	if (zn_has_cached_data(zp, 0, OFF_MAX))
+		zn_flush_cached_data(zp, B_TRUE);
+
+	return (zfs_worm_commit(zp, period));
+}
+
+static int
+zfs_ioctl_worm(vnode_t *vp, zfs_worm_args_t *args, cred_t *cr)
+{
+	int error;
+
+	if ((error = zfs_worm_check_args(args)) != 0)
+		return (error);
+
+	error = vn_lock(vp, args->zwa_cmd == ZFS_WORM_CMD_COMMIT ?
+	    LK_EXCLUSIVE : LK_SHARED);
+	if (error != 0)
+		return (error);
+	if (args->zwa_cmd == ZFS_WORM_CMD_COMMIT)
+		error = zfs_ioctl_worm_commit(vp, args->zwa_period, cr);
+	if (error == 0)
+		error = zfs_worm_status(VTOZ(vp), args);
+	VOP_UNLOCK(vp);
+
+	return (error);
+}
+
 static int
 zfs_ioctl(vnode_t *vp, ulong_t com, intptr_t data, int flag, cred_t *cred,
     int *rvalp)
@@ -391,6 +450,8 @@ zfs_ioctl(vnode_t *vp, ulong_t com, intptr_t data, int flag, cred_t *cred,
 		VOP_UNLOCK(vp);
 		return (error);
 	}
+	case ZFS_IOC_WORM:
+		return (zfs_ioctl_worm(vp, (zfs_worm_args_t *)data, cred));
 	}
 	return (SET_ERROR(ENOTTY));
 }
@@ -2044,7 +2105,11 @@ zfs_getattr(vnode_t *vp, vattr_t *vap, int flags, cred_t *cr)
 		}
 
 		if (XVA_ISSET_REQ(xvap, XAT_IMMUTABLE)) {
-			xoap->xoa_immutable =
+			/*
+			 * This is also where vm_mmap_vnode() learns that a
+			 * committed file must not be mapped for writing.
+			 */
+			xoap->xoa_immutable = zfs_worm_frozen(zp) ||
 			    ((zp->z_pflags & ZFS_IMMUTABLE) != 0);
 			XVA_SET_RTN(xvap, XAT_IMMUTABLE);
 		}
@@ -2356,6 +2421,12 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 	xoap = xva_getxoptattr(xvap);
 
 	xva_init(&tmpxvattr);
+
+	/* Committed files cannot alter anything. */
+	if (zfs_worm_frozen(zp)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EPERM));
+	}
 
 	/*
 	 * Immutable and append-only files can only alter their flags and atime.
@@ -3489,6 +3560,9 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	    (error = zfs_zaccess_rename(tdzp, tzp, sdzp, szp, cr)))
 		goto out;
 
+	if ((error = zfs_worm_check_rename(szp, tzp, exchange)))
+		goto out;
+
 	if ((*svpp)->v_type == VDIR) {
 		/*
 		 * Avoid ".", "..", and aliases of "." for obvious reasons.
@@ -3978,8 +4052,8 @@ zfs_link(znode_t *tdzp, znode_t *szp, const char *name, cred_t *cr,
 		return (SET_ERROR(EXDEV));
 	}
 
-	if (szp->z_pflags & (ZFS_APPENDONLY |
-	    ZFS_IMMUTABLE | ZFS_READONLY)) {
+	if ((szp->z_pflags & (ZFS_APPENDONLY |
+	    ZFS_IMMUTABLE | ZFS_READONLY)) || zfs_worm_frozen(szp)) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EPERM));
 	}
@@ -4537,6 +4611,23 @@ zfs_putpages(struct vnode *vp, vm_page_t *ma, size_t len, int flags,
 
 	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
 		return (zfs_vm_pagerret_error);
+
+	/*
+	 * The commit has written back everything that was dirty, and nothing
+	 * can be dirtied through a mapping since.  What is left is a page that
+	 * was wired before the commit and is unwired after it.  Its changes
+	 * are too late, so do not let them reach the file.
+	 */
+	if (zfs_worm_frozen(zp)) {
+		zfs_vmobject_wlock(object);
+		for (i = 0; i < pcount; i++) {
+			rtvals[i] = zfs_vm_pagerret_ok;
+			vm_page_undirty(ma[i]);
+		}
+		zfs_vmobject_wunlock(object);
+		zfs_exit(zfsvfs, FTAG);
+		return (rtvals[0]);
+	}
 
 	off = IDX_TO_OFF(ma[0]->pindex);
 	blksz = zp->z_blksz;
@@ -6361,6 +6452,10 @@ zfs_deleteextattr(struct vop_deleteextattr_args *ap)
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
+	if (zfs_worm_frozen(zp)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EPERM));
+	}
 	rw_enter(&zp->z_xattr_lock, RW_WRITER);
 
 	error = zfs_deleteextattr_impl(ap, zfs_xattr_compat);
@@ -6568,6 +6663,10 @@ zfs_setextattr(struct vop_setextattr_args *ap)
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
+	if (zfs_worm_frozen(zp)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EPERM));
+	}
 	rw_enter(&zp->z_xattr_lock, RW_WRITER);
 
 	error = zfs_setextattr_impl(ap, zfs_xattr_compat);
@@ -7043,7 +7142,8 @@ zfs_deallocate(struct vop_deallocate_args *ap)
 	 * Deallocating a range would zero data in an immutable or append-only
 	 * file without going through the write path that enforces those flags.
 	 */
-	if (zp->z_pflags & (ZFS_IMMUTABLE | ZFS_APPENDONLY)) {
+	if ((zp->z_pflags & (ZFS_IMMUTABLE | ZFS_APPENDONLY)) ||
+	    zfs_worm_frozen(zp)) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EPERM));
 	}
