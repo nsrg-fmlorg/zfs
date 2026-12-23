@@ -668,13 +668,20 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		return (SET_ERROR(EROFS));
 	}
 
+	/* This may have been opened before the file was committed. */
+	if (zfs_worm_frozen(zp) &&
+	    !(zfs_worm_append_only(zp) && (ioflag & O_APPEND))) {
+		error = zfs_worm_refuse(zp, DSL_WORM_REFUSED_WRITE);
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+
 	/*
 	 * If immutable or not appending then return EPERM.
 	 * Intentionally allow ZFS_READONLY through here.
 	 * See zfs_zaccess_common()
 	 */
-	if ((zp->z_pflags & ZFS_IMMUTABLE) || (zfs_worm_frozen(zp) &&
-	    !(zfs_worm_append_only(zp) && (ioflag & O_APPEND))) ||
+	if ((zp->z_pflags & ZFS_IMMUTABLE) ||
 	    ((zp->z_pflags & ZFS_APPENDONLY) && !(ioflag & O_APPEND) &&
 	    (zfs_uio_offset(uio) < zp->z_size))) {
 		zfs_exit(zfsvfs, FTAG);

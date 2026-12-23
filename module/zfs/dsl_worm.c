@@ -480,6 +480,7 @@ dsl_worm_destroy_check(dsl_dataset_t *ds)
 		    !dsl_worm_state_unknown(&dws))
 			return (0);
 	}
+	dsl_worm_refused(ds, 0, DSL_WORM_REFUSED_DESTROY);
 
 	return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 }
@@ -501,8 +502,10 @@ dsl_worm_rollback_check(dsl_dataset_t *ds)
 	if ((dws.dws_mode == ZFS_WORM_COMPLIANCE &&
 	    sdws.dws_mode != ZFS_WORM_COMPLIANCE) ||
 	    (dsl_worm_changed(ds, &dws, &sdws) &&
-	    dsl_worm_state_retained(ds, &dws)))
+	    dsl_worm_state_retained(ds, &dws))) {
+		dsl_worm_refused(ds, 0, DSL_WORM_REFUSED_ROLLBACK);
 		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+	}
 
 	return (0);
 }
@@ -1126,8 +1129,10 @@ dsl_worm_lock_destroy_check(dsl_dataset_t *ds)
 
 	if (dsl_worm_lock_get(ds, &expiry) == ENOENT)
 		return (0);
-	if (dsl_worm_lock_remaining(ds, &expiry) != ENOENT)
+	if (dsl_worm_lock_remaining(ds, &expiry) != ENOENT) {
+		dsl_worm_refused(ds, 0, DSL_WORM_REFUSED_DESTROY);
 		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+	}
 
 	return (dsl_worm_log_check(dsl_dataset_get_spa(ds)));
 }

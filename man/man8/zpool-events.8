@@ -217,6 +217,13 @@ Issued when a trim is canceled on a pool.
 Issued when a trim is resumed on a pool.
 .It Sy trim_suspend
 Issued when a trim is suspend on a pool.
+.It Sy worm_refused
+Issued when something was refused because it would have changed or destroyed
+files that are committed, or snapshots that are locked, see
+.Xr zfs-worm 8 .
+There are at most
+.Sy zfs_worm_refused_events_per_second
+of these.
 .It Sy authentication
 Issued when there is a decryption / authentication error.
 .It Sy config_cache_write

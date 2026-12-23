@@ -28,6 +28,8 @@
 #include <sys/zap.h>
 #include <sys/zfeature.h>
 #include <sys/zfs_context.h>
+#include <sys/zfs_ratelimit.h>
+#include <sys/sysevent/eventdefs.h>
 
 /*
  * The WORM log
@@ -333,6 +335,80 @@ dsl_worm_log_read(spa_t *spa, uint64_t offset, uint64_t *size, void *buf,
 	return (dmu_read(spa->spa_meta_objset, obj, offset, *size, buf,
 	    DMU_READ_PREFETCH));
 }
+
+/*
+ * What was refused
+ * ----------------
+ *
+ * This is not in the log, as anybody could fill that up then.  There are
+ * counters instead, and events, of which there can be no more than some per
+ * second.  Asking whether something would be possible does not count.
+ */
+static uint_t zfs_worm_refused_events_per_second = 20;
+
+static kstat_named_t dsl_worm_refused_stats[DSL_WORM_REFUSED_TYPES] = {
+	[DSL_WORM_REFUSED_WRITE] =	{ "write",	KSTAT_DATA_UINT64 },
+	[DSL_WORM_REFUSED_CHANGE] =	{ "change",	KSTAT_DATA_UINT64 },
+	[DSL_WORM_REFUSED_REMOVE] =	{ "remove",	KSTAT_DATA_UINT64 },
+	[DSL_WORM_REFUSED_RENAME] =	{ "rename",	KSTAT_DATA_UINT64 },
+	[DSL_WORM_REFUSED_DESTROY] =	{ "destroy",	KSTAT_DATA_UINT64 },
+	[DSL_WORM_REFUSED_ROLLBACK] =	{ "rollback",	KSTAT_DATA_UINT64 },
+	[DSL_WORM_REFUSED_RECEIVE] =	{ "receive",	KSTAT_DATA_UINT64 },
+};
+
+static kstat_t *dsl_worm_refused_ksp;
+static zfs_ratelimit_t dsl_worm_refused_rl;
+
+void
+dsl_worm_init(void)
+{
+	zfs_ratelimit_init(&dsl_worm_refused_rl,
+	    &zfs_worm_refused_events_per_second, 1);
+
+	dsl_worm_refused_ksp = kstat_create("zfs", 0, "worm_refused", "misc",
+	    KSTAT_TYPE_NAMED, DSL_WORM_REFUSED_TYPES, KSTAT_FLAG_VIRTUAL);
+	if (dsl_worm_refused_ksp != NULL) {
+		dsl_worm_refused_ksp->ks_data = dsl_worm_refused_stats;
+		kstat_install(dsl_worm_refused_ksp);
+	}
+}
+
+void
+dsl_worm_fini(void)
+{
+	if (dsl_worm_refused_ksp != NULL) {
+		kstat_delete(dsl_worm_refused_ksp);
+		dsl_worm_refused_ksp = NULL;
+	}
+	zfs_ratelimit_fini(&dsl_worm_refused_rl);
+}
+
+/*
+ * Something was refused because of WORM.  The object is zero if it was not
+ * about a file.
+ */
+void
+dsl_worm_refused(dsl_dataset_t *ds, uint64_t object, dsl_worm_refusal_t what)
+{
+	char name[ZFS_MAX_DATASET_NAME_LEN];
+	nvlist_t *nvl;
+
+	atomic_inc_64(&dsl_worm_refused_stats[what].value.ui64);
+	if (!zfs_ratelimit(&dsl_worm_refused_rl))
+		return;
+
+	dsl_dataset_name(ds, name);
+	nvl = dsl_worm_log_begin(dsl_worm_refused_stats[what].name);
+	fnvlist_add_string(nvl, ZFS_WORM_LOG_DATASET, name);
+	if (object != 0)
+		fnvlist_add_uint64(nvl, ZFS_WORM_LOG_OBJECT, object);
+	spa_event_notify(dsl_dataset_get_spa(ds), NULL, nvl,
+	    ESC_ZFS_WORM_REFUSED);
+	fnvlist_free(nvl);
+}
+
+ZFS_MODULE_PARAM(zfs, zfs_, worm_refused_events_per_second, UINT, ZMOD_RW,
+	"How many events there can be in a second about what WORM refused");
 
 ZFS_MODULE_PARAM(zfs, zfs_, worm_log_max_bytes, U64, ZMOD_RW,
 	"Size at which the WORM log of a pool is full");

@@ -144,6 +144,22 @@ int dsl_worm_lock_destroy_check(struct dsl_dataset *ds);
 void dsl_worm_lock_destroy_sync(struct dsl_dataset *ds, const nvlist_t *nvl,
     struct dmu_tx *tx);
 
+typedef enum dsl_worm_refusal {
+	DSL_WORM_REFUSED_WRITE,
+	DSL_WORM_REFUSED_CHANGE,
+	DSL_WORM_REFUSED_REMOVE,
+	DSL_WORM_REFUSED_RENAME,
+	DSL_WORM_REFUSED_DESTROY,
+	DSL_WORM_REFUSED_ROLLBACK,
+	DSL_WORM_REFUSED_RECEIVE,
+	DSL_WORM_REFUSED_TYPES
+} dsl_worm_refusal_t;
+
+void dsl_worm_init(void);
+void dsl_worm_fini(void);
+void dsl_worm_refused(struct dsl_dataset *ds, uint64_t object,
+    dsl_worm_refusal_t what);
+
 int dsl_worm_log_check(struct spa *spa);
 int dsl_worm_log_ds_check(struct dsl_dataset *ds);
 nvlist_t *dsl_worm_log_begin(const char *op);

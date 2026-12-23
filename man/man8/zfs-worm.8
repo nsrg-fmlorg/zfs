@@ -338,6 +338,12 @@ If the removal of a file is recovered from the intent log, its record has
 .Sy replay
 instead of the user.
 What was refused is not in the log.
+For that there are counters in the
+.Sy worm_refused
+kstat, and
+.Sy worm_refused
+events, see
+.Xr zpool-events 8 .
 For file systems that are encrypted there is no path in the records, only the
 object number of the file, as the log itself is not encrypted.
 .Pp

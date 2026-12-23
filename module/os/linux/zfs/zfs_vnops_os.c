@@ -2125,7 +2125,7 @@ zfs_setattr_idmap(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 
 	/* Committed files cannot alter anything. */
 	if (zfs_worm_frozen(zp)) {
-		err = SET_ERROR(EPERM);
+		err = zfs_worm_refuse(zp, DSL_WORM_REFUSED_CHANGE);
 		goto out3;
 	}
 
@@ -3121,16 +3121,19 @@ top:
 	}
 
 	/*
+	 * This is first, as zfs_zaccess_rename() would take it for a removal.
+	 */
+	if ((error = zfs_worm_check_rename(szp, tzp,
+	    (rflags & RENAME_EXCHANGE) != 0)))
+		goto out;
+
+	/*
 	 * Must have write access at the source to remove the old entry
 	 * and write access at the target to create the new entry.
 	 * Note that if target and source are the same, this can be
 	 * done in a single check.
 	 */
 	if ((error = zfs_zaccess_rename(sdzp, szp, tdzp, tzp, cr, idmap)))
-		goto out;
-
-	if ((error = zfs_worm_check_rename(szp, tzp,
-	    (rflags & RENAME_EXCHANGE) != 0)))
 		goto out;
 
 	if (S_ISDIR(ZTOI(szp)->i_mode)) {

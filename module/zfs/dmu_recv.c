@@ -5723,6 +5723,10 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	if (err == 0)
 		err = dsl_worm_recv_verify(&rwa->worm, drc->drc_os);
 	dsl_worm_recv_close(&rwa->worm);
+	if (err == ZFS_ERR_WORM_RETAINED) {
+		dsl_worm_refused(drc->drc_ds, 0,
+		    DSL_WORM_REFUSED_RECEIVE);
+	}
 	if (err == 0 && drc->drc_raw && !drc->drc_heal)
 		err = receive_reset_accounting(rwa->os);
 
@@ -5814,6 +5818,10 @@ dmu_recv_end_check(void *arg, dmu_tx_t *tx)
 		}
 
 		error = dsl_worm_recv_end_check(origin_head, drc->drc_ds);
+		if (error == ZFS_ERR_WORM_RETAINED) {
+			dsl_worm_refused(origin_head, 0,
+			    DSL_WORM_REFUSED_RECEIVE);
+		}
 		if (error == 0)
 			error = dsl_worm_log_ds_check(drc->drc_ds);
 		if (error != 0) {

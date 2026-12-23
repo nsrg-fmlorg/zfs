@@ -17,6 +17,7 @@
 #ifndef	_SYS_ZFS_WORM_H
 #define	_SYS_ZFS_WORM_H
 
+#include <sys/dsl_worm.h>
 #include <sys/fs/zfs.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_znode.h>
@@ -48,6 +49,7 @@ zfs_worm_append_only(const znode_t *zp)
 	    (ZFS_WORM | ZFS_WORM_APPEND));
 }
 
+int zfs_worm_refuse(znode_t *zp, dsl_worm_refusal_t what);
 int zfs_worm_check_open(znode_t *zp, boolean_t append);
 int zfs_worm_check_remove(znode_t *dzp, znode_t *zp);
 nvlist_t *zfs_worm_remove_begin(znode_t *zp);

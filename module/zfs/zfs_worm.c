@@ -184,6 +184,17 @@ zfs_worm_held(znode_t *zp, const dsl_worm_state_t *dws)
 }
 
 /*
+ * Count that something was refused, and say so.
+ */
+int
+zfs_worm_refuse(znode_t *zp, dsl_worm_refusal_t what)
+{
+	dsl_worm_refused(dmu_objset_ds(ZTOZSB(zp)->z_os), zp->z_id, what);
+
+	return (SET_ERROR(EPERM));
+}
+
+/*
  * Whether it is too early to remove the file.  Like zfs_worm_frozen(), this
  * does not stand in the way of replaying the ZIL.
  */
@@ -218,7 +229,7 @@ zfs_worm_check_open(znode_t *zp, boolean_t append)
 	if (!append || !zfs_worm_append_only(zp) ||
 	    dsl_worm_state_get(os, &dws) != 0 || dws.dws_append == 0 ||
 	    zap_lookup_int_key(os, dws.dws_append, zp->z_id, &since) != 0)
-		return (SET_ERROR(EPERM));
+		return (zfs_worm_refuse(zp, DSL_WORM_REFUSED_WRITE));
 
 	return (0);
 }
@@ -229,7 +240,7 @@ zfs_worm_check_expired(znode_t *zp)
 	if (!zfs_worm_frozen(zp))
 		return (0);
 	if (zfs_worm_retained(zp))
-		return (SET_ERROR(EPERM));
+		return (zfs_worm_refuse(zp, DSL_WORM_REFUSED_REMOVE));
 
 	return (dsl_worm_log_check(dmu_objset_spa(ZTOZSB(zp)->z_os)));
 }
@@ -242,7 +253,7 @@ int
 zfs_worm_check_remove(znode_t *dzp, znode_t *zp)
 {
 	if (zfs_worm_frozen(dzp))
-		return (SET_ERROR(EPERM));
+		return (zfs_worm_refuse(dzp, DSL_WORM_REFUSED_CHANGE));
 
 	return (zfs_worm_check_expired(zp));
 }
@@ -293,7 +304,7 @@ zfs_worm_check_rename_source(znode_t *zp)
 	int error;
 
 	if (zfs_worm_frozen(zp))
-		return (SET_ERROR(EPERM));
+		return (zfs_worm_refuse(zp, DSL_WORM_REFUSED_RENAME));
 
 	if (!S_ISDIR(zp->z_mode) || ZTOZSB(zp)->z_replay ||
 	    !dsl_dataset_feature_is_active(ds, SPA_FEATURE_WORM))
@@ -304,7 +315,7 @@ zfs_worm_check_rename_source(znode_t *zp)
 		return (error);
 	if ((dws.dws_until > dsl_worm_clock(ds) || dws.dws_nholds != 0) &&
 	    !zfs_dirempty(zp))
-		return (SET_ERROR(EPERM));
+		return (zfs_worm_refuse(zp, DSL_WORM_REFUSED_RENAME));
 
 	return (0);
 }

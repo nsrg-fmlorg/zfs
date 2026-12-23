@@ -2244,8 +2244,10 @@ zfs_zaccess_dataset_check(znode_t *zp, uint32_t v4_mode)
 	 */
 	if ((v4_mode & WRITE_MASK & ~ACE_DELETE) && zfs_worm_frozen(zp) &&
 	    (!zfs_worm_append_only(zp) || (v4_mode & WRITE_MASK &
-	    ~(ACE_DELETE | ACE_WRITE_DATA | ACE_APPEND_DATA))))
-		return (SET_ERROR(EPERM));
+	    ~(ACE_DELETE | ACE_WRITE_DATA | ACE_APPEND_DATA)))) {
+		return (zfs_worm_refuse(zp, (v4_mode & WRITE_MASK_DATA) ?
+		    DSL_WORM_REFUSED_WRITE : DSL_WORM_REFUSED_CHANGE));
+	}
 
 	if ((v4_mode & (ACE_DELETE | ACE_DELETE_CHILD)) &&
 	    (zp->z_pflags & ZFS_NOUNLINK)) {

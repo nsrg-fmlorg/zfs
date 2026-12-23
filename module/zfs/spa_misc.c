@@ -46,6 +46,7 @@
 #include <sys/dsl_prop.h>
 #include <sys/fm/util.h>
 #include <sys/dsl_scan.h>
+#include <sys/dsl_worm.h>
 #include <sys/fs/zfs.h>
 #include <sys/metaslab_impl.h>
 #include <sys/arc.h>
@@ -2956,6 +2957,7 @@ spa_init(spa_mode_t mode)
 	zfs_btree_init();
 	metaslab_stat_init();
 	brt_init();
+	dsl_worm_init();
 	ddt_init();
 	zio_init();
 	dmu_init();
@@ -2987,6 +2989,7 @@ spa_fini(void)
 	dmu_fini();
 	zio_fini();
 	ddt_fini();
+	dsl_worm_fini();
 	brt_fini();
 	metaslab_stat_fini();
 	zfs_btree_fini();

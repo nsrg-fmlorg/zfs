@@ -2901,6 +2901,9 @@ Size at which the WORM log of a pool is full.
 Operations that need a record in it fail from then on, see
 .Xr zfs-worm 8 .
 .
+.It Sy zfs_worm_refused_events_per_second Ns = Ns Sy 20 Ns /s Pq uint
+Rate limit for the events that tell what was refused because of WORM.
+.
 .It Sy zfs_xattr_compat Ns = Ns 0 Ns | Ns 1 Pq int
 Control the naming scheme used when setting new xattrs in the user namespace.
 If

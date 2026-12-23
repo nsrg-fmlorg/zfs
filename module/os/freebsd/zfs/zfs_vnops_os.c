@@ -2462,8 +2462,9 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 
 	/* Committed files cannot alter anything. */
 	if (zfs_worm_frozen(zp)) {
+		err = zfs_worm_refuse(zp, DSL_WORM_REFUSED_CHANGE);
 		zfs_exit(zfsvfs, FTAG);
-		return (SET_ERROR(EPERM));
+		return (err);
 	}
 
 	/*
@@ -3585,6 +3586,12 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	}
 
 	/*
+	 * This is first, as zfs_zaccess_rename() would take it for a removal.
+	 */
+	if ((error = zfs_worm_check_rename(szp, tzp, exchange)))
+		goto out;
+
+	/*
 	 * Must have write access at the source to remove the old entry
 	 * and write access at the target to create the new entry.
 	 * Note that if target and source are the same, this can be
@@ -3596,9 +3603,6 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	/* An exchange is also a rename of the target onto the source. */
 	if (exchange && !zfsvfs->z_replay &&
 	    (error = zfs_zaccess_rename(tdzp, tzp, sdzp, szp, cr)))
-		goto out;
-
-	if ((error = zfs_worm_check_rename(szp, tzp, exchange)))
 		goto out;
 
 	if ((*svpp)->v_type == VDIR) {
