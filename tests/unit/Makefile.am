@@ -26,7 +26,8 @@ UNIT_TESTS = \
 	%D%/test_backtrace \
 	%D%/test_timer \
 	%D%/test_zfs_file \
-	%D%/test_indirect_mapping
+	%D%/test_indirect_mapping \
+	%D%/test_anomaly
 if BUILD_LINUX
 UNIT_TESTS += %D%/test_fmd_timer
 endif
@@ -57,6 +58,20 @@ nodist_%C%_test_zap_SOURCES = \
 	libspl.la \
 	libbtree.la \
 	libunit.la
+
+
+%C%_test_anomaly_CFLAGS = $(AM_CFLAGS)
+%C%_test_anomaly_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)/cmd/zfs_anomalyd
+
+nodist_%C%_test_anomaly_SOURCES = \
+	cmd/zfs_anomalyd/anomaly_score.c
+
+%C%_test_anomaly_SOURCES = \
+	%D%/test_anomaly.c
+
+%C%_test_anomaly_LDADD = \
+	libunit.la \
+	libspl.la
 
 
 %C%_test_namecheck_CFLAGS = $(AM_CFLAGS)

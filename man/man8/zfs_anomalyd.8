@@ -1,0 +1,164 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\" Copyright (c) 2026 Showta Ishizaki. All rights reserved.
+.\"
+.Dd December 24, 2026
+.Dt ZFS_ANOMALYD 8
+.Os
+.
+.Sh NAME
+.Nm zfs_anomalyd
+.Nd snapshot datasets whose files appear to be being encrypted
+.Sh SYNOPSIS
+.Nm
+.Op Fl Fv
+.Op Fl c Ar cooldown
+.Op Fl i Ar interval
+.Op Fl l Ar learn-seconds
+.Op Fl n Ar notify-program
+.Op Fl s Ar state-file
+.
+.Sh DESCRIPTION
+.Nm
+watches datasets for what ransomware does to them:
+data that has structure goes away, and about as much data that looks random
+takes its place.
+When it finds this, it takes a snapshot, holds it, and notifies the
+administrator.
+Files that were encrypted by then are lost to that snapshot, so this
+complements regular snapshots and backups and does not replace them.
+.Pp
+Only datasets with the user property
+.Sy org.openzfs:anomaly
+are watched, and nothing is watched by default.
+Its values are:
+.Bl -tag -compact -offset 4n -width "snapshot"
+.It Sy off
+Do not watch this dataset.
+.It Sy monitor
+Notify only.
+.It Sy snapshot
+Take and hold a snapshot, and notify.
+.Sy on
+means the same.
+.It Sy readonly
+In addition set
+.Sy readonly Ns = Ns Sy on
+on the dataset.
+This stops everything that writes to it, and has to be undone by hand.
+.El
+.Pp
+As with all user properties, children inherit it.
+Datasets are looked for every minute, and on
+.Dv SIGHUP .
+.
+.Ss How it tells
+The kernel counts, as it writes blocks, those that did not compress and whose
+bytes are spread as evenly as in random data, and those that did compress and
+were overwritten or freed.
+These are among the per-dataset kstats, as
+.Sy blk_* ,
+.Sy renames_ext
+and
+.Sy removes .
+.Nm
+sums them up over the last minute and the last hour.
+There is an alarm once 8 MiB of compressible data were replaced by random data
+within a minute, or 32 files that do not compress got another extension while
+a similar amount of random data was written, or eight times that within an hour.
+The user property
+.Sy org.openzfs:anomaly_bytes
+sets another size than 8 MiB, such as
+.Sy 64M .
+.Pp
+The most that was seen in normal use raises these limits, up to 16 times.
+For the first seven days they are four times higher to begin with.
+.Pp
+At a quarter of the limit a snapshot is taken as a precaution.
+It is destroyed if there is no alarm within the
+.Ar cooldown
+time.
+.
+.Ss Limits
+With
+.Sy compression Ns = Ns Sy off
+it is not known what the data was before it was replaced, so four times as
+much is needed for an alarm.
+Encrypted datasets work like others, as blocks are looked at before they are
+encrypted.
+.Pp
+Files that were compressed before, such as pictures and video, look the same
+once encrypted, and files that fit into one sector are never stored
+compressed.
+Their encryption is only noticed if they also get another extension.
+Blocks of which only a part is encrypted may still compress, and are not
+noticed then.
+.Pp
+If files are encrypted into new files, and about as much new compressible data
+is written to the same dataset at the same time, the one hides the other.
+.Pp
+Encrypting files on purpose looks the same and raises an alarm.
+.
+.Ss Snapshots
+The snapshots are called
+.Sy anomaly-suspect- Ns Ar time
+and
+.Sy anomaly-alarm- Ns Ar time .
+Those kept have a hold with the tag
+.Sy org.openzfs:anomaly
+and are never destroyed by
+.Nm .
+At most six are held for a dataset; after that there are only notifications.
+No new snapshot is taken with less than 5% of the space available.
+.
+.Sh OPTIONS
+.Bl -tag -width "-n notify-program"
+.It Fl c Ar cooldown
+Seconds between alarms of the same dataset, and before a precautionary snapshot
+is destroyed.
+The default is 600.
+.It Fl F
+Stay in the foreground and log to standard error.
+.It Fl i Ar interval
+Seconds between readings, up to 60.
+The default is 5.
+.It Fl l Ar learn-seconds
+How long the higher limits apply to a dataset seen for the first time.
+The default is 604800, seven days.
+.It Fl n Ar notify-program
+Run this on an alarm, with the dataset, what was done, the snapshot or an empty
+argument, and the score.
+The default sends messages by the means configured in
+.Pa zed.rc
+for
+.Xr zed 8 .
+An empty argument disables it.
+.It Fl s Ar state-file
+Where to keep what was learned.
+.It Fl v
+Print the numbers of each reading to standard output.
+.El
+.
+.Sh FILES
+.Bl -tag -width "-c"
+.It Pa /var/lib/zfs-anomalyd/state
+The default state file.
+.El
+.
+.Sh EXAMPLES
+.Dl # zfs set org.openzfs:anomaly=on tank/home
+.Dl # systemctl enable --now zfs-anomalyd
+.
+.Sh SEE ALSO
+.Xr zed 8 ,
+.Xr zfs-hold 8 ,
+.Xr zfs-snapshot 8

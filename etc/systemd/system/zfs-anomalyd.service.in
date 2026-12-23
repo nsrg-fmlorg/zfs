@@ -1,0 +1,14 @@
+[Unit]
+Description=ZFS anomaly detection daemon
+Documentation=man:zfs_anomalyd(8)
+ConditionPathIsDirectory=/sys/module/zfs
+After=zfs-mount.service
+
+[Service]
+ExecStart=@sbindir@/zfs_anomalyd -F
+StateDirectory=zfs-anomalyd
+StateDirectoryMode=0700
+Restart=on-failure
+
+[Install]
+WantedBy=zfs.target

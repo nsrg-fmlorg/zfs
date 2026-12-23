@@ -3,6 +3,7 @@ etc/zfs/zfs-functions
 etc/zfs/zpool.d/
 usr/lib/systemd/system-generators/
 usr/lib/systemd/system-preset/
+usr/lib/systemd/system/zfs-anomalyd.service
 usr/lib/systemd/system/zfs-import-cache.service
 usr/lib/systemd/system/zfs-import-scan.service
 usr/lib/systemd/system/zfs-import.target
@@ -24,6 +25,7 @@ usr/sbin/fsck.zfs
 usr/sbin/mount.zfs
 usr/sbin/zdb
 usr/sbin/zfs
+usr/sbin/zfs_anomalyd
 usr/sbin/zfs_ids_to_path
 usr/sbin/zgenhostid
 usr/sbin/zhack
@@ -35,6 +37,7 @@ usr/bin/zvol_wait
 usr/lib/modules-load.d/
 usr/lib/zfs-linux/zpool.d/
 usr/lib/zfs-linux/zpool_influxdb
+usr/lib/zfs-linux/zfs-anomaly-notify
 usr/lib/zfs-linux/zfs_prepare_disk
 usr/bin/zarcsummary
 usr/bin/zarcstat
@@ -92,6 +95,7 @@ usr/share/man/man8/zfs-userspace.8
 usr/share/man/man8/zfs-wait.8
 usr/share/man/man8/zfs-zone.8
 usr/share/man/man8/zfs.8
+usr/share/man/man8/zfs_anomalyd.8
 usr/share/man/man8/zfs_ids_to_path.8
 usr/share/man/man8/zfs_prepare_disk.8
 usr/share/man/man7/zfsconcepts.7

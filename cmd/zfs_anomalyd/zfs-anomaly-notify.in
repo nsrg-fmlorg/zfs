@@ -1,0 +1,42 @@
+#!/bin/sh
+# shellcheck disable=SC1091,SC2154
+#
+# Tell the administrator what zfs_anomalyd(8) found, by the means set up in
+# zed.rc for zed(8).
+#
+# usage: zfs-anomaly-notify dataset action snapshot score
+#
+# Exit codes:
+#   0: notification sent
+#   1: notification failed
+#   2: notification not configured
+
+ZED_ZEDLET_DIR="@sysconfdir@/zfs/zed.d"
+
+[ $# -eq 4 ] || exit 1
+[ -f "${ZED_ZEDLET_DIR}/zed-functions.sh" ] || exit 2
+[ -f "${ZED_ZEDLET_DIR}/zed.rc" ] && . "${ZED_ZEDLET_DIR}/zed.rc"
+. "${ZED_ZEDLET_DIR}/zed-functions.sh"
+
+umask 077
+note_subject="ZFS: files in $1 may be being encrypted, on $(hostname)"
+note_pathname="$(mktemp)" || exit 1
+{
+	echo "Files in this dataset are being replaced by data that looks"
+	echo "random, as ransomware does:"
+	echo
+	echo "  dataset: $1"
+	echo "   action: $2"
+	echo " snapshot: ${3:-none}"
+	echo "    score: $4 (the limit is 100)"
+	echo "     host: $(hostname)"
+	echo "     time: $(date)"
+	echo
+	echo "If this was not intended, stop what is writing to it first."
+	echo "Snapshots that were taken are held until released with"
+	echo "'zfs release org.openzfs:anomaly <snapshot>'."
+} > "${note_pathname}"
+
+zed_notify "${note_subject}" "${note_pathname}"; rv=$?
+rm -f "${note_pathname}"
+exit "${rv}"

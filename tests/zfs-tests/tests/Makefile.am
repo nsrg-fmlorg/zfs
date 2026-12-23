@@ -565,6 +565,10 @@ ZTS_SCRIPT_FILES = \
 	functional/alloc_class/cleanup.ksh \
 	functional/alloc_class/setup.ksh \
 	functional/anomaly/anomaly_kstats.ksh \
+	functional/anomaly/anomaly_modes.ksh \
+	functional/anomaly/anomaly_normal.ksh \
+	functional/anomaly/anomaly_snapshot.ksh \
+	functional/anomaly/anomaly_state.ksh \
 	functional/anomaly/cleanup.ksh \
 	functional/anomaly/setup.ksh \
 	functional/anyraid/anyraid_checkpoint.ksh \

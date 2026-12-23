@@ -33,7 +33,8 @@ tests = ['posix_001_pos', 'posix_002_pos', 'posix_003_pos', 'posix_004_pos']
 tags = ['functional', 'acl', 'posix-sa']
 
 [tests/functional/anomaly:Linux]
-tests = ['anomaly_kstats']
+tests = ['anomaly_kstats', 'anomaly_modes', 'anomaly_normal',
+    'anomaly_snapshot', 'anomaly_state']
 tags = ['functional', 'anomaly']
 
 [tests/functional/anyraid:Linux]
