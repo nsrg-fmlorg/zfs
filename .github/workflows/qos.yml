@@ -1,0 +1,101 @@
+name: qos
+on:
+  push:
+    branches: [qos-ci]
+concurrency:
+  group: qos-ci
+  cancel-in-progress: true
+jobs:
+  linux:
+    if: ${{ contains(github.event.head_commit.message, '[linux]') || !contains(github.event.head_commit.message, '[perf]') && !contains(github.event.head_commit.message, '[bsd') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(contains(github.event.head_commit.message, '[some]') && '[0]' || '[1, 2, 3, 4]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 40
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          .github/workflows/scripts/debian-user-deps.sh \
+            acl attr bc fio ksh libacl1-dev libaio-dev libattr1-dev \
+            libcurl4-openssl-dev libdevmapper-dev libelf-dev libffi-dev \
+            libmount-dev libpam0g-dev libselinux-dev libudev-dev lsscsi \
+            linux-headers-$(uname -r) pamtester parted python3-dev \
+            python3-setuptools python3-packaging quota strace sysstat \
+            xfslibs-dev xxhash mandoc parallel >/dev/null
+          uname -r; df -h / /mnt
+      - name: Build
+        run: |
+          ./autogen.sh >/dev/null 2>&1
+          ./configure --enable-debug --enable-debuginfo >configure.log || { tail -50 config.log; exit 1; }
+          make -j$(nproc) >make.log 2>&1 || { grep -n -B2 -A12 'error:\|Error ' make.log | head -200; exit 1; }
+          grep -A8 'warning:' make.log | grep -v objtool | head -60 || true
+          make cstyle testscheck; make mancheck >/dev/null
+      - name: Load
+        run: |
+          sudo ./scripts/zfs-helpers.sh -i >/dev/null
+          sudo ./scripts/zfs.sh
+          cat /sys/module/zfs/version
+          sudo mkdir -p /mnt/zts && sudo chmod 1777 /mnt/zts /mnt
+      - name: Tests
+        run: SHARD=${{ matrix.shard }} sh .github/qos/run.sh 105
+      - name: Kernel log
+        if: always()
+        run: sudo dmesg | grep -v audit | tail -40
+  perf:
+    if: ${{ contains(github.event.head_commit.message, '[perf]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 40
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          .github/workflows/scripts/debian-user-deps.sh \
+            acl attr bc fio ksh libacl1-dev libaio-dev libattr1-dev \
+            libcurl4-openssl-dev libdevmapper-dev libelf-dev libffi-dev \
+            libmount-dev libpam0g-dev libselinux-dev libudev-dev lsscsi \
+            linux-headers-$(uname -r) pamtester parted python3-dev \
+            python3-setuptools python3-packaging quota strace sysstat \
+            xfslibs-dev xxhash mandoc parallel >/dev/null
+          uname -r; df -h / /mnt
+      - name: Build
+        run: |
+          git worktree add ../base e6f6f641fa
+          git worktree add ../new HEAD
+          for t in base new; do
+            cd ../$t
+            ./autogen.sh >/dev/null 2>&1
+            ./configure >configure.log
+            make -j$(nproc) >make.log 2>&1 || { grep -A12 'error:' make.log | head -80; exit 1; }
+          done
+      - name: Measure
+        run: sh .github/qos/perf.sh $(realpath ../base) $(realpath ../new) 21
+  freebsd:
+    if: ${{ contains(github.event.head_commit.message, '[bsd') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(contains(github.event.head_commit.message, '[bsd-all]') && '[1, 2, 3, 4]' || '[0]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 40
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          sync: rsync
+          copyback: false
+          mem: 12288
+          cpu: 4
+          run: SHARD=${{ matrix.shard }} sh .github/qos/freebsd.sh
