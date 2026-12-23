@@ -59,6 +59,7 @@ dist_man_MANS = \
 	%D%/man8/zfs-set.8 \
 	%D%/man8/zfs-share.8 \
 	%D%/man8/zfs-snapshot.8 \
+	%D%/man8/zfs-syncrepl.8 \
 	%D%/man8/zfs-unallow.8 \
 	%D%/man8/zfs-unload-key.8 \
 	%D%/man8/zfs-unmount.8 \

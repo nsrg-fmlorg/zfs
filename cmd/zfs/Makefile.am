@@ -8,6 +8,8 @@ zfs_SOURCES = \
 	%D%/zfs_main.c \
 	%D%/zfs_project.c \
 	%D%/zfs_projectutil.h \
+	%D%/zfs_syncrepl.c \
+	%D%/zfs_syncreplutil.h \
 	%D%/zfs_util.h
 
 zfs_LDADD = \

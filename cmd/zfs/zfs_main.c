@@ -71,6 +71,7 @@
 #include "zfs_util.h"
 #include "zfs_comutil.h"
 #include "zfs_projectutil.h"
+#include "zfs_syncreplutil.h"
 
 libzfs_handle_t *g_zfs;
 
@@ -111,6 +112,7 @@ static int zfs_do_project(int argc, char **argv);
 static int zfs_do_version(int argc, char **argv);
 static int zfs_do_redact(int argc, char **argv);
 static int zfs_do_rewrite(int argc, char **argv);
+static int zfs_do_syncrepl(int argc, char **argv);
 static int zfs_do_wait(int argc, char **argv);
 
 #ifdef __FreeBSD__
@@ -166,6 +168,7 @@ typedef enum {
 	HELP_VERSION,
 	HELP_REDACT,
 	HELP_REWRITE,
+	HELP_SYNCREPL,
 	HELP_JAIL,
 	HELP_UNJAIL,
 	HELP_WAIT,
@@ -237,6 +240,7 @@ static zfs_command_t command_table[] = {
 	{ NULL },
 	{ "program",	zfs_do_channel_program,	HELP_CHANNEL_PROGRAM	},
 	{ "rewrite",	zfs_do_rewrite,		HELP_REWRITE		},
+	{ "syncrepl",	zfs_do_syncrepl,	HELP_SYNCREPL		},
 	{ "wait",	zfs_do_wait,		HELP_WAIT		},
 
 #ifdef __FreeBSD__
@@ -411,6 +415,13 @@ get_usage(zfs_help_t idx)
 	case HELP_REDACT:
 		return ("\tredact <snapshot> <bookmark> "
 		    "<redaction_snapshot> ...\n");
+	case HELP_SYNCREPL:
+		return ("\tsyncrepl enable [-p wait|continue] <volume>\n"
+		    "\tsyncrepl connect [-t seconds] -e <command> <volume>\n"
+		    "\tsyncrepl serve <volume>\n"
+		    "\tsyncrepl status <volume>\n"
+		    "\tsyncrepl <demote|promote|alone|disable> [-f] "
+		    "<volume>\n");
 	case HELP_REWRITE:
 		return ("\trewrite [-CPSWrvx] [-o <offset>] "
 		    "[-l <length>] <directory|file ...>\n");
@@ -9208,6 +9219,16 @@ zfs_rewrite_path(const char *path, boolean_t verbose, boolean_t recurse,
 		ret = zfs_rewrite_dir(path, verbose, xdev, st.st_dev, args,
 		    dirs);
 	}
+	return (ret);
+}
+
+static int
+zfs_do_syncrepl(int argc, char **argv)
+{
+	int ret = zfs_syncrepl_main(argc, argv);
+
+	if (ret == 2)
+		usage(B_FALSE);
 	return (ret);
 }
 

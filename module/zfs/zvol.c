@@ -86,6 +86,7 @@
 #include <sys/zap.h>
 #include <sys/zfeature.h>
 #include <sys/zil_impl.h>
+#include <sys/zfs_syncrepl.h>
 #include <sys/dmu_tx.h>
 #include <sys/zio.h>
 #include <sys/zfs_rlock.h>
@@ -382,7 +383,8 @@ zvol_set_volsize(const char *name, uint64_t volsize)
 	}
 
 	if ((error = dmu_object_info(os, ZVOL_OBJ, doi)) ||
-	    (error = zvol_check_volsize(volsize, doi->doi_data_block_size)))
+	    (error = zvol_check_volsize(volsize, doi->doi_data_block_size)) ||
+	    (error = zfs_syncrepl_check_resize(os)))
 		goto out;
 
 	error = zvol_update_volsize(volsize, os);
@@ -446,6 +448,20 @@ zvol_find_by_name_live(const char *name)
 }
 
 /*
+ * Wait until every write and free that is going on now is done.
+ */
+void
+zvol_wait_ranges(const char *name)
+{
+	zvol_state_t *zv = zvol_find_by_name_live(name);
+	if (zv == NULL)
+		return;
+	zfs_rangelock_exit(zfs_rangelock_enter(&zv->zv_rangelock, 0,
+	    UINT64_MAX, RL_WRITER));
+	mutex_exit(&zv->zv_state_lock);
+}
+
+/*
  * Update volthreading.
  */
 int
@@ -468,7 +484,7 @@ zvol_set_ro(const char *name, boolean_t value)
 	zvol_state_t *zv = zvol_find_by_name_live(name);
 	if (zv == NULL)
 		return (-1);
-	if (value) {
+	if (value || (zv->zv_flags & ZVOL_SECONDARY)) {
 		zvol_os_set_disk_ro(zv, 1);
 		zv->zv_flags |= ZVOL_RDONLY;
 	} else {
@@ -1101,7 +1117,6 @@ zvol_get_data(void *arg, uint64_t arg2, lr_write_t *lr, char *buf,
 	zgd_t *zgd;
 	int error;
 
-	ASSERT3P(lwb, !=, NULL);
 	ASSERT3U(size, !=, 0);
 
 	zgd = kmem_zalloc(sizeof (zgd_t), KM_SLEEP);
@@ -1120,6 +1135,7 @@ zvol_get_data(void *arg, uint64_t arg2, lr_write_t *lr, char *buf,
 		error = dmu_read_by_dnode(zv->zv_dn, offset, size, buf,
 		    DMU_READ_NO_PREFETCH | DMU_KEEP_CACHING);
 	} else { /* indirect write */
+		ASSERT3P(lwb, !=, NULL);
 		ASSERT3P(zio, !=, NULL);
 		/*
 		 * Have to lock the whole block to ensure when it's written out
@@ -1188,6 +1204,7 @@ zvol_setup_zv(zvol_state_t *zv)
 	uint64_t volsize;
 	int error;
 	uint64_t ro;
+	boolean_t secondary;
 	objset_t *os = zv->zv_objset;
 	dsl_pool_t *dp = dmu_objset_pool(os);
 
@@ -1213,6 +1230,10 @@ zvol_setup_zv(zvol_state_t *zv)
 	if (error)
 		return (error);
 
+	error = zfs_syncrepl_open(os, &secondary);
+	if (error)
+		return (error);
+
 	error = zap_lookup(os, ZVOL_ZAP_OBJ, "size", 8, 1, &volsize);
 	if (error)
 		return (error);
@@ -1224,7 +1245,11 @@ zvol_setup_zv(zvol_state_t *zv)
 	zvol_os_set_capacity(zv, volsize >> 9);
 	zv->zv_volsize = volsize;
 
-	if (ro || dmu_objset_is_snapshot(os) ||
+	if (secondary)
+		zv->zv_flags |= ZVOL_SECONDARY;
+	else
+		zv->zv_flags &= ~ZVOL_SECONDARY;
+	if (ro || secondary || dmu_objset_is_snapshot(os) ||
 	    !spa_writeable(dmu_objset_spa(os))) {
 		zvol_os_set_disk_ro(zv, 1);
 		zv->zv_flags |= ZVOL_RDONLY;

@@ -448,6 +448,7 @@ ZFS_OBJS := \
 	zfs_replay.o \
 	zfs_rlock.o \
 	zfs_sa.o \
+	zfs_syncrepl.o \
 	zfs_vnops.o \
 	zfs_znode.o \
 	zil.o \

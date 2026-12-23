@@ -381,6 +381,7 @@ SRCS+=	abd.c \
 	zfs_replay.c \
 	zfs_rlock.c \
 	zfs_sa.c \
+	zfs_syncrepl.c \
 	zfs_vnops.c \
 	zfs_znode.c \
 	zil.c \

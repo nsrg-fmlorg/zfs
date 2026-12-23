@@ -143,6 +143,7 @@ COMMON_H = \
 	sys/zfs_vnops.h \
 	sys/zfs_znode.h \
 	sys/zil.h \
+	sys/zfs_syncrepl.h \
 	sys/zil_impl.h \
 	sys/zinject.h \
 	sys/zio.h \

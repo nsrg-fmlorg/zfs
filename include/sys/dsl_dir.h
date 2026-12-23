@@ -44,6 +44,7 @@ struct zthr;
 #define	DD_FIELD_CRYPTO_KEY_OBJ		"com.datto:crypto_key_obj"
 #define	DD_FIELD_LIVELIST		"com.delphix:livelist"
 #define	DD_FIELD_SNAPSHOTS_CHANGED	"com.ixsystems:snapshots_changed"
+#define	DD_FIELD_SYNCREPL		"org.openzfs:syncrepl"
 
 typedef enum dd_used {
 	DD_USED_HEAD,

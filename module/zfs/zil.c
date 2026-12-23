@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/zil.h>
 #include <sys/zil_impl.h>
+#include <sys/zfs_syncrepl.h>
 #include <sys/dsl_dataset.h>
 #include <sys/vdev_impl.h>
 #include <sys/dmu_tx.h>
@@ -141,7 +142,6 @@ static kmem_cache_t *zil_lwb_cache;
 static kmem_cache_t *zil_zcw_cache;
 
 static int zil_lwb_commit(zilog_t *zilog, lwb_t *lwb, itx_t *itx);
-static itx_t *zil_itx_clone(itx_t *oitx);
 static uint64_t zil_max_waste_space(zilog_t *zilog);
 
 static int
@@ -2657,7 +2657,7 @@ zil_itx_create(uint64_t txtype, size_t olrsize)
 	return (itx);
 }
 
-static itx_t *
+itx_t *
 zil_itx_clone(itx_t *oitx)
 {
 	ASSERT3U(oitx->itx_size, >=, sizeof (itx_t));
@@ -2820,6 +2820,9 @@ zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 	else
 		txg = dmu_tx_get_txg(tx);
 
+	itx->itx_lr.lrc_txg = dmu_tx_get_txg(tx);
+	zil_repl_assign(zilog, itx, itx->itx_lr.lrc_txg);
+
 	itxg = &zilog->zl_itxg[txg & TXG_MASK];
 	mutex_enter(&itxg->itxg_lock);
 	itxs = itxg->itxg_itxs;
@@ -2865,8 +2868,6 @@ zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 		}
 		list_insert_tail(&ian->ia_list, itx);
 	}
-
-	itx->itx_lr.lrc_txg = dmu_tx_get_txg(tx);
 
 	/*
 	 * We don't want to dirty the ZIL using ZILTEST_TXG, because
@@ -4067,6 +4068,8 @@ zil_crash(zilog_t *zilog)
  *      which they were created.
  */
 static int zil_commit_impl(zilog_t *zilog, uint64_t foid);
+static int zil_commit_local(zilog_t *zilog, uint64_t foid,
+    zil_commit_flag_t flags);
 
 int
 zil_commit(zilog_t *zilog, uint64_t foid)
@@ -4074,8 +4077,23 @@ zil_commit(zilog_t *zilog, uint64_t foid)
 	return (zil_commit_flags(zilog, foid, ZIL_COMMIT_FAILMODE));
 }
 
+/*
+ * Commit to the local pool, and to the peer of a replicated volume.  The two
+ * go on at the same time: the peer is sent the records as they are assigned.
+ */
 int
 zil_commit_flags(zilog_t *zilog, uint64_t foid, zil_commit_flag_t flags)
+{
+	uint64_t seq = zil_repl_commit_start(zilog);
+	int err = zil_commit_local(zilog, foid, flags);
+
+	if (err == 0 && seq != 0)
+		err = zil_repl_commit_wait(zilog, seq);
+	return (err);
+}
+
+static int
+zil_commit_local(zilog_t *zilog, uint64_t foid, zil_commit_flag_t flags)
 {
 	/*
 	 * We should never attempt to call zil_commit on a snapshot for
@@ -4446,6 +4464,7 @@ zil_alloc(objset_t *os, zil_header_t *zh_phys)
 
 	cv_init(&zilog->zl_cv_suspend, NULL, CV_DEFAULT, NULL);
 	cv_init(&zilog->zl_lwb_io_cv, NULL, CV_DEFAULT, NULL);
+	zil_repl_init(zilog);
 
 	for (int i = 0; i < ZIL_BURSTS; i++) {
 		zilog->zl_prev_opt[i] = zilog->zl_max_block_size -
@@ -4494,6 +4513,7 @@ zil_free(zilog_t *zilog)
 
 	cv_destroy(&zilog->zl_cv_suspend);
 	cv_destroy(&zilog->zl_lwb_io_cv);
+	zil_repl_fini(zilog);
 
 	kmem_free(zilog, sizeof (zilog_t));
 }
@@ -4526,7 +4546,8 @@ zil_close(zilog_t *zilog)
 	uint64_t txg;
 
 	if (!dmu_objset_is_snapshot(zilog->zl_os)) {
-		if (zil_commit_flags(zilog, 0, ZIL_COMMIT_NOW) != 0)
+		/* A close promises nothing, so don't wait for a peer. */
+		if (zil_commit_local(zilog, 0, ZIL_COMMIT_NOW) != 0)
 			txg_wait_synced(zilog->zl_dmu_pool, 0);
 	} else {
 		ASSERT(list_is_empty(&zilog->zl_lwb_list));
@@ -4566,7 +4587,7 @@ zil_close(zilog_t *zilog)
 	if (txg < spa_freeze_txg(zilog->zl_spa))
 		VERIFY(!zilog_is_dirty(zilog));
 
-	zilog->zl_get_data = NULL;
+	zil_repl_close(zilog);
 
 	/*
 	 * We should have only one lwb left on the list; remove it now.
@@ -5241,7 +5262,8 @@ zil_replay(objset_t *os, void *arg,
 boolean_t
 zil_replaying(zilog_t *zilog, dmu_tx_t *tx)
 {
-	if (zilog->zl_sync == ZFS_SYNC_DISABLED)
+	/* A replicated volume needs the records whatever sync is set to. */
+	if (zilog->zl_sync == ZFS_SYNC_DISABLED && !zilog->zl_repl.zr_active)
 		return (B_TRUE);
 
 	if (zilog->zl_replay) {

@@ -26,6 +26,7 @@
 #include <sys/dmu_tx.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_dir.h>
+#include <sys/zfs_syncrepl.h>
 #include <sys/dmu_traverse.h>
 #include <sys/dsl_scan.h>
 #include <sys/dmu_objset.h>
@@ -879,6 +880,10 @@ dsl_destroy_head_check_impl(dsl_dataset_t *ds, int expected_holds)
 
 	if (zfs_refcount_count(&ds->ds_longholds) != expected_holds)
 		return (SET_ERROR(EBUSY));
+
+	error = dsl_syncrepl_check_modify(ds->ds_dir);
+	if (error != 0)
+		return (error);
 
 	ASSERT0(ds->ds_dir->dd_activity_waiters);
 

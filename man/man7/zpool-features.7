@@ -1058,6 +1058,17 @@ once it is
 and never returns back to being
 .Sy enabled .
 .
+.feature org.openzfs syncrepl yes extensible_dataset
+This feature enables the synchronous replication of volumes to another pool.
+See
+.Xr zfs-syncrepl 8 .
+.Pp
+This feature becomes
+.Sy active
+when a volume becomes a primary or a secondary, and returns to being
+.Sy enabled
+when replication has been disabled for all volumes.
+.
 .feature org.zfsonlinux userobj_accounting yes extensible_dataset
 This feature allows administrators to account the object usage information
 by user and group.

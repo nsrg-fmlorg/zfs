@@ -1,0 +1,179 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" http://www.illumos.org/license/CDDL.
+.\"
+.\" Copyright (c) 2026 Showta Ishizaki <zakinko@snowrabbit.org>
+.\"
+.Dd December 24, 2026
+.Dt ZFS-SYNCREPL 8
+.Os
+.
+.Sh NAME
+.Nm zfs-syncrepl
+.Nd replicate a volume synchronously to another pool
+.Sh SYNOPSIS
+.Nm zfs
+.Cm syncrepl enable
+.Op Fl p Sy wait Ns | Ns Sy continue
+.Ar volume
+.Nm zfs
+.Cm syncrepl connect
+.Op Fl t Ar seconds
+.Fl e Ar command
+.Ar volume
+.Nm zfs
+.Cm syncrepl serve
+.Ar volume
+.Nm zfs
+.Cm syncrepl status
+.Ar volume
+.Nm zfs
+.Cm syncrepl demote Ns | Ns Cm promote Ns | Ns Cm alone Ns | Ns Cm disable
+.Op Fl f
+.Ar volume
+.
+.Sh DESCRIPTION
+A write to a
+.Em primary
+volume that has to be durable completes only once it is durable in its
+.Em secondary
+as well, a volume in another pool that is normally on another host.
+Other writes are sent as they are made, and don't wait.
+The secondary cannot be written to.
+.Pp
+Volumes that are encrypted, and file systems, cannot be replicated.
+Snapshots are not replicated, and those that were taken on a secondary may be
+destroyed when it is brought in sync.
+With
+.Sy sync Ns = Ns Sy disabled ,
+nothing waits for the secondary.
+.Bl -tag -width Ds
+.It Xo
+.Nm zfs
+.Cm syncrepl enable
+.Op Fl p Sy wait Ns | Ns Sy continue
+.Ar volume
+.Xc
+Make
+.Ar volume
+a primary.
+The policy says what happens to sync writes while the secondary is not
+connected.
+With
+.Sy wait ,
+the default, they block until it is back, also after a reboot of the primary.
+With
+.Sy continue
+they complete without it.
+Writes don't block before the two sides have been connected for the first time.
+.It Xo
+.Nm zfs
+.Cm syncrepl connect
+.Op Fl t Ar seconds
+.Fl e Ar command
+.Ar volume
+.Xc
+Bring the secondary in sync and keep it there, for as long as the connection
+lasts.
+.Ar command
+has to run
+.Nm zfs Cm syncrepl serve
+for the secondary, with its standard input and output connected to this
+command.
+The secondary is created if it does not exist.
+It is an error if it has not answered for
+.Ar seconds ,
+15 by default.
+Exits with 0 if the volume was demoted, or is to go on alone, and otherwise
+with 1, in which case the command should be run again.
+.It Xo
+.Nm zfs
+.Cm syncrepl serve
+.Ar volume
+.Xc
+Be the secondary for the
+.Cm connect
+at the other end of the standard input and output.
+.It Xo
+.Nm zfs
+.Cm syncrepl status
+.Ar volume
+.Xc
+Show the role, policy and state.
+A primary is
+.Sy insync ,
+.Sy syncing ,
+.Sy blocked
+because of a missing secondary, or
+.Sy alone .
+A secondary is
+.Sy promotable
+if it is certain to have every completed sync write.
+.It Xo
+.Nm zfs
+.Cm syncrepl demote
+.Op Fl f
+.Ar volume
+.Xc
+Make a primary that is in sync, and not in use, a secondary, and allow the
+other side to be promoted.
+With
+.Fl f ,
+a primary that is not connected is demoted, and what was written to it since
+the two sides parted is thrown away when the other side connects to it.
+.It Xo
+.Nm zfs
+.Cm syncrepl promote
+.Op Fl f
+.Ar volume
+.Xc
+Make a secondary that is not connected a primary.
+Without
+.Fl f
+this only works for one that is
+.Sy promotable .
+.It Xo
+.Nm zfs
+.Cm syncrepl alone
+.Op Fl f
+.Ar volume
+.Xc
+Let the sync writes of a primary complete without the secondary.
+If it is not connected this needs
+.Fl f :
+the secondary still says that it is
+.Sy promotable
+then, and must not be promoted.
+.It Xo
+.Nm zfs
+.Cm syncrepl disable
+.Op Fl f
+.Ar volume
+.Xc
+Make
+.Ar volume
+an ordinary volume.
+A volume cannot be destroyed or rolled back before that.
+.El
+.
+.Sh EXAMPLES
+.Ss Example 1 : No Replicating a volume, and changing sides
+.Bd -literal -compact -offset Ds
+.No host1# Nm zfs Cm syncrepl enable Ar tank/vol
+.No host1# Nm zfs Cm syncrepl connect Fl e Qq Nm ssh Ar host2 Nm zfs Cm syncrepl serve Ar tank/vol Ar tank/vol No &
+.No host1# Nm zfs Cm syncrepl demote Ar tank/vol
+.No host2# Nm zfs Cm syncrepl promote Ar tank/vol
+.No host2# Nm zfs Cm syncrepl connect Fl e Qq Nm ssh Ar host1 Nm zfs Cm syncrepl serve Ar tank/vol Ar tank/vol No &
+.Ed
+.
+.Sh SEE ALSO
+.Xr zfsprops 7 ,
+.Xr zpool-features 7 ,
+.Xr zfs-send 8

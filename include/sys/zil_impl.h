@@ -182,6 +182,35 @@ typedef struct zil_vdev_node {
 #define	ZIL_BURSTS 8
 
 /*
+ * What a volume that is replicated synchronously has yet to get to its peer.
+ * See the comment at the top of zfs_syncrepl.c.
+ */
+typedef struct zil_repl {
+	boolean_t	zr_active;	/* attached or wait; see assign */
+	kmutex_t	zr_lock;	/* protects all below but data_lock */
+	kcondvar_t	zr_cv;		/* something to send, or an error */
+	kcondvar_t	zr_ack_cv;	/* the peer acknowledged something */
+	list_t		zr_queue;	/* itxs in the order of assignment */
+	uint64_t	zr_bytes;	/* memory they use */
+	uint64_t	zr_seq;		/* last number that was given out */
+	uint64_t	zr_acked;	/* all up to here are at the peer */
+	uint64_t	zr_mark;	/* acks count from here on */
+	uint64_t	zr_snap_txg;	/* the peer has this txg */
+	uint64_t	zr_flushes;	/* flushes and marks that were sent */
+	uint64_t	zr_answers;	/* and how many were answered */
+	hrtime_t	zr_ack_time;	/* when the peer last said something */
+	void		*zr_private;	/* zl_get_data's arg, or NULL */
+	int		zr_error;	/* the connection is of no use */
+	boolean_t	zr_attached;	/* a connection exists */
+	boolean_t	zr_started;	/* the queue is being sent */
+	boolean_t	zr_insync;	/* the first mark was acknowledged */
+	boolean_t	zr_armed;	/* SYNCREPL_FLAG_ARMED */
+	boolean_t	zr_wait;	/* zil_commit() waits for the peer */
+	boolean_t	zr_giving_up;	/* zil_commit() fails instead */
+	kmutex_t	zr_data_lock;	/* zl_get_data may be called */
+} zil_repl_t;
+
+/*
  * Stable storage intent log management structure.  One per dataset.
  */
 struct zilog {
@@ -251,6 +280,9 @@ struct zilog {
 
 	/* Pointer for per dataset zil sums */
 	zil_sums_t *zl_sums;
+
+	/* Synchronous replication to another pool */
+	zil_repl_t	zl_repl;
 };
 
 typedef struct zil_bp_node {

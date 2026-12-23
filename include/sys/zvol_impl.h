@@ -23,6 +23,7 @@
 #define	ZVOL_EXCL	(1<<2)	/* zvol has O_EXCL client right now */
 #define	ZVOL_REMOVING	(1<<3)	/* zvol waiting to remove minor */
 #define	ZVOL_RESUME_FAILED (1<<4) /* zvol couldn't be reopened (I/O fails) */
+#define	ZVOL_SECONDARY	(1<<5)	/* synchronous replica, not writable */
 
 /*
  * The in-core state of each volume.

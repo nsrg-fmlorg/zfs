@@ -2043,6 +2043,16 @@ lzc_get_bootenv(const char *pool, nvlist_t **outnvl)
 }
 
 /*
+ * Control the synchronous replication of a volume.  The commands and their
+ * arguments are in sys/zfs_syncrepl.h.
+ */
+int
+lzc_syncrepl(const char *volume, nvlist_t *innvl, nvlist_t **outnvl)
+{
+	return (lzc_ioctl(ZFS_IOC_SYNCREPL, volume, innvl, outnvl));
+}
+
+/*
  * Prune the specified amount from the pool's dedup table.
  */
 int

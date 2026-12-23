@@ -185,6 +185,7 @@
 #include <sys/zfs_dir.h>
 #include <sys/zfs_onexit.h>
 #include <sys/zvol.h>
+#include <sys/zfs_syncrepl.h>
 #include <sys/dsl_scan.h>
 #include <sys/fm/util.h>
 #include <sys/dsl_crypt.h>
@@ -5039,6 +5040,17 @@ static const zfs_ioc_key_t zfs_keys_fs_wait[] = {
 	{ZFS_WAIT_ACTIVITY,	DATA_TYPE_INT32,		0},
 };
 
+/* See zfs_ioc_syncrepl(). */
+static const zfs_ioc_key_t zfs_keys_syncrepl[] = {
+	{SYNCREPL_CMD,		DATA_TYPE_STRING,		0},
+	{SYNCREPL_ARG_FORCE,	DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{SYNCREPL_ARG_POLICY,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{SYNCREPL_ARG_PEER,	DATA_TYPE_UINT64_ARRAY,	ZK_OPTIONAL},
+	{SYNCREPL_ARG_FD,	DATA_TYPE_INT32,	ZK_OPTIONAL},
+	{SYNCREPL_ARG_ACKFD,	DATA_TYPE_INT32,	ZK_OPTIONAL},
+	{SYNCREPL_ARG_SNAP,	DATA_TYPE_STRING,	ZK_OPTIONAL},
+};
+
 static int
 zfs_ioc_wait_fs(const char *name, nvlist_t *innvl, nvlist_t *outnvl)
 {
@@ -8203,6 +8215,11 @@ zfs_ioctl_init(void)
 	    zfs_ioc_wait_fs, zfs_secpolicy_none, DATASET_NAME,
 	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_FALSE, B_FALSE,
 	    zfs_keys_fs_wait, ARRAY_SIZE(zfs_keys_fs_wait));
+
+	zfs_ioctl_register("syncrepl", ZFS_IOC_SYNCREPL,
+	    zfs_ioc_syncrepl, zfs_secpolicy_config, DATASET_NAME,
+	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_FALSE, B_FALSE,
+	    zfs_keys_syncrepl, ARRAY_SIZE(zfs_keys_syncrepl));
 
 	zfs_ioctl_register("set_bootenv", ZFS_IOC_SET_BOOTENV,
 	    zfs_ioc_set_bootenv, zfs_secpolicy_config, POOL_NAME,
