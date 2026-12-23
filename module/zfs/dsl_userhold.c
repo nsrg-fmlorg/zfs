@@ -16,6 +16,7 @@
  */
 
 #include <sys/zfs_context.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_userhold.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_destroy.h>
@@ -359,7 +360,7 @@ dsl_dataset_hold_obj_string(dsl_pool_t *dp, const char *dsobj, const void *tag,
 
 static int
 dsl_dataset_user_release_check_one(dsl_dataset_user_release_arg_t *ddura,
-    dsl_dataset_t *ds, nvlist_t *holds, const char *snapname)
+    dsl_dataset_t *ds, nvlist_t *holds, const char *snapname, dmu_tx_t *tx)
 {
 	uint64_t zapobj;
 	nvlist_t *holds_found;
@@ -406,6 +407,19 @@ dsl_dataset_user_release_check_one(dsl_dataset_user_release_arg_t *ddura,
 		if (error != 0) {
 			fnvlist_free(holds_found);
 			return (error);
+		}
+
+		/*
+		 * The temporary holds, which come by object number, go away by
+		 * themselves with the process that made them.
+		 */
+		if (ddura->ddura_holdfunc == dsl_dataset_hold) {
+			error = dsl_approval_check(ds, APPROVAL_OP_RELEASE,
+			    holdname, tx);
+			if (error != 0) {
+				fnvlist_free(holds_found);
+				return (error);
+			}
 		}
 
 		fnvlist_add_boolean(holds_found, holdname);
@@ -473,7 +487,7 @@ dsl_dataset_user_release_check(void *arg, dmu_tx_t *tx)
 			error = holdfunc(dp, snapname, FTAG, &ds);
 		if (error == 0) {
 			error = dsl_dataset_user_release_check_one(ddura, ds,
-			    holds, snapname);
+			    holds, snapname, tx);
 			dsl_dataset_rele(ds, FTAG);
 		}
 		if (error != 0) {
@@ -494,8 +508,8 @@ dsl_dataset_user_release_check(void *arg, dmu_tx_t *tx)
 }
 
 static void
-dsl_dataset_user_release_sync_one(dsl_dataset_t *ds, nvlist_t *holds,
-    dmu_tx_t *tx)
+dsl_dataset_user_release_sync_one(dsl_dataset_user_release_arg_t *ddura,
+    dsl_dataset_t *ds, nvlist_t *holds, dmu_tx_t *tx)
 {
 	dsl_pool_t *dp = ds->ds_dir->dd_pool;
 	objset_t *mos = dp->dp_meta_objset;
@@ -504,6 +518,10 @@ dsl_dataset_user_release_sync_one(dsl_dataset_t *ds, nvlist_t *holds,
 	    pair = nvlist_next_nvpair(holds, pair)) {
 		int error;
 		const char *holdname = nvpair_name(pair);
+
+		if (ddura->ddura_holdfunc == dsl_dataset_hold)
+			dsl_approval_consume(ds, APPROVAL_OP_RELEASE, holdname,
+			    tx);
 
 		/* Remove temporary hold if one exists. */
 		error = dsl_pool_user_release(dp, ds->ds_object, holdname, tx);
@@ -535,7 +553,7 @@ dsl_dataset_user_release_sync(void *arg, dmu_tx_t *tx)
 
 		VERIFY0(holdfunc(dp, name, FTAG, &ds));
 
-		dsl_dataset_user_release_sync_one(ds,
+		dsl_dataset_user_release_sync_one(ddura, ds,
 		    fnvpair_value_nvlist(pair), tx);
 		if (nvlist_exists(ddura->ddura_todelete, name)) {
 			ASSERT(ds->ds_userrefs == 0 &&

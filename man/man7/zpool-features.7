@@ -346,6 +346,18 @@ With device removal, it can be returned to the
 .Sy enabled
 state if all the dedicated allocation class vdevs are removed.
 .
+.feature org.openzfs approval yes
+With this feature a pool can hold the public keys of a number of approvers, and
+operations that cannot be undone are refused until enough of them have signed a
+request for exactly this operation, see
+.Xr zpool-approval 8 .
+.Pp
+This feature becomes
+.Sy active
+when the first policy is asked for, and returns to being
+.Sy enabled
+when the policy is removed and no request is left.
+.
 .feature com.delphix async_destroy yes
 Destroying a file system requires traversing all of its data in order to
 return its used space to the pool.

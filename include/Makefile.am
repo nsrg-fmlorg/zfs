@@ -51,6 +51,7 @@ COMMON_H = \
 	sys/dmu_tx.h \
 	sys/dmu_zfetch.h \
 	sys/dnode.h \
+	sys/dsl_approval.h \
 	sys/dsl_bookmark.h \
 	sys/dsl_crypt.h \
 	sys/dsl_dataset.h \

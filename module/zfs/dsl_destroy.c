@@ -18,6 +18,7 @@
  */
 
 #include <sys/zfs_context.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_userhold.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_synctask.h>
@@ -113,6 +114,9 @@ dsl_destroy_snapshot_check(void *arg, dmu_tx_t *tx)
 
 	if (error == 0) {
 		error = dsl_destroy_snapshot_check_impl(ds, defer);
+		if (error == 0)
+			error = dsl_approval_check(ds, APPROVAL_OP_DESTROY,
+			    NULL, tx);
 		dsl_dataset_rele(ds, FTAG);
 	}
 
@@ -592,6 +596,7 @@ dsl_destroy_snapshot_sync(void *arg, dmu_tx_t *tx)
 	if (error == ENOENT)
 		return;
 	ASSERT0(error);
+	dsl_approval_consume(ds, APPROVAL_OP_DESTROY, NULL, tx);
 	dsl_destroy_snapshot_sync_impl(ds, defer, tx);
 	zvol_remove_minors(dp->dp_spa, dsname, B_TRUE);
 	dsl_dataset_rele(ds, FTAG);
@@ -926,6 +931,14 @@ dsl_destroy_head_check(void *arg, dmu_tx_t *tx)
 		return (error);
 
 	error = dsl_destroy_head_check_impl(ds, 0);
+	/*
+	 * What the caller has only just created is nobody's data yet.  Go by
+	 * the txg for it, the name may be that of something else by now.
+	 */
+	if (error == 0 && (ddha->ddha_undo_txg == 0 ||
+	    dsl_dataset_phys(ds)->ds_creation_txg <= ddha->ddha_undo_txg)) {
+		error = dsl_approval_check(ds, APPROVAL_OP_DESTROY, NULL, tx);
+	}
 	dsl_dataset_rele(ds, FTAG);
 	return (error);
 }
@@ -1301,6 +1314,7 @@ dsl_destroy_head_sync(void *arg, dmu_tx_t *tx)
 	dsl_dataset_t *ds;
 
 	VERIFY0(dsl_dataset_hold(dp, ddha->ddha_name, FTAG, &ds));
+	dsl_approval_consume(ds, APPROVAL_OP_DESTROY, NULL, tx);
 	dsl_destroy_head_sync_impl(ds, tx);
 	zvol_remove_minors(dp->dp_spa, ddha->ddha_name, B_TRUE);
 	dsl_dataset_rele(ds, FTAG);
@@ -1314,6 +1328,7 @@ dsl_destroy_head_begin_sync(void *arg, dmu_tx_t *tx)
 	dsl_dataset_t *ds;
 
 	VERIFY0(dsl_dataset_hold(dp, ddha->ddha_name, FTAG, &ds));
+	dsl_approval_consume(ds, APPROVAL_OP_DESTROY, NULL, tx);
 
 	/* Mark it as inconsistent on-disk, in case we crash */
 	dmu_buf_will_dirty(ds->ds_dbuf, tx);
@@ -1323,8 +1338,8 @@ dsl_destroy_head_begin_sync(void *arg, dmu_tx_t *tx)
 	dsl_dataset_rele(ds, FTAG);
 }
 
-int
-dsl_destroy_head(const char *name)
+static int
+dsl_destroy_head_impl(const char *name, uint64_t undo_txg)
 {
 	dsl_destroy_head_arg_t ddha;
 	int error;
@@ -1342,6 +1357,7 @@ dsl_destroy_head(const char *name)
 	spa_close(spa, FTAG);
 
 	ddha.ddha_name = name;
+	ddha.ddha_undo_txg = undo_txg;
 
 	if (!isenabled) {
 		objset_t *os;
@@ -1376,6 +1392,22 @@ dsl_destroy_head(const char *name)
 
 	return (dsl_sync_task(name, dsl_destroy_head_check,
 	    dsl_destroy_head_sync, &ddha, 0, ZFS_SPACE_CHECK_DESTROY));
+}
+
+int
+dsl_destroy_head(const char *name)
+{
+	return (dsl_destroy_head_impl(name, 0));
+}
+
+/*
+ * Take back the creation of a dataset that could not be finished.  This needs
+ * no approval if the dataset was created after the given txg.
+ */
+int
+dsl_destroy_head_undo(const char *name, uint64_t txg)
+{
+	return (dsl_destroy_head_impl(name, txg));
 }
 
 /*

@@ -36,6 +36,7 @@
 #include <sys/zfs_context.h>
 #include <sys/dmu_objset.h>
 #include <sys/dmu_traverse.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
@@ -5717,10 +5718,19 @@ dmu_recv_end_check(void *arg, dmu_tx_t *tx)
 					error = dsl_destroy_snapshot_check_impl(
 					    snap, B_FALSE);
 				}
+				if (error == 0) {
+					error = dsl_approval_check(snap,
+					    APPROVAL_OP_DESTROY, NULL, tx);
+				}
 				obj = dsl_dataset_phys(snap)->ds_prev_snap_obj;
 				dsl_dataset_rele(snap, FTAG);
 				if (error != 0)
 					break;
+			}
+			/* What was written after that is lost as well. */
+			if (error == 0) {
+				error = dsl_approval_check_rollback(
+				    origin_head, drc->drc_ds->ds_prev, tx);
 			}
 			if (error != 0) {
 				dsl_dataset_rele(origin_head, FTAG);
@@ -5786,6 +5796,8 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 			 */
 			uint64_t obj;
 
+			dsl_approval_consume_rollback(origin_head,
+			    drc->drc_ds->ds_prev, tx);
 			obj = dsl_dataset_phys(origin_head)->ds_prev_snap_obj;
 			while (obj !=
 			    dsl_dataset_phys(drc->drc_ds)->ds_prev_snap_obj) {
@@ -5794,6 +5806,8 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 				    &snap));
 				ASSERT3P(snap->ds_dir, ==, origin_head->ds_dir);
 				obj = dsl_dataset_phys(snap)->ds_prev_snap_obj;
+				dsl_approval_consume(snap, APPROVAL_OP_DESTROY,
+				    NULL, tx);
 				dsl_destroy_snapshot_sync_impl(snap,
 				    B_FALSE, tx);
 				dsl_dataset_rele(snap, FTAG);

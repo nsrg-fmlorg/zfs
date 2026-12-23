@@ -974,6 +974,40 @@ test_zpool_get(const char *pool)
 }
 
 static void
+test_approval(const char *pool)
+{
+	const uint8_t key[32] = { 0 }, sig[64] = { 0 };
+	nvlist_t *required = fnvlist_alloc();
+	nvlist_t *optional = fnvlist_alloc();
+	nvlist_t *empty = fnvlist_alloc();
+
+	/* There is neither a policy nor a request. */
+	fnvlist_add_uint64(required, ZFS_APPROVAL_TTL, 3600);
+	fnvlist_add_nvlist(optional, ZFS_APPROVAL_POLICY, empty);
+	IOC_INPUT_TEST(ZFS_IOC_APPROVAL_REQUEST, pool, required, optional,
+	    ESRCH);
+
+	nvlist_free(required);
+	required = fnvlist_alloc();
+	fnvlist_add_uint64(required, ZFS_APPROVAL_ID, 1);
+	IOC_INPUT_TEST(ZFS_IOC_APPROVAL_CANCEL, pool, required, NULL, ENOENT);
+
+	fnvlist_add_uint8_array(required, ZFS_APPROVAL_KEY, key, sizeof (key));
+	fnvlist_add_uint8_array(required, ZFS_APPROVAL_SIGNATURE, sig,
+	    sizeof (sig));
+	IOC_INPUT_TEST(ZFS_IOC_APPROVAL_APPROVE, pool, required, NULL, ENOENT);
+
+	nvlist_free(optional);
+	optional = fnvlist_alloc();
+	fnvlist_add_uint64(optional, ZFS_APPROVAL_ID, 1);
+	IOC_INPUT_TEST(ZFS_IOC_APPROVAL_GET, pool, NULL, optional, 0);
+
+	nvlist_free(empty);
+	nvlist_free(optional);
+	nvlist_free(required);
+}
+
+static void
 zfs_ioc_input_tests(const char *pool)
 {
 	char filepath[] = "/tmp/ioc_test_file_XXXXXX";
@@ -1068,6 +1102,9 @@ zfs_ioc_input_tests(const char *pool)
 	test_scrub(pool);
 
 	test_zpool_get(pool);
+
+	test_approval(pool);
+
 	/*
 	 * cleanup
 	 */

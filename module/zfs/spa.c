@@ -70,6 +70,7 @@
 #include <sys/dmu_traverse.h>
 #include <sys/dmu_objset.h>
 #include <sys/unique.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
@@ -6056,6 +6057,23 @@ spa_ld_checkpoint_rewind(spa_t *spa)
 		return (error);
 	}
 
+	/*
+	 * This is the last time that the present state is looked at.  There is
+	 * no need to use the approval up, it does not exist in the old state
+	 * unless it is older than the checkpoint.
+	 */
+	if (spa_writeable(spa)) {
+		dsl_pool_config_enter(spa->spa_dsl_pool, FTAG);
+		error = dsl_approval_check_pool(spa, spa->spa_meta_objset,
+		    APPROVAL_OP_REWIND_CHECKPOINT);
+		dsl_pool_config_exit(spa->spa_dsl_pool, FTAG);
+		if (error != 0) {
+			spa_load_failed(spa, "rewinding to the checkpoint "
+			    "needs an approval [error=%d]", error);
+			return (error);
+		}
+	}
+
 	ASSERT3U(checkpoint.ub_txg, <, spa->spa_uberblock.ub_txg);
 	ASSERT3U(checkpoint.ub_txg, ==, checkpoint.ub_checkpoint_txg);
 
@@ -8038,6 +8056,19 @@ spa_export_common(const char *pool, int new_state, nvlist_t **oldconfig,
 	 */
 	spa_open_ref(spa, FTAG);
 	spa_namespace_exit(FTAG);
+
+	/* Ask before anything is torn down. */
+	if (new_state == POOL_STATE_DESTROYED && spa->spa_sync_on) {
+		error = dsl_approval_pool_destroy_check(spa);
+		if (error != 0) {
+			spa_namespace_enter(FTAG);
+			spa_close(spa, FTAG);
+			spa->spa_is_exporting = B_FALSE;
+			spa_namespace_broadcast();
+			spa_namespace_exit(FTAG);
+			return (error);
+		}
+	}
 #ifdef ZFS_DEBUG
 	spa_condense_debug_cancel(spa);
 #endif
@@ -8112,6 +8143,19 @@ spa_export_common(const char *pool, int new_state, nvlist_t **oldconfig,
 			error = SET_ERROR(EXDEV);
 			spa_namespace_enter(FTAG);
 			goto fail;
+		}
+
+		/*
+		 * From here on the pool will be destroyed, so this is the time
+		 * to use the approval up.  A destroyed pool can be imported
+		 * again, and must not come back with it.
+		 */
+		if (new_state == POOL_STATE_DESTROYED) {
+			error = dsl_approval_pool_destroy_consume(spa);
+			if (error != 0) {
+				spa_namespace_enter(FTAG);
+				goto fail;
+			}
 		}
 
 		/*

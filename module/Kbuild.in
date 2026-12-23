@@ -363,6 +363,7 @@ ZFS_OBJS := \
 	dmu_zfetch.o \
 	dnode.o \
 	dnode_sync.o \
+	dsl_approval.o \
 	dsl_bookmark.o \
 	dsl_crypt.o \
 	dsl_dataset.o \

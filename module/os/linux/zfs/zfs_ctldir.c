@@ -1063,6 +1063,9 @@ out:
 		 */
 		zfsctl_snapshot_unmount(snapname);
 		error = dsl_destroy_snapshot(snapname, B_FALSE);
+		/* This goes to rmdir(2), which has no such error. */
+		if (error == ZFS_ERR_APPROVAL_REQUIRED)
+			error = SET_ERROR(EPERM);
 	}
 
 	kmem_free(snapname, ZFS_MAX_DATASET_NAME_LEN);

@@ -1798,6 +1798,10 @@ zfs_crypto_rewrap(zfs_handle_t *zhp, nvlist_t *raw_props, boolean_t inheritkey)
 			    "root's wrapping key.",
 			    zhp->zfs_name);
 			break;
+		case ZFS_ERR_APPROVAL_REQUIRED:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "This needs an approval, see zpool-approval(8).");
+			break;
 		}
 		zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, errbuf);
 	}

@@ -2089,3 +2089,125 @@ lzc_wait_inject(uint64_t *state, hrtime_t timeout)
 
 	return (error);
 }
+
+/*
+ * Ask for the approval of operations that the approvers of the pool have to
+ * agree to, or for a policy that says who they are.  Exactly one of "items" and
+ * "policy" is given, the other is NULL.
+ *
+ * "items" holds an nvlist for each operation, with the strings "op", "name" and
+ * for op "release" also "arg", the tag of the hold.
+ *
+ * "policy" holds "threshold" and "max_ttl" (uint64) and "keys" (uint8 array),
+ * the Ed25519 public keys one after the other.  An empty one stands for no
+ * policy any more.
+ *
+ * The request is good for "ttl" seconds.  Its number is returned in "idp".
+ */
+int
+lzc_approval_request(const char *pool, nvlist_t *items, nvlist_t *policy,
+    uint64_t ttl, uint64_t *idp)
+{
+	nvlist_t *result = NULL;
+	nvlist_t *args = fnvlist_alloc();
+	int error;
+
+	if (items != NULL)
+		fnvlist_add_nvlist(args, ZFS_APPROVAL_ITEMS, items);
+	if (policy != NULL)
+		fnvlist_add_nvlist(args, ZFS_APPROVAL_POLICY, policy);
+	fnvlist_add_uint64(args, ZFS_APPROVAL_TTL, ttl);
+
+	error = lzc_ioctl(ZFS_IOC_APPROVAL_REQUEST, pool, args, &result);
+	if (error == 0)
+		*idp = fnvlist_lookup_uint64(result, ZFS_APPROVAL_ID);
+
+	fnvlist_free(args);
+	fnvlist_free(result);
+	return (error);
+}
+
+/*
+ * Hand in the signature of an approver.  It has to be the one of ssh-keygen -Y
+ * sign with the namespace "zfs-approval" and hash "sha512", made of the
+ * "message" that lzc_approval_get() returns for this request.
+ */
+int
+lzc_approval_approve(const char *pool, uint64_t id, const uint8_t key[32],
+    const uint8_t sig[64], boolean_t *readyp)
+{
+	nvlist_t *result = NULL;
+	nvlist_t *args = fnvlist_alloc();
+	int error;
+
+	fnvlist_add_uint64(args, ZFS_APPROVAL_ID, id);
+	fnvlist_add_uint8_array(args, ZFS_APPROVAL_KEY, key, 32);
+	fnvlist_add_uint8_array(args, ZFS_APPROVAL_SIGNATURE, sig, 64);
+
+	error = lzc_ioctl(ZFS_IOC_APPROVAL_APPROVE, pool, args, &result);
+	if (error == 0)
+		*readyp = fnvlist_lookup_boolean_value(result,
+		    ZFS_APPROVAL_READY);
+
+	fnvlist_free(args);
+	fnvlist_free(result);
+	return (error);
+}
+
+/*
+ * Give up a request, whether it has been approved or not.
+ */
+int
+lzc_approval_cancel(const char *pool, uint64_t id)
+{
+	nvlist_t *args = fnvlist_alloc();
+	int error;
+
+	fnvlist_add_uint64(args, ZFS_APPROVAL_ID, id);
+	error = lzc_ioctl(ZFS_IOC_APPROVAL_CANCEL, pool, args, NULL);
+	fnvlist_free(args);
+	return (error);
+}
+
+/*
+ * Get the policy and the requests of a pool, or with an id other than 0 only
+ * this request and the "message" to be signed for it.
+ */
+int
+lzc_approval_get(const char *pool, uint64_t id, nvlist_t **outnvl)
+{
+	nvlist_t *args = fnvlist_alloc();
+	int error;
+
+	if (id != 0)
+		fnvlist_add_uint64(args, ZFS_APPROVAL_ID, id);
+	error = lzc_ioctl(ZFS_IOC_APPROVAL_GET, pool, args, outnvl);
+	fnvlist_free(args);
+	return (error);
+}
+
+/*
+ * Returns ZFS_ERR_APPROVAL_REQUIRED if the operation would be refused for now.
+ * This is for commands that have other things to do first; the operation itself
+ * is always checked again.
+ */
+int
+lzc_approval_check(const char *pool, const char *op, const char *name,
+    const char *arg)
+{
+	nvlist_t *result = NULL;
+	nvlist_t *args = fnvlist_alloc();
+	nvlist_t *item = fnvlist_alloc();
+	int error;
+
+	fnvlist_add_string(item, ZFS_APPROVAL_OP, op);
+	fnvlist_add_string(item, ZFS_APPROVAL_NAME, name);
+	if (arg != NULL)
+		fnvlist_add_string(item, ZFS_APPROVAL_ARG, arg);
+	fnvlist_add_nvlist(args, ZFS_APPROVAL_CHECK, item);
+	error = lzc_ioctl(ZFS_IOC_APPROVAL_GET, pool, args, &result);
+	fnvlist_free(item);
+	fnvlist_free(args);
+	fnvlist_free(result);
+	return (error);
+}

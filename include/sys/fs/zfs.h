@@ -195,6 +195,7 @@ typedef enum {
 	ZFS_PROP_DEFAULTPROJECTOBJQUOTA,
 	ZFS_PROP_SNAPSHOTS_CHANGED_NSECS,
 	ZFS_PROP_ZONED_UID,
+	ZFS_PROP_APPROVAL,
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -1717,6 +1718,10 @@ typedef enum zfs_ioc {
 	ZFS_IOC_DDT_PRUNE,			/* 0x5a59 */
 	ZFS_IOC_POOL_CONDENSE,			/* 0x5a5a */
 	ZFS_IOC_WAIT_INJECT,			/* 0x5a5b */
+	ZFS_IOC_APPROVAL_REQUEST,		/* 0x5a5c */
+	ZFS_IOC_APPROVAL_APPROVE,		/* 0x5a5d */
+	ZFS_IOC_APPROVAL_CANCEL,		/* 0x5a5e */
+	ZFS_IOC_APPROVAL_GET,			/* 0x5a5f */
 
 	/*
 	 * Per-platform (Optional) - 8/128 numbers reserved.
@@ -1835,6 +1840,7 @@ typedef enum {
 	ZFS_ERR_NO_USER_NS_SUPPORT,
 	ZFS_ERR_CRYPTO_KEY_MISMATCH,
 	ZFS_ERR_RAIDZ_EXPAND_TOO_WIDE,
+	ZFS_ERR_APPROVAL_REQUIRED,
 } zfs_errno_t;
 
 /*
@@ -2015,6 +2021,35 @@ typedef enum {
  */
 #define	WAIT_INJECT_STATE	"state"
 #define	WAIT_INJECT_TIMEOUT	"timeout"
+
+/*
+ * The following are names used when invoking ZFS_IOC_APPROVAL_REQUEST,
+ * ZFS_IOC_APPROVAL_APPROVE, ZFS_IOC_APPROVAL_CANCEL and ZFS_IOC_APPROVAL_GET.
+ */
+#define	ZFS_APPROVAL_ITEMS		"items"
+#define	ZFS_APPROVAL_OP			"op"
+#define	ZFS_APPROVAL_NAME		"name"
+#define	ZFS_APPROVAL_ARG		"arg"
+#define	ZFS_APPROVAL_POLICY		"policy"
+#define	ZFS_APPROVAL_KEYS		"keys"
+#define	ZFS_APPROVAL_THRESHOLD		"threshold"
+#define	ZFS_APPROVAL_MAX_TTL		"max_ttl"
+#define	ZFS_APPROVAL_TTL		"ttl"
+#define	ZFS_APPROVAL_ID			"id"
+#define	ZFS_APPROVAL_KEY		"key"
+#define	ZFS_APPROVAL_SIGNATURE		"signature"
+#define	ZFS_APPROVAL_CHECK		"check"
+#define	ZFS_APPROVAL_REQUESTS		"requests"
+#define	ZFS_APPROVAL_CREATED		"created"
+#define	ZFS_APPROVAL_EXPIRES		"expires"
+#define	ZFS_APPROVAL_NITEMS		"nitems"
+#define	ZFS_APPROVAL_APPROVALS		"approvals"
+#define	ZFS_APPROVAL_NEWKEYS_MISSING	"newkeys_missing"
+#define	ZFS_APPROVAL_READY		"ready"
+#define	ZFS_APPROVAL_MESSAGE		"message"
+
+/* The namespace of the signatures, as in ssh-keygen -Y sign -n */
+#define	ZFS_APPROVAL_SIG_NAMESPACE	"zfs-approval"
 
 /*
  * Flags for ZFS_IOC_VDEV_SET_STATE

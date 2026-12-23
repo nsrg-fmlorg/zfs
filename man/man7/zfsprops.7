@@ -768,6 +768,17 @@ property.
 See the
 .Sy xattr
 property for more details.
+.It Sy approval Ns = Ns Sy on Ns | Ns Sy off
+If this property is
+.Sy on
+and the pool has an approval policy, the dataset and its snapshots cannot be
+destroyed, rolled back and so on until enough of the approvers have agreed.
+The same goes for turning this property off again.
+Without a policy the property does nothing.
+The default value is
+.Sy off .
+See
+.Xr zpool-approval 8 .
 .It Sy atime Ns = Ns Sy on Ns | Ns Sy off
 Controls whether the access time for files is updated when they are read.
 Turning this property off avoids producing write traffic when reading files and

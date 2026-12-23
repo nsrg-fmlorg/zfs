@@ -169,6 +169,7 @@ int dsl_crypto_can_set_keylocation(const char *dsname, const char *keylocation);
 uint64_t dsl_dataset_max_blksz(struct dsl_dataset *ds);
 int dsl_crypto_check_blksz(const char *dsname, uint64_t blksz);
 boolean_t dsl_dir_incompatible_encryption_version(dsl_dir_t *dd);
+int dsl_dir_get_encryption_root_ddobj(dsl_dir_t *dd, uint64_t *rddobj);
 
 void spa_keystore_init(spa_keystore_t *sk);
 void spa_keystore_fini(spa_keystore_t *sk);

@@ -825,6 +825,12 @@ zpool_feature_init(void)
 	    ZFEATURE_FLAG_NO_UPGRADE,
 	    ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
+	zfeature_register(SPA_FEATURE_APPROVAL,
+	    "org.openzfs:approval", "approval",
+	    "Destructive operations need the approval of other people.",
+	    ZFEATURE_FLAG_READONLY_COMPAT, ZFEATURE_TYPE_BOOLEAN, NULL,
+	    sfeatures);
+
 	zfs_mod_list_supported_free(sfeatures);
 }
 

@@ -29,6 +29,7 @@
  */
 
 #include <sys/dmu_objset.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
@@ -3425,8 +3426,9 @@ dsl_dataset_rollback_check(void *arg, dmu_tx_t *tx)
 		return (SET_ERROR(ENOSPC));
 	}
 
+	error = dsl_approval_check_rollback(ds, ds->ds_prev, tx);
 	dsl_dataset_rele(ds, FTAG);
-	return (0);
+	return (error);
 }
 
 void
@@ -3442,6 +3444,8 @@ dsl_dataset_rollback_sync(void *arg, dmu_tx_t *tx)
 
 	dsl_dataset_name(ds->ds_prev, namebuf);
 	fnvlist_add_string(ddra->ddra_result, "target", namebuf);
+
+	dsl_approval_consume_rollback(ds, ds->ds_prev, tx);
 
 	cloneobj = dsl_dataset_create_sync(ds->ds_dir, "%rollback",
 	    ds->ds_prev, DS_CREATE_FLAG_NODIRTY, kcred, NULL, tx);
@@ -3637,6 +3641,13 @@ dsl_dataset_promote_check(void *arg, dmu_tx_t *tx)
 	err = dsl_dataset_promote_crypt_check(hds->ds_dir, origin_ds->ds_dir);
 	if (err != 0)
 		goto out;
+
+	for (snap = list_head(&ddpa->shared_snaps); snap != NULL;
+	    snap = list_next(&ddpa->shared_snaps, snap)) {
+		err = dsl_approval_check_promote(hds, snap->ds);
+		if (err != 0)
+			goto out;
+	}
 
 	/*
 	 * Compute and check the amount of space to transfer.  Since this is

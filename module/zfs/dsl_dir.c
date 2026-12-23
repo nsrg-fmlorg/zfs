@@ -25,6 +25,7 @@
 #include <sys/dmu.h>
 #include <sys/dmu_objset.h>
 #include <sys/dmu_tx.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
@@ -2149,9 +2150,10 @@ dsl_dir_rename_check(void *arg, dmu_tx_t *tx)
 		}
 	}
 
+	error = dsl_approval_check_rename(dd, newparent, tx);
 	dsl_dir_rele(newparent, FTAG);
 	dsl_dir_rele(dd, FTAG);
-	return (0);
+	return (error);
 }
 
 static void
@@ -2168,6 +2170,8 @@ dsl_dir_rename_sync(void *arg, dmu_tx_t *tx)
 	    &mynewname));
 
 	ASSERT3P(mynewname, !=, NULL);
+
+	dsl_approval_consume_rename(dd, newparent, tx);
 
 	/* Log this before we change the name. */
 	spa_history_log_internal_dd(dd, "rename", tx,

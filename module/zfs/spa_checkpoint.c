@@ -129,6 +129,7 @@
  */
 
 #include <sys/dmu_tx.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_synctask.h>
 #include <sys/metaslab_impl.h>
@@ -581,7 +582,8 @@ spa_checkpoint_discard_check(void *arg, dmu_tx_t *tx)
 	VERIFY0(zap_contains(spa_meta_objset(spa),
 	    DMU_POOL_DIRECTORY_OBJECT, DMU_POOL_ZPOOL_CHECKPOINT));
 
-	return (0);
+	return (dsl_approval_check_pool(spa, spa_meta_objset(spa),
+	    APPROVAL_OP_DISCARD_CHECKPOINT));
 }
 
 static void
@@ -589,6 +591,8 @@ spa_checkpoint_discard_sync(void *arg, dmu_tx_t *tx)
 {
 	(void) arg;
 	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+
+	dsl_approval_consume_pool(spa, APPROVAL_OP_DISCARD_CHECKPOINT, tx);
 
 	VERIFY0(zap_remove(spa_meta_objset(spa), DMU_POOL_DIRECTORY_OBJECT,
 	    DMU_POOL_ZPOOL_CHECKPOINT, tx));

@@ -166,6 +166,8 @@
 #include <sys/vdev.h>
 #include <sys/vdev_impl.h>
 #include <sys/dmu.h>
+#include <sys/dsl_approval.h>
+#include <sys/ed25519.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_prop.h>
@@ -680,7 +682,8 @@ zfs_secpolicy_setprop(const char *dsname, zfs_prop_t prop, nvpair_t *propval,
 	zone_admin_result_t zone_result;
 
 	if (!INGLOBALZONE(curproc) &&
-	    (prop == ZFS_PROP_ZONED || prop == ZFS_PROP_ZONED_UID))
+	    (prop == ZFS_PROP_ZONED || prop == ZFS_PROP_ZONED_UID ||
+	    prop == ZFS_PROP_APPROVAL))
 		return (SET_ERROR(EPERM));
 
 	zone_result = zone_dataset_admin_check(dsname, ZONE_OP_SETPROP, NULL);
@@ -3959,10 +3962,29 @@ static const zfs_ioc_key_t zfs_keys_create[] = {
 	{"hidden_args",	DATA_TYPE_NVLIST,	ZK_OPTIONAL},
 };
 
+/*
+ * The txg that a dataset of this name, created from now on, will be younger
+ * than.
+ */
+static int
+zfs_get_undo_txg(const char *fsname, uint64_t *txgp)
+{
+	spa_t *spa;
+	int error;
+
+	error = spa_open(fsname, &spa, FTAG);
+	if (error == 0) {
+		*txgp = spa_last_synced_txg(spa);
+		spa_close(spa, FTAG);
+	}
+	return (error);
+}
+
 static int
 zfs_ioc_create(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 {
 	int error = 0;
+	uint64_t undo_txg = 0;
 	zfs_creat_t zct = { 0 };
 	nvlist_t *nvprops = NULL;
 	nvlist_t *hidden_args = NULL;
@@ -4047,8 +4069,11 @@ zfs_ioc_create(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		return (error);
 	}
 
-	error = dmu_objset_create(fsname, type,
-	    is_insensitive ? DS_FLAG_CI_DATASET : 0, dcp, cbfunc, &zct);
+	error = zfs_get_undo_txg(fsname, &undo_txg);
+	if (error == 0)
+		error = dmu_objset_create(fsname, type,
+		    is_insensitive ? DS_FLAG_CI_DATASET : 0, dcp, cbfunc,
+		    &zct);
 
 	nvlist_free(zct.zct_zplprops);
 	dsl_crypto_params_free(dcp, !!error);
@@ -4082,14 +4107,15 @@ zfs_ioc_create(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 			 * setting the volmode property) has completed. Wait for
 			 * the spa_zvol_taskq to drain then retry.
 			 */
-			error2 = dsl_destroy_head(fsname);
+			error2 = dsl_destroy_head_undo(fsname, undo_txg);
 			while ((error2 == EBUSY) && (type == DMU_OST_ZVOL)) {
 				error2 = spa_open(fsname, &spa, FTAG);
 				if (error2 == 0) {
 					taskq_wait(spa->spa_zvol_taskq);
 					spa_close(spa, FTAG);
 				}
-				error2 = dsl_destroy_head(fsname);
+				error2 = dsl_destroy_head_undo(fsname,
+				    undo_txg);
 			}
 		}
 	}
@@ -4117,6 +4143,7 @@ static int
 zfs_ioc_clone(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 {
 	int error = 0;
+	uint64_t undo_txg = 0;
 	nvlist_t *nvprops = NULL;
 	const char *origin_name;
 
@@ -4129,7 +4156,9 @@ zfs_ioc_clone(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	if (dataset_namecheck(origin_name, NULL, NULL) != 0)
 		return (SET_ERROR(EINVAL));
 
-	error = dsl_dataset_clone(fsname, origin_name);
+	error = zfs_get_undo_txg(fsname, &undo_txg);
+	if (error == 0)
+		error = dsl_dataset_clone(fsname, origin_name);
 
 	/*
 	 * It would be nice to do this atomically.
@@ -4138,7 +4167,7 @@ zfs_ioc_clone(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		error = zfs_set_prop_nvlist(fsname, ZPROP_SRC_LOCAL,
 		    nvprops, outnvl);
 		if (error != 0)
-			(void) dsl_destroy_head(fsname);
+			(void) dsl_destroy_head_undo(fsname, undo_txg);
 	}
 	return (error);
 }
@@ -6547,6 +6576,97 @@ zfs_ioc_inject_list_next(zfs_cmd_t *zc)
 }
 
 /*
+ * innvl: {
+ *     "items" -> { <anything> -> { "op" -> string, "name" -> string,
+ *         (optional) "arg" -> string (the tag of a hold) } }
+ *   or
+ *     "policy" -> { "threshold" -> uint64, "max_ttl" -> uint64,
+ *         "keys" -> uint8 array, 32 bytes for each key }, empty for no policy
+ *     "ttl" -> uint64, seconds
+ * }
+ * outnvl: { "id" -> uint64 }
+ */
+static const zfs_ioc_key_t zfs_keys_approval_request[] = {
+	{ZFS_APPROVAL_ITEMS,	DATA_TYPE_NVLIST,	ZK_OPTIONAL},
+	{ZFS_APPROVAL_POLICY,	DATA_TYPE_NVLIST,	ZK_OPTIONAL},
+	{ZFS_APPROVAL_TTL,	DATA_TYPE_UINT64,	0},
+};
+
+static int
+zfs_ioc_approval_request(const char *pool, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	return (dsl_approval_request(pool, innvl, outnvl));
+}
+
+/*
+ * innvl: {
+ *     "id" -> uint64
+ *     "key" -> uint8 array, the Ed25519 public key (32 bytes)
+ *     "signature" -> uint8 array (64 bytes)
+ * }
+ * outnvl: { "ready" -> boolean_value }
+ */
+static const zfs_ioc_key_t zfs_keys_approval_approve[] = {
+	{ZFS_APPROVAL_ID,	DATA_TYPE_UINT64,	0},
+	{ZFS_APPROVAL_KEY,	DATA_TYPE_UINT8_ARRAY,	0},
+	{ZFS_APPROVAL_SIGNATURE, DATA_TYPE_UINT8_ARRAY,	0},
+};
+
+static int
+zfs_ioc_approval_approve(const char *pool, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	uint8_t *key, *sig;
+	uint_t keylen, siglen;
+
+	key = fnvlist_lookup_uint8_array(innvl, ZFS_APPROVAL_KEY, &keylen);
+	sig = fnvlist_lookup_uint8_array(innvl, ZFS_APPROVAL_SIGNATURE,
+	    &siglen);
+	if (keylen != ED25519_PUBLIC_KEY_LEN || siglen != ED25519_SIGNATURE_LEN)
+		return (SET_ERROR(EINVAL));
+	return (dsl_approval_approve(pool,
+	    fnvlist_lookup_uint64(innvl, ZFS_APPROVAL_ID), key, sig, outnvl));
+}
+
+/*
+ * innvl: { "id" -> uint64 }
+ */
+static const zfs_ioc_key_t zfs_keys_approval_cancel[] = {
+	{ZFS_APPROVAL_ID,	DATA_TYPE_UINT64,	0},
+};
+
+static int
+zfs_ioc_approval_cancel(const char *pool, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	(void) outnvl;
+	return (dsl_approval_cancel(pool,
+	    fnvlist_lookup_uint64(innvl, ZFS_APPROVAL_ID)));
+}
+
+/*
+ * innvl: {
+ *     (optional) "id" -> uint64, only this request, with its text
+ *     (optional) "check" -> { "op", "name", "arg" } as in a request; nothing
+ *         is returned but the error that the operation would get
+ * }
+ * outnvl: {
+ *     "policy" -> { "threshold", "max_ttl", "keys" }
+ *     "requests" -> { <id> -> { "created", "expires", "nitems", "approvals",
+ *         "threshold" -> uint64, (optional) "newkeys_missing" -> uint64,
+ *         "ready" -> boolean_value, (optional) "message" -> string } }
+ * }
+ */
+static const zfs_ioc_key_t zfs_keys_approval_get[] = {
+	{ZFS_APPROVAL_ID,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{ZFS_APPROVAL_CHECK,	DATA_TYPE_NVLIST,	ZK_OPTIONAL},
+};
+
+static int
+zfs_ioc_approval_get(const char *pool, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	return (dsl_approval_get(pool, innvl, outnvl));
+}
+
+/*
  * Waits for an injection event to occur (event injected or handler add/remove).
  * innvl: {
  *   "state": wait state token
@@ -8281,6 +8401,26 @@ zfs_ioctl_init(void)
 	    zfs_ioc_clear_fault, zfs_secpolicy_inject);
 	zfs_ioctl_register_pool_meta(ZFS_IOC_INJECT_LIST_NEXT,
 	    zfs_ioc_inject_list_next, zfs_secpolicy_inject);
+	zfs_ioctl_register("approval_request", ZFS_IOC_APPROVAL_REQUEST,
+	    zfs_ioc_approval_request, zfs_secpolicy_config, POOL_NAME,
+	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_TRUE, B_TRUE,
+	    zfs_keys_approval_request, ARRAY_SIZE(zfs_keys_approval_request));
+
+	zfs_ioctl_register("approval_approve", ZFS_IOC_APPROVAL_APPROVE,
+	    zfs_ioc_approval_approve, zfs_secpolicy_config, POOL_NAME,
+	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_TRUE, B_TRUE,
+	    zfs_keys_approval_approve, ARRAY_SIZE(zfs_keys_approval_approve));
+
+	zfs_ioctl_register("approval_cancel", ZFS_IOC_APPROVAL_CANCEL,
+	    zfs_ioc_approval_cancel, zfs_secpolicy_config, POOL_NAME,
+	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_TRUE, B_TRUE,
+	    zfs_keys_approval_cancel, ARRAY_SIZE(zfs_keys_approval_cancel));
+
+	zfs_ioctl_register("approval_get", ZFS_IOC_APPROVAL_GET,
+	    zfs_ioc_approval_get, zfs_secpolicy_config, POOL_NAME,
+	    POOL_CHECK_NONE, B_FALSE, B_FALSE,
+	    zfs_keys_approval_get, ARRAY_SIZE(zfs_keys_approval_get));
+
 	zfs_ioctl_register("wait_inject", ZFS_IOC_WAIT_INJECT,
 	    zfs_ioc_wait_inject, zfs_secpolicy_inject,
 	    NO_NAME, POOL_CHECK_NONE, B_FALSE, B_FALSE,

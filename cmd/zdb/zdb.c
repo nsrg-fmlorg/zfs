@@ -9373,6 +9373,13 @@ dump_mos_leaks(spa_t *spa)
 	bpobj_count_refd(&dp->dp_free_bpobj);
 	mos_obj_refd(spa->spa_l2cache.sav_object);
 	mos_obj_refd(spa->spa_spares.sav_object);
+	if (spa_feature_is_active(spa, SPA_FEATURE_APPROVAL)) {
+		uint64_t approval_obj;
+
+		VERIFY0(zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
+		    DMU_POOL_APPROVAL, sizeof (uint64_t), 1, &approval_obj));
+		mos_obj_refd(approval_obj);
+	}
 
 	if (spa->spa_syncing_log_sm != NULL)
 		mos_obj_refd(spa->spa_syncing_log_sm->sm_object);

@@ -291,6 +291,7 @@ SRCS+=	abd.c \
 	dmu_zfetch.c \
 	dnode.c \
 	dnode_sync.c \
+	dsl_approval.c \
 	dsl_bookmark.c \
 	dsl_crypt.c \
 	dsl_dataset.c \

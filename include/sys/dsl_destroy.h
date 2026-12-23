@@ -32,6 +32,7 @@ int dsl_destroy_snapshots_nvl(struct nvlist *, boolean_t,
 int dsl_destroy_snapshot(const char *, boolean_t);
 void dsl_destroy_snapshot_deferred(const char *);
 int dsl_destroy_head(const char *);
+int dsl_destroy_head_undo(const char *, uint64_t);
 int dsl_destroy_head_check_impl(struct dsl_dataset *, int);
 void dsl_destroy_head_sync_impl(struct dsl_dataset *, struct dmu_tx *);
 int dsl_destroy_inconsistent(const char *, void *);
@@ -50,6 +51,7 @@ void dsl_destroy_snapshot_sync(void *, dmu_tx_t *);
 
 typedef struct dsl_destroy_head_arg {
 	const char *ddha_name;
+	uint64_t ddha_undo_txg;	/* created after this: undo it */
 } dsl_destroy_head_arg_t;
 
 int dsl_destroy_head_check(void *, dmu_tx_t *);

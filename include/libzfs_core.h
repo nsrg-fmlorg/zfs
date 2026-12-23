@@ -159,6 +159,15 @@ _LIBZFS_CORE_H int lzc_ddt_prune(const char *, zpool_ddt_prune_unit_t,
 
 _LIBZFS_CORE_H int lzc_wait_inject(uint64_t *state, hrtime_t timeout);
 
+_LIBZFS_CORE_H int lzc_approval_request(const char *, nvlist_t *, nvlist_t *,
+    uint64_t, uint64_t *);
+_LIBZFS_CORE_H int lzc_approval_approve(const char *, uint64_t,
+    const uint8_t [32], const uint8_t [64], boolean_t *);
+_LIBZFS_CORE_H int lzc_approval_cancel(const char *, uint64_t);
+_LIBZFS_CORE_H int lzc_approval_get(const char *, uint64_t, nvlist_t **);
+_LIBZFS_CORE_H int lzc_approval_check(const char *, const char *,
+    const char *, const char *);
+
 #ifdef	__cplusplus
 }
 #endif

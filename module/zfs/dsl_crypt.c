@@ -16,6 +16,7 @@
  * Copyright 2026 Oxide Computer Company
  */
 
+#include <sys/dsl_approval.h>
 #include <sys/dsl_crypt.h>
 #include <sys/dsl_pool.h>
 #include <sys/zap.h>
@@ -345,7 +346,7 @@ spa_keystore_fini(spa_keystore_t *sk)
 	rw_destroy(&sk->sk_dk_lock);
 }
 
-static int
+int
 dsl_dir_get_encryption_root_ddobj(dsl_dir_t *dd, uint64_t *rddobj)
 {
 	if (dd->dd_crypto_obj == 0)
@@ -1454,6 +1455,11 @@ spa_keystore_change_key_check(void *arg, dmu_tx_t *tx)
 		goto error;
 	}
 
+	/* whoever has the new key has the data, and nobody else */
+	ret = dsl_approval_check_rekey(dd, tx);
+	if (ret != 0)
+		goto error;
+
 	/* lookup the ddobj we are inheriting the keylocation from */
 	ret = dsl_dir_get_encryption_root_ddobj(dd, &rddobj);
 	if (ret != 0)
@@ -1716,6 +1722,8 @@ spa_keystore_change_key_sync(void *arg, dmu_tx_t *tx)
 	/* create and initialize the wrapping key */
 	VERIFY0(dsl_dataset_hold(dp, skcka->skcka_dsname, FTAG, &ds));
 	ASSERT(!ds->ds_is_snapshot);
+
+	dsl_approval_consume_rekey(ds, tx);
 
 	/* set user properties */
 	dsl_props_set_sync_impl(ds, ZPROP_SRC_LOCAL, skcka->skcka_userprops,

@@ -21,6 +21,7 @@
 #include <sys/dmu.h>
 #include <sys/dmu_objset.h>
 #include <sys/dmu_tx.h>
+#include <sys/dsl_approval.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
@@ -1004,8 +1005,10 @@ dsl_props_set_check(void *arg, dmu_tx_t *tx)
 		dsl_dataset_rele(ds, FTAG);
 		return (SET_ERROR(ENOTSUP));
 	}
+	err = dsl_approval_check_props(ds, dpsa->dpsa_source, dpsa->dpsa_props,
+	    tx);
 	dsl_dataset_rele(ds, FTAG);
-	return (0);
+	return (err);
 }
 
 void
@@ -1055,6 +1058,8 @@ dsl_props_set_sync(void *arg, dmu_tx_t *tx)
 	dsl_dataset_t *ds;
 
 	VERIFY0(dsl_dataset_hold(dp, dpsa->dpsa_dsname, FTAG, &ds));
+	dsl_approval_consume_props(ds, dpsa->dpsa_source, dpsa->dpsa_props,
+	    tx);
 	dsl_props_set_sync_impl(ds, dpsa->dpsa_source, dpsa->dpsa_props, tx);
 	dsl_dataset_rele(ds, FTAG);
 }
