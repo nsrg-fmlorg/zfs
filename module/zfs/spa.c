@@ -6065,6 +6065,16 @@ spa_ld_checkpoint_rewind(spa_t *spa)
 	ASSERT3U(checkpoint.ub_txg, <, spa->spa_uberblock.ub_txg);
 	ASSERT3U(checkpoint.ub_txg, ==, checkpoint.ub_checkpoint_txg);
 
+	/* A read-only import leaves the current state on disk. */
+	if (spa_writeable(spa)) {
+		error = dsl_worm_checkpoint_rewind_check(spa);
+		if (error != 0) {
+			spa_load_failed(spa, "WORM files that have to be "
+			    "retained may be lost [error=%d]", error);
+			return (error);
+		}
+	}
+
 	/*
 	 * We need to update the txg and timestamp of the checkpointed
 	 * uberblock to be higher than the latest one. This ensures that
@@ -6608,6 +6618,9 @@ spa_load_best(spa_t *spa, spa_load_state_t state, uint64_t max_request,
 	case ZFS_ERR_NO_CHECKPOINT:
 		/* Attempting checkpoint-rewind on a pool with no checkpoint */
 		ASSERT(spa->spa_import_flags & ZFS_IMPORT_CHECKPOINT);
+		zfs_fallthrough;
+	case ZFS_ERR_WORM_RETAINED:
+		/* The checkpoint would lose files that have to be retained */
 		zfs_fallthrough;
 	case EREMOTEIO:
 		/* MMP determines the pool is active on another host */

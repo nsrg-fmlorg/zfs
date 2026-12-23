@@ -47,7 +47,22 @@ typedef struct dsl_worm_state {
 	uint64_t	dws_until;
 	uint64_t	dws_cuntil;
 	uint64_t	dws_seq;		/* counts the commits */
+	uint64_t	dws_required;		/* DSL_WORM_REQUIRED_* */
 } dsl_worm_state_t;
+
+/*
+ * What an implementation has to know about in order to protect the files of a
+ * filesystem.  Whatever adds a kind of protection that would be missed by an
+ * implementation without it gets a bit here, and sets it in WORM_REQUIRED when
+ * it is used.  Where there is an unknown bit, nothing is ever removed.
+ */
+#define	DSL_WORM_REQUIRED_KNOWN	0ULL
+
+static inline boolean_t
+dsl_worm_state_unknown(const dsl_worm_state_t *dws)
+{
+	return ((dws->dws_required & ~DSL_WORM_REQUIRED_KNOWN) != 0);
+}
 
 /*
  * The WORM clock of a pool.
@@ -68,6 +83,12 @@ void dsl_worm_clone_sync(struct dsl_dir *dd, struct dsl_dataset *origin,
 
 boolean_t dsl_worm_prop_valid(zfs_prop_t prop, uint64_t val);
 int dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws);
+
+int dsl_worm_destroy_check(struct dsl_dataset *ds);
+int dsl_worm_rollback_check(struct dsl_dataset *ds);
+void dsl_worm_compliance_until(struct dsl_dataset *ds, uint64_t expiry,
+    struct dmu_tx *tx);
+int dsl_worm_checkpoint_rewind_check(struct spa *spa);
 
 #ifdef	__cplusplus
 }

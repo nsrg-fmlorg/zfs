@@ -166,6 +166,7 @@ extern "C" {
 #define	ZFS_WORM_UNTIL		"WORM_UNTIL"
 #define	ZFS_WORM_CUNTIL		"WORM_CUNTIL"
 #define	ZFS_WORM_SEQ		"WORM_SEQ"
+#define	ZFS_WORM_REQUIRED	"WORM_REQUIRED"
 
 /*
  * Convert mode bits (zp_mode) to BSD-style DT_* values for storing in

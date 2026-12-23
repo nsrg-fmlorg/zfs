@@ -59,6 +59,7 @@
  *	WORM_CUNTIL	the same, of what was committed in compliance mode
  *	WORM_SEQ	incremented by every commit.  If it is the same in two
  *			snapshots, both have the same files committed.
+ *	WORM_REQUIRED	see DSL_WORM_REQUIRED_KNOWN
  */
 
 /*
@@ -132,10 +133,14 @@ zfs_worm_expiry(znode_t *zp)
 boolean_t
 zfs_worm_retained(znode_t *zp)
 {
-	dsl_dataset_t *ds = dmu_objset_ds(ZTOZSB(zp)->z_os);
+	objset_t *os = ZTOZSB(zp)->z_os;
+	dsl_worm_state_t dws;
 
-	return (zfs_worm_frozen(zp) &&
-	    zfs_worm_expiry(zp) > dsl_worm_clock(ds));
+	if (!zfs_worm_frozen(zp))
+		return (B_FALSE);
+
+	return (zfs_worm_expiry(zp) > dsl_worm_clock(dmu_objset_ds(os)) ||
+	    dsl_worm_state_get(os, &dws) != 0 || dsl_worm_state_unknown(&dws));
 }
 
 /*
@@ -330,6 +335,8 @@ zfs_worm_account(objset_t *os, uint64_t expiry, uint64_t *files, dmu_tx_t *tx)
 	until = MAX(dws.dws_cuntil, expiry);
 	error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_CUNTIL,
 	    sizeof (until), 1, &until, tx);
+	if (error == 0)
+		dsl_worm_compliance_until(dmu_objset_ds(os), expiry, tx);
 out:
 	mutex_exit(&zfs_worm_state_lock);
 	return (error);
@@ -453,7 +460,7 @@ zfs_worm_commit_impl(znode_t *zp, uint64_t period, uint64_t *txg)
 	    (error = zfs_worm_check_commit(zp)) != 0 ||
 	    (error = dsl_worm_state_get(os, &dws)) != 0)
 		return (error);
-	if (dws.dws_mode == ZFS_WORM_OFF)
+	if (dws.dws_mode == ZFS_WORM_OFF || dsl_worm_state_unknown(&dws))
 		return (SET_ERROR(ENOTSUP));
 	if ((error = zfs_worm_period(&dws, &period)) != 0)
 		return (error);
@@ -604,6 +611,8 @@ zfs_worm_set_prop(zfsvfs_t *zfsvfs, zfs_prop_t prop, uint64_t val)
 
 	mutex_enter(&zfs_worm_state_lock);
 	error = dsl_worm_state_get(os, &dws);
+	if (error == 0 && dsl_worm_state_unknown(&dws))
+		error = SET_ERROR(ENOTSUP);
 	if (error == 0 && !zfs_worm_prop_allowed(&dws, prop, val))
 		error = SET_ERROR(ZFS_ERR_WORM_RETAINED);
 	if (error == 0) {

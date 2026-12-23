@@ -36,6 +36,7 @@
 #include <sys/dmu_impl.h>
 #include <sys/zvol.h>
 #include <sys/dsl_deadlist.h>
+#include <sys/dsl_worm.h>
 #include <sys/zthr.h>
 #include <sys/spa_impl.h>
 #if defined(__linux__) && defined(_KERNEL)
@@ -910,7 +911,8 @@ dsl_destroy_head_check_impl(dsl_dataset_t *ds, int expected_holds)
 		if (!zfs_refcount_is_zero(&ds->ds_prev->ds_longholds))
 			return (SET_ERROR(EBUSY));
 	}
-	return (0);
+
+	return (dsl_worm_destroy_check(ds));
 }
 
 int

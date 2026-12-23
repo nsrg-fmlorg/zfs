@@ -313,7 +313,8 @@ dsl_worm_state_lookup(objset_t *os, const char *name, uint64_t *val)
 /*
  * Read the WORM state of a filesystem.  It may come from a stream, so do not
  * take the values for granted: whatever is out of range is replaced by the
- * strictest value.
+ * strictest value, and so is everything if there is something in use that this
+ * implementation does not know.
  */
 int
 dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
@@ -333,8 +334,16 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_CUNTIL,
 	    &dws->dws_cuntil)) != 0 ||
 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_SEQ,
-	    &dws->dws_seq)) != 0)
+	    &dws->dws_seq)) != 0 ||
+	    (error = dsl_worm_state_lookup(os, ZFS_WORM_REQUIRED,
+	    &dws->dws_required)) != 0)
 		return (error);
+
+	if (dsl_worm_state_unknown(dws)) {
+		dws->dws_mode = ZFS_WORM_COMPLIANCE;
+		dws->dws_until = UINT64_MAX;
+		dws->dws_cuntil = UINT64_MAX;
+	}
 
 	dws->dws_mode = MIN(dws->dws_mode, ZFS_WORM_COMPLIANCE);
 	dws->dws_retention = MIN(dws->dws_retention, ZFS_WORM_RETENTION_MAX);
@@ -342,6 +351,170 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    ZFS_WORM_RETENTION_MAX);
 	dws->dws_retention_max = MIN(dws->dws_retention_max,
 	    ZFS_WORM_RETENTION_MAX);
+
+	return (0);
+}
+
+/*
+ * The same for a dataset, which need not be mounted, nor have its key loaded.
+ * Where WORM was never enabled the state is all zeroes.
+ */
+static int
+dsl_worm_ds_state_get(dsl_dataset_t *ds, dsl_worm_state_t *dws)
+{
+	objset_t *os;
+	int error;
+
+	memset(dws, 0, sizeof (*dws));
+	if (!dsl_dataset_feature_is_active(ds, SPA_FEATURE_WORM))
+		return (0);
+
+	error = dmu_objset_from_ds(ds, &os);
+	if (error != 0)
+		return (error);
+	if (dmu_objset_type(os) != DMU_OST_ZFS)
+		return (0);
+
+	return (dsl_worm_state_get(os, dws));
+}
+
+/*
+ * Whether there may be files that have to be kept.  Those of an enterprise
+ * filesystem do not stand in the way of the dataset any more once the mode has
+ * been turned off, but what was committed under compliance always does.
+ */
+static boolean_t
+dsl_worm_state_retained(dsl_dataset_t *ds, const dsl_worm_state_t *dws)
+{
+	uint64_t clock = dsl_worm_clock(ds);
+
+	return (dws->dws_cuntil > clock ||
+	    (dws->dws_mode != ZFS_WORM_OFF && dws->dws_until > clock));
+}
+
+/*
+ * Check whether a head dataset can be destroyed.  Its snapshots always can, as
+ * the head has every file of theirs that has to be kept.  For the same reason
+ * a clone can be destroyed in which nothing was committed since it was
+ * created.  What is left of an incomplete receive was never in use.
+ */
+int
+dsl_worm_destroy_check(dsl_dataset_t *ds)
+{
+	dsl_worm_state_t dws, odws;
+	int error;
+
+	if (DS_IS_INCONSISTENT(ds))
+		return (0);
+
+	error = dsl_worm_ds_state_get(ds, &dws);
+	if (error != 0 || !dsl_worm_state_retained(ds, &dws))
+		return (error);
+
+	if (dsl_dir_is_clone(ds->ds_dir)) {
+		error = dsl_worm_ds_state_get(ds->ds_prev, &odws);
+		if (error != 0)
+			return (error);
+		if (odws.dws_seq == dws.dws_seq &&
+		    !dsl_worm_state_unknown(&dws))
+			return (0);
+	}
+
+	return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+}
+
+/*
+ * Check whether a dataset can be reverted to its latest snapshot, which it
+ * cannot if that would lose files that have to be kept, or the compliance mode.
+ */
+int
+dsl_worm_rollback_check(dsl_dataset_t *ds)
+{
+	dsl_worm_state_t dws, sdws;
+	int error;
+
+	if ((error = dsl_worm_ds_state_get(ds, &dws)) != 0 ||
+	    (error = dsl_worm_ds_state_get(ds->ds_prev, &sdws)) != 0)
+		return (error);
+
+	if ((dws.dws_mode == ZFS_WORM_COMPLIANCE &&
+	    sdws.dws_mode != ZFS_WORM_COMPLIANCE) ||
+	    (dws.dws_seq != sdws.dws_seq && dsl_worm_state_retained(ds, &dws)))
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
+	return (0);
+}
+
+typedef struct dsl_worm_until_arg {
+	uint64_t	dwua_until;
+} dsl_worm_until_arg_t;
+
+static void
+dsl_worm_compliance_until_sync(void *arg, dmu_tx_t *tx)
+{
+	dsl_worm_until_arg_t *dwua = arg;
+	objset_t *mos = dmu_tx_pool(tx)->dp_meta_objset;
+	uint64_t until;
+	int error;
+
+	error = zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_WORM_CUNTIL, sizeof (until), 1, &until);
+	if (error == ENOENT || (error == 0 && until < dwua->dwua_until)) {
+		VERIFY0(zap_update(mos, DMU_POOL_DIRECTORY_OBJECT,
+		    DMU_POOL_WORM_CUNTIL, sizeof (until), 1,
+		    &dwua->dwua_until, tx));
+	}
+	kmem_free(dwua, sizeof (*dwua));
+}
+
+/*
+ * Note in the MOS, on the clock of the pool, until when something is retained
+ * in compliance mode anywhere.  That is for when the pool is being imported,
+ * and the datasets cannot be looked at yet.
+ */
+void
+dsl_worm_compliance_until(dsl_dataset_t *ds, uint64_t expiry, dmu_tx_t *tx)
+{
+	dsl_worm_until_arg_t *dwua = kmem_alloc(sizeof (*dwua), KM_SLEEP);
+	int64_t delta;
+
+	/*
+	 * Neither sum can wrap: the magnitude of delta is at most INT64_MAX,
+	 * and so is expiry in the second one.
+	 */
+	if (expiry > INT64_MAX || dsl_worm_delta_get(ds->ds_dir, &delta) != 0)
+		dwua->dwua_until = UINT64_MAX;
+	else if (delta >= 0)
+		dwua->dwua_until = expiry + delta;
+	else
+		dwua->dwua_until = expiry - MIN(expiry, -(uint64_t)delta);
+
+	dsl_sync_task_nowait(ds->ds_dir->dd_pool,
+	    dsl_worm_compliance_until_sync, dwua, tx);
+}
+
+/*
+ * Rewinding to a checkpoint would lose what was committed since.
+ */
+int
+dsl_worm_checkpoint_rewind_check(spa_t *spa)
+{
+	objset_t *mos = spa->spa_meta_objset;
+	uint64_t clock = 0, until;
+	int error;
+
+	error = zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_WORM_CUNTIL, sizeof (until), 1, &until);
+	if (error == ENOENT)
+		return (0);
+	if (error != 0)
+		return (error);
+
+	/* Without a clock it is as if no time had passed. */
+	(void) zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_WORM_CLOCK, sizeof (clock), 1, &clock);
+	if (clock > INT64_MAX || until > clock)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 
 	return (0);
 }

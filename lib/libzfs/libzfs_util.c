@@ -512,6 +512,10 @@ zfs_standard_error_fmt(libzfs_handle_t *hdl, int error, const char *fmt, ...)
 	case ZFS_ERR_NO_USER_NS_SUPPORT:
 		zfs_verror(hdl, EZFS_NO_USER_NS_SUPPORT, fmt, ap);
 		break;
+	case ZFS_ERR_WORM_RETAINED:
+		zfs_error_aux(hdl, "WORM retention does not allow this");
+		zfs_verror(hdl, EZFS_BUSY, fmt, ap);
+		break;
 	default:
 		zfs_error_aux(hdl, "%s", zfs_strerror(error));
 		zfs_verror(hdl, EZFS_UNKNOWN, fmt, ap);
