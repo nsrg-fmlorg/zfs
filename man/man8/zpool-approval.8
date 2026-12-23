@@ -1,0 +1,216 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\" Copyright (c) 2026, Showta Ishizaki. All rights reserved.
+.\"
+.Dd December 24, 2026
+.Dt ZPOOL-APPROVAL 8
+.Os
+.
+.Sh NAME
+.Nm zpool-approval
+.Nd let destructive operations wait for the approval of other people
+.Sh SYNOPSIS
+.Nm zpool
+.Cm approval status
+.Ar pool
+.Nm zpool
+.Cm approval policy
+.Op Fl t Ar ttl
+.Op Fl m Ar max-ttl
+.Fl n Ar threshold
+.Ar pool
+.Ar key.pub Ns …
+.Nm zpool
+.Cm approval policy
+.Op Fl t Ar ttl
+.Fl d
+.Ar pool
+.Nm zpool
+.Cm approval request
+.Op Fl r
+.Op Fl t Ar ttl
+.Ar pool operation
+.Op Ar tag
+.Op Ar name Ns …
+.Nm zpool
+.Cm approval show
+.Ar pool id
+.Nm zpool
+.Cm approval approve
+.Ar pool id
+.Ar signature-file Ns | Ns Sy -
+.Nm zpool
+.Cm approval cancel
+.Ar pool id
+.
+.Sh DESCRIPTION
+A pool can hold a policy: the public keys of its approvers, and how many of them
+have to agree.
+From then on the operations listed below are refused until that many approvers
+have signed a request that names the operation and its target.
+The operation is then done with the ordinary command, by an administrator, a
+channel program or a receive.
+.Pp
+An approver is an Ed25519 key as made by
+.Nm ssh-keygen Fl t Cm ed25519 .
+The private key should be kept away from the machine that has the pool.
+The request is turned into a text, the approver reads and signs it with
+.Nm ssh-keygen Fl Y Cm sign ,
+and only the signature comes back.
+The kernel checks it.
+.Pp
+An approval is good for one time, until it expires, and for one object: a
+different dataset that is given the name later is not meant.
+.
+.Ss Subcommands
+.Bl -tag -width Ds
+.It Xo
+.Cm status
+.Ar pool
+.Xc
+Show the policy and the open requests.
+.It Xo
+.Cm policy
+.Op Fl t Ar ttl
+.Op Fl m Ar max-ttl
+.Fl n Ar threshold
+.Ar pool
+.Ar key.pub Ns …
+.Xc
+Ask for a policy with these up to 16 public keys, of which
+.Ar threshold
+have to approve.
+No request can be open for longer than
+.Ar max-ttl ,
+by default 7 days.
+The first policy takes effect when all of its keys have signed it.
+To change it later, the policy in force has to be satisfied and all keys that
+are new have to sign.
+All other requests are dropped with the change.
+.It Xo
+.Cm policy
+.Fl d
+.Ar pool
+.Xc
+Ask for the removal of the policy.
+.It Xo
+.Cm request
+.Op Fl r
+.Op Fl t Ar ttl
+.Ar pool operation
+.Op Ar tag
+.Op Ar name Ns …
+.Xc
+Ask for the approval of an operation on up to 256 targets.
+With
+.Fl r ,
+include everything that the same option of
+.Nm zfs Cm destroy
+or
+.Nm zfs Cm rollback
+would destroy as well.
+.It Xo
+.Cm show
+.Ar pool id
+.Xc
+Print the text that is to be signed.
+.It Xo
+.Cm approve
+.Ar pool id
+.Ar signature-file Ns | Ns Sy -
+.Xc
+Hand in a signature.
+.It Xo
+.Cm cancel
+.Ar pool id
+.Xc
+Give up a request, approved or not.
+.El
+.Pp
+The option
+.Fl t
+sets how long a request is open for, by default 24 hours and at least 60
+seconds.
+Times are in seconds, or have a suffix
+.Sy m , h
+or
+.Sy d .
+.
+.Ss Operations
+These apply to datasets with the property
+.Sy approval Ns = Ns Sy on ,
+and their snapshots.
+.Bl -tag -width "discard-checkpoint"
+.It Sy destroy
+Destroy a snapshot, filesystem or volume.
+.It Sy rollback
+Lose what was written after the given snapshot, by
+.Nm zfs Cm rollback
+or
+.Nm zfs Cm receive Fl F .
+Newer snapshots need a
+.Sy destroy
+each.
+.It Sy release
+Release the hold
+.Ar tag
+of a snapshot.
+.It Sy unprotect
+Turn the property off or inherit it, or move a dataset away from the parent that
+it is inherited from.
+.It Sy change-key
+Change the wrapping key, also if only a dataset below has the property.
+.El
+.Pp
+These apply to every pool with a policy.
+.Bl -tag -width "discard-checkpoint"
+.It Sy destroy-pool
+.It Sy rewind-checkpoint
+.It Sy discard-checkpoint
+.El
+.Pp
+Promoting a clone is refused if a protected snapshot would go to a clone that
+is not protected.
+Set the property on the clone first.
+.
+.Sh EXAMPLES
+.Dl # zpool approval policy -n 2 tank alice.pub bob.pub carol.pub
+.Dl # zfs set approval=on tank/records
+.Dl # zpool approval request tank destroy tank/records@2026
+.Pp
+Each of two approvers then does, on a machine of their own:
+.Dl $ less request.txt
+.Dl $ ssh-keygen -Y sign -n zfs-approval -f ~/.ssh/id_ed25519 request.txt
+.Pp
+And with the signatures:
+.Dl # zpool approval approve tank 2 request.txt.sig
+.Dl # zfs destroy tank/records@2026
+.
+.Sh SEE ALSO
+.Xr ssh-keygen 1 ,
+.Xr zfsprops 7 ,
+.Xr zpool-features 7 ,
+.Xr zfs-hold 8
+.
+.Sh CAVEATS
+If so many keys are lost that the threshold cannot be reached, nothing can be
+approved any more, not even a new policy.
+The data can still be read, written and sent to another pool.
+There is no way around this in ZFS, so have more keys than are needed.
+.Pp
+This guards the operations of ZFS.
+It does not help against somebody who writes to the disks directly, loads a
+different kernel module, destroys the labels of an exported pool or imports it
+at an older transaction group, or sets the clock back within the life of an
+approval.
+Overwriting or removing files is not covered either; snapshots are what protects
+against that.

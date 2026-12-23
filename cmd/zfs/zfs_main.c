@@ -1479,6 +1479,24 @@ destroy_batched(destroy_cbdata_t *cb)
 	return (error);
 }
 
+/*
+ * Find out before the filesystem is unmounted in vain.  Any other error is for
+ * the destroy itself to report.
+ */
+static boolean_t
+destroy_is_approved(zfs_handle_t *zhp)
+{
+	const char *name = zfs_get_name(zhp);
+	char msg[ZFS_MAX_DATASET_NAME_LEN + 32];
+
+	if (lzc_approval_check(zfs_get_pool_name(zhp), "destroy", name,
+	    NULL) != ZFS_ERR_APPROVAL_REQUIRED)
+		return (B_TRUE);
+	(void) snprintf(msg, sizeof (msg), "cannot destroy '%s'", name);
+	(void) zfs_standard_error(g_zfs, ZFS_ERR_APPROVAL_REQUIRED, msg);
+	return (B_FALSE);
+}
+
 static int
 destroy_callback(zfs_handle_t *zhp, void *data)
 {
@@ -1530,7 +1548,7 @@ destroy_callback(zfs_handle_t *zhp, void *data)
 		}
 	} else {
 		error = destroy_batched(cb);
-		if (error != 0 ||
+		if (error != 0 || !destroy_is_approved(zhp) ||
 		    zfs_unmount(zhp, NULL, cb->cb_force ? MS_FORCE : 0) != 0 ||
 		    zfs_destroy(zhp, cb->cb_defer_destroy) != 0) {
 			zfs_close(zhp);

@@ -124,6 +124,7 @@ static int zpool_do_version(int, char **);
 static int zpool_do_wait(int, char **);
 
 static int zpool_do_ddt_prune(int, char **);
+static int zpool_do_approval(int, char **);
 
 static int zpool_do_help(int argc, char **argv);
 
@@ -143,6 +144,7 @@ enum zpool_options {
 
 typedef enum {
 	HELP_ADD,
+	HELP_APPROVAL,
 	HELP_ATTACH,
 	HELP_CLEAR,
 	HELP_CREATE,
@@ -419,6 +421,8 @@ static zpool_command_t command_table[] = {
 	{ "wait",	zpool_do_wait,		HELP_WAIT		},
 	{ NULL },
 	{ "ddtprune",	zpool_do_ddt_prune,	HELP_DDT_PRUNE		},
+	{ NULL },
+	{ "approval",	zpool_do_approval,	HELP_APPROVAL		},
 };
 
 #define	NCOMMAND	(ARRAY_SIZE(command_table))
@@ -440,6 +444,20 @@ get_usage(zpool_help_t idx)
 	case HELP_ADD:
 		return ("\tadd [-afgLnP] [-o property=value] "
 		    "<pool> <vdev> ...\n");
+	case HELP_APPROVAL:
+		return ("\tapproval status <pool>\n"
+		    "\tapproval policy [-t ttl] [-m max-ttl] -n threshold "
+		    "<pool> <key.pub> ...\n"
+		    "\tapproval policy [-t ttl] -d <pool>\n"
+		    "\tapproval request [-r] [-t ttl] <pool> destroy|rollback|"
+		    "unprotect|change-key\n\t    <name> ...\n"
+		    "\tapproval request [-r] [-t ttl] <pool> release <tag> "
+		    "<snapshot> ...\n"
+		    "\tapproval request [-t ttl] <pool> destroy-pool|"
+		    "rewind-checkpoint|\n\t    discard-checkpoint\n"
+		    "\tapproval show <pool> <id>\n"
+		    "\tapproval approve <pool> <id> <signature-file>|-\n"
+		    "\tapproval cancel <pool> <id>\n");
 	case HELP_ATTACH:
 		return ("\tattach [-fsw] [-o property=value] "
 		    "<pool> <vdev> <new-device>\n");
@@ -2376,6 +2394,15 @@ zpool_do_destroy(int argc, char **argv)
 		if (strchr(pool, '/') != NULL)
 			(void) fprintf(stderr, "use 'zfs destroy' to "
 			    "destroy a dataset\n");
+		return (1);
+	}
+
+	/* Find out before everything is unmounted in vain. */
+	if (lzc_approval_check(pool, "destroy-pool", pool, NULL) ==
+	    ZFS_ERR_APPROVAL_REQUIRED) {
+		(void) fprintf(stderr, "cannot destroy '%s': this needs an "
+		    "approval, see zpool-approval(8)\n", pool);
+		zpool_close(zhp);
 		return (1);
 	}
 
@@ -14165,6 +14192,19 @@ found:;
 
 	(void) pthread_mutex_destroy(&wd.wd_mutex);
 	(void) pthread_cond_destroy(&wd.wd_cv);
+	return (error);
+}
+
+/*
+ * zpool approval status|policy|request|show|approve|cancel ...
+ */
+int
+zpool_do_approval(int argc, char **argv)
+{
+	int error = zpool_approval(argc, argv);
+
+	if (error == 2)
+		usage(B_FALSE);
 	return (error);
 }
 

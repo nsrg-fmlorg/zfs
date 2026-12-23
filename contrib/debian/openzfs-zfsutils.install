@@ -99,6 +99,7 @@ usr/share/man/man7/zfsprops.7
 usr/share/man/man8/zgenhostid.8
 usr/share/man/man8/zinject.8
 usr/share/man/man8/zpool-add.8
+usr/share/man/man8/zpool-approval.8
 usr/share/man/man8/zpool-attach.8
 usr/share/man/man8/zpool-checkpoint.8
 usr/share/man/man8/zpool-clear.8

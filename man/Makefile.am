@@ -70,6 +70,7 @@ dist_man_MANS = \
 	%D%/man8/zinject.8 \
 	%D%/man8/zpool.8 \
 	%D%/man8/zpool-add.8 \
+	%D%/man8/zpool-approval.8 \
 	%D%/man8/zpool-attach.8 \
 	%D%/man8/zpool-checkpoint.8 \
 	%D%/man8/zpool-clear.8 \

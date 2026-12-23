@@ -9,6 +9,7 @@ sbin_PROGRAMS   += zpool
 CPPCHECKTARGETS += zpool
 
 zpool_SOURCES = \
+	%D%/zpool_approval.c \
 	%D%/zpool_iter.c \
 	%D%/zpool_main.c \
 	%D%/zpool_util.c \
