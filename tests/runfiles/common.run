@@ -789,7 +789,9 @@ post =
 tags = ['functional', 'deadman']
 
 [tests/functional/dedup]
-tests = ['dedup_bclone', 'dedup_bclone_pruned', 'dedup_fdt_create',
+tests = ['dedup_autopause', 'dedup_autopause_crash', 'dedup_autopause_ratio',
+    'dedup_bclone',
+    'dedup_bclone_pruned', 'dedup_fdt_create',
     'dedup_fdt_import',
     'dedup_fdt_pacing', 'dedup_legacy_create', 'dedup_legacy_import',
     'dedup_legacy_fdt_upgrade', 'dedup_legacy_fdt_mixed',

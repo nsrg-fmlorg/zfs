@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+DAPOOL=dedup_autopause
+DAFS=$DAPOOL/fs
+DAFILE=$TEST_BASE_DIR/dedup_autopause.img
+
+# 64MB to decide, and one in four blocks sampled while paused
+function autopause_setup # [zpool create options]
+{
+	log_must save_tunable DEDUP_AUTOPAUSE_WINDOW
+	log_must save_tunable DEDUP_AUTOPAUSE_SAMPLE_SHIFT
+	log_must save_tunable DEDUP_AUTOPAUSE_PCT
+	log_must set_tunable64 DEDUP_AUTOPAUSE_WINDOW $((64 * 1048576))
+	log_must set_tunable32 DEDUP_AUTOPAUSE_SAMPLE_SHIFT 2
+	log_must truncate -s 3g $DAFILE
+	log_must zpool create -f -O compression=off -O dedup=on -O atime=off \
+	    -O recordsize=128k -O xattr=sa "$@" $DAPOOL $DAFILE
+	log_must zfs create $DAFS
+}
+
+function autopause_cleanup
+{
+	poolexists $DAPOOL && destroy_pool $DAPOOL
+	[[ -f $DAFILE ]] && log_must rm $DAFILE
+	log_must restore_tunable DEDUP_AUTOPAUSE_WINDOW
+	log_must restore_tunable DEDUP_AUTOPAUSE_SAMPLE_SHIFT
+	log_must restore_tunable DEDUP_AUTOPAUSE_PCT
+}
+
+function sync_da
+{
+	log_must zpool sync -f $DAPOOL
+}
+
+# Write count MB of data that does not exist yet.
+function write_unique # file count
+{
+	log_must dd if=/dev/urandom of=/$DAFS/$1 bs=1M count=$2 status=none
+	sync_da
+}
+
+function check_paused # on|off
+{
+	log_must test "$(get_pool_prop dedup_paused $DAPOOL)" = "$1"
+}
+
+function ddt_entries
+{
+	zpool status -D $DAPOOL | awk '/dedup: DDT entries/ {
+	    sub(",", "", $4); n = $4 } END { print n + 0 }'
+}
+
+# Import from disk, and have zdb look for leaks and wrong reference counts.
+function check_da
+{
+	log_must zpool export $DAPOOL
+	log_must zdb -e -b -p $TEST_BASE_DIR $DAPOOL
+	log_must zpool import -d $TEST_BASE_DIR $DAPOOL
+	log_must zpool scrub -w $DAPOOL
+	log_must check_pool_status $DAPOOL "errors" "No known data errors"
+}

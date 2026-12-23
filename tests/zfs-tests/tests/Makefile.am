@@ -314,6 +314,7 @@ ZTS_DATA_FILES = \
 	functional/compression/compress.cfg \
 	functional/compression/testpool_zstd.tar.gz \
 	functional/deadman/deadman.cfg \
+	functional/dedup/dedup_autopause.kshlib \
 	functional/delegate/delegate.cfg \
 	functional/delegate/delegate_common.kshlib \
 	functional/device_access/device_access.kshlib \
@@ -1762,6 +1763,9 @@ ZTS_SCRIPT_FILES = \
 	functional/deadman/deadman_zio.ksh \
 	functional/dedup/cleanup.ksh \
 	functional/dedup/setup.ksh \
+	functional/dedup/dedup_autopause.ksh \
+	functional/dedup/dedup_autopause_crash.ksh \
+	functional/dedup/dedup_autopause_ratio.ksh \
 	functional/dedup/dedup_bclone.ksh \
 	functional/dedup/dedup_bclone_pruned.ksh \
 	functional/dedup/dedup_fdt_create.ksh \
