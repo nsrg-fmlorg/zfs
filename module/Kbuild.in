@@ -450,6 +450,7 @@ ZFS_OBJS := \
 	zfs_rlock.o \
 	zfs_sa.o \
 	zfs_vnops.o \
+	zfs_worm.o \
 	zfs_znode.o \
 	zil.o \
 	zio.o \

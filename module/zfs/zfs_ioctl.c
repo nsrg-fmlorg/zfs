@@ -197,6 +197,8 @@
 #include <sys/dsl_destroy.h>
 #include <sys/dsl_bookmark.h>
 #include <sys/dsl_userhold.h>
+#include <sys/dsl_worm.h>
+#include <sys/zfs_worm.h>
 #include <sys/zfeature.h>
 #include <sys/zio_checksum.h>
 #include <sys/vdev_removal.h>
@@ -2665,7 +2667,14 @@ zfs_ioc_objset_zplprops(zfs_cmd_t *zc)
 		    (err = nvl_add_zplprop(os, nv,
 		    ZFS_PROP_DEFAULTGROUPOBJQUOTA)) == 0 &&
 		    (err = nvl_add_zplprop(os, nv,
-		    ZFS_PROP_DEFAULTPROJECTOBJQUOTA)) == 0)
+		    ZFS_PROP_DEFAULTPROJECTOBJQUOTA)) == 0 &&
+		    (err = nvl_add_zplprop(os, nv, ZFS_PROP_WORM)) == 0 &&
+		    (err = nvl_add_zplprop(os, nv,
+		    ZFS_PROP_WORMRETENTION)) == 0 &&
+		    (err = nvl_add_zplprop(os, nv,
+		    ZFS_PROP_WORMRETENTIONMIN)) == 0 &&
+		    (err = nvl_add_zplprop(os, nv,
+		    ZFS_PROP_WORMRETENTIONMAX)) == 0)
 			err = put_nvlist(zc, nv);
 		nvlist_free(nv);
 	} else {
@@ -3071,6 +3080,23 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 		if ((err = zfsvfs_hold(dsname, FTAG, &zfsvfs, B_TRUE)) != 0)
 			break;
 		err = zfs_set_default_quota(zfsvfs, prop, intval);
+		zfsvfs_rele(zfsvfs, FTAG);
+		break;
+	}
+	case ZFS_PROP_WORM:
+	case ZFS_PROP_WORMRETENTION:
+	case ZFS_PROP_WORMRETENTIONMIN:
+	case ZFS_PROP_WORMRETENTIONMAX:
+	{
+		zfsvfs_t *zfsvfs;
+
+		/* Start the clock before there is anything to measure. */
+		if (prop == ZFS_PROP_WORM && intval != ZFS_WORM_OFF &&
+		    (err = dsl_worm_enable(dsname)) != 0)
+			break;
+		if ((err = zfsvfs_hold(dsname, FTAG, &zfsvfs, B_TRUE)) != 0)
+			break;
+		err = zfs_worm_set_prop(zfsvfs, prop, intval);
 		zfsvfs_rele(zfsvfs, FTAG);
 		break;
 	}
@@ -3711,9 +3737,49 @@ zfs_create_cb(objset_t *os, void *arg, cred_t *cr, dmu_tx_t *tx)
 	zfs_creat_t *zct = arg;
 
 	zfs_create_fs(os, cr, zct->zct_zplprops, tx);
+	if (nvlist_exists(zct->zct_zplprops, zfs_prop_to_name(ZFS_PROP_WORM)))
+		dsl_worm_enable_sync(dmu_objset_ds(os), tx);
 }
 
 #define	ZFS_PROP_UNDEFINED	((uint64_t)-1)
+
+/*
+ * Like the other zpl properties, the WORM ones start out with the values of
+ * the parent.  The features of a new pool are only enabled once its root
+ * dataset exists, so there WORM can only be set afterwards.
+ */
+static int
+zfs_fill_wormprops(objset_t *os, nvlist_t *createprops, nvlist_t *zplprops)
+{
+	static const zfs_prop_t props[] = {
+		ZFS_PROP_WORM, ZFS_PROP_WORMRETENTION,
+		ZFS_PROP_WORMRETENTIONMIN, ZFS_PROP_WORMRETENTIONMAX
+	};
+	int error;
+
+	for (int i = 0; i < ARRAY_SIZE(props); i++) {
+		const char *name = zfs_prop_to_name(props[i]);
+		uint64_t val = ZFS_PROP_UNDEFINED;
+
+		if (createprops != NULL) {
+			(void) nvlist_lookup_uint64(createprops, name, &val);
+			(void) nvlist_remove_all(createprops, name);
+		}
+		if (val == ZFS_PROP_UNDEFINED &&
+		    (error = zfs_get_zplprop(os, props[i], &val)) != 0)
+			return (error);
+		if (!dsl_worm_prop_valid(props[i], val))
+			return (SET_ERROR(EINVAL));
+		if (props[i] == ZFS_PROP_WORM && val != ZFS_WORM_OFF &&
+		    (os == NULL || !spa_feature_is_enabled(
+		    dmu_objset_spa(os), SPA_FEATURE_WORM)))
+			return (SET_ERROR(ENOTSUP));
+		if (val != 0)
+			fnvlist_add_uint64(zplprops, name, val);
+	}
+
+	return (0);
+}
 
 /*
  * inputs:
@@ -3881,6 +3947,9 @@ zfs_fill_zplprops_impl(objset_t *os, uint64_t zplver,
 		return (error);
 	VERIFY0(nvlist_add_uint64(zplprops,
 	    zfs_prop_to_name(ZFS_PROP_DEFAULTPROJECTOBJQUOTA), dpoq));
+
+	if ((error = zfs_fill_wormprops(os, createprops, zplprops)) != 0)
+		return (error);
 
 	if (is_ci)
 		*is_ci = (sense == ZFS_CASE_INSENSITIVE);
@@ -8872,6 +8941,7 @@ zfs_kmod_init(void)
 
 	spa_init(SPA_MODE_READ | SPA_MODE_WRITE);
 	zfs_init();
+	zfs_worm_init();
 
 	zfs_ioctl_init();
 
@@ -8889,6 +8959,7 @@ zfs_kmod_init(void)
 
 	return (0);
 out:
+	zfs_worm_fini();
 	zfs_fini();
 	spa_fini();
 	zvol_fini();
@@ -8920,6 +8991,7 @@ zfs_kmod_fini(void)
 	/* Unregister zoned_uid callback before ZFS layer is torn down */
 	zone_unregister_zoned_uid_callback();
 
+	zfs_worm_fini();
 	zfs_fini();
 	spa_fini();
 	zvol_fini();

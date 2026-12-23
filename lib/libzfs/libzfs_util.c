@@ -776,6 +776,10 @@ zpool_standard_error_fmt(libzfs_handle_t *hdl, int error, const char *fmt, ...)
 		    "this raidz vdev is too wide to be expanded");
 		zfs_verror(hdl, EZFS_BADTARGET, fmt, ap);
 		break;
+	case ZFS_ERR_WORM_RETAINED:
+		zfs_error_aux(hdl, "WORM retention does not allow this");
+		zfs_verror(hdl, EZFS_BUSY, fmt, ap);
+		break;
 	case ZFS_ERR_TOO_MANY_SITOUTS:
 		zfs_error_aux(hdl, "too many disks "
 		    "already sitting out");

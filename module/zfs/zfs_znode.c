@@ -423,6 +423,10 @@ zfs_get_zplprop(objset_t *os, zfs_prop_t prop, uint64_t *value)
 		case ZFS_PROP_DEFAULTUSEROBJQUOTA:
 		case ZFS_PROP_DEFAULTGROUPOBJQUOTA:
 		case ZFS_PROP_DEFAULTPROJECTOBJQUOTA:
+		case ZFS_PROP_WORM:
+		case ZFS_PROP_WORMRETENTION:
+		case ZFS_PROP_WORMRETENTIONMIN:
+		case ZFS_PROP_WORMRETENTIONMAX:
 			*value = 0;
 			return (0);
 		default:

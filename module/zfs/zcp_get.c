@@ -24,6 +24,7 @@
 #include <sys/dsl_synctask.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
+#include <sys/dsl_worm.h>
 #include <sys/dmu_objset.h>
 #include <sys/mntent.h>
 #include <sys/sunddi.h>
@@ -309,6 +310,20 @@ get_special_prop(lua_State *state, dsl_dataset_t *ds, const char *dsname,
 			error = zap_lookup(os, MASTER_NODE_OBJ, ZPL_VERSION_STR,
 			    sizeof (numval), 1, &numval);
 		}
+		break;
+	case ZFS_PROP_WORM:
+	case ZFS_PROP_WORMRETENTION:
+	case ZFS_PROP_WORMRETENTIONMIN:
+	case ZFS_PROP_WORMRETENTIONMAX:
+		error = dmu_objset_from_ds(ds, &os);
+		if (error == 0)
+			error = zfs_get_zplprop(os, zfs_prop, &numval);
+		break;
+	case ZFS_PROP_WORMCLOCK:
+		if (dsl_dataset_feature_is_active(ds, SPA_FEATURE_WORM))
+			numval = NSEC2SEC(dsl_worm_clock(ds));
+		else
+			error = ENOENT;
 		break;
 	case ZFS_PROP_DEFER_DESTROY:
 		numval = dsl_get_defer_destroy(ds);

@@ -614,6 +614,17 @@ The default size is
 .Pp
 This property can also be referred to by its shortened column name,
 .Sy volblock .
+.It Sy wormclock
+The time on the WORM clock of the file system, in seconds.
+Retention periods are measured with this clock, not with the system clock.
+It starts at zero when WORM is first enabled on the file system, and advances
+while the pool is imported, whether or not the file system is mounted or its
+encryption key is loaded.
+It stands still while the pool is exported or the system is off, so retention
+ends later by that much.
+It cannot be set.
+.Pp
+The date at which a retention period ends is therefore only an estimate.
 .It Sy written
 The amount of space
 .Sy referenced
@@ -2128,6 +2139,52 @@ enabled for virus scanning to occur.
 The default value is
 .Sy off .
 This property is not used by OpenZFS.
+.It Sy worm Ns = Ns Sy off Ns | Ns Sy enterprise Ns | Ns Sy compliance
+Controls whether files can be committed as WORM
+.Pq write once, read many .
+.Bl -tag -compact -offset 4n -width "compliance"
+.It Sy off
+No files can be committed.
+Files that already are remain protected.
+.It Sy enterprise
+Files can be committed.
+A privileged user can still destroy the file system after setting this property
+to
+.Sy off .
+.It Sy compliance
+Files can be committed, and nobody can remove them, nor the file system, before
+their retention period has passed.
+This cannot be undone:
+from then on, this property and the
+.Sy wormretention*
+properties can only be changed to values that are at least as strict.
+.El
+.Pp
+Nothing prevents
+.Nm zpool Cm destroy ,
+nor access to the disks other than through ZFS.
+.Pp
+This property and the ones below are not inherited.
+Instead, a new file system starts out with the values of its parent.
+They require the
+.Sy worm
+feature, see
+.Xr zpool-features 7 ,
+and cannot be given to
+.Nm zpool Cm create .
+.It Sy wormretention Ns = Ns Ar seconds
+The retention period of files that are committed without specifying one.
+If it is outside the limits below, the nearest limit is used instead.
+The default is
+.Sy 0 ,
+in which case a period has to be specified, unless there is a minimum.
+.It Sy wormretentionmin Ns = Ns Ar seconds
+The shortest retention period with which a file can be committed.
+.It Sy wormretentionmax Ns = Ns Ar seconds
+The longest retention period with which a file can be committed.
+The default is
+.Sy 0 ,
+which means 100 years, the most that is supported.
 .It Sy xattr Ns = Ns Sy on Ns | Ns Sy off Ns | Ns Sy dir Ns | Ns Sy sa
 Controls whether extended attributes are enabled for this file system.
 Two styles of extended attributes are supported: either directory-based

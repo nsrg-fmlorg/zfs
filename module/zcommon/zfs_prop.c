@@ -395,6 +395,13 @@ zfs_prop_init(void)
 		{ NULL }
 	};
 
+	static const zprop_index_t worm_table[] = {
+		{ "off",	ZFS_WORM_OFF },
+		{ "enterprise",	ZFS_WORM_ENTERPRISE },
+		{ "compliance",	ZFS_WORM_COMPLIANCE },
+		{ NULL }
+	};
+
 	struct zfs_mod_supported_features *sfeatures =
 	    zfs_mod_list_supported(ZFS_SYSFS_DATASET_PROPERTIES);
 
@@ -730,6 +737,20 @@ zfs_prop_init(void)
 	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT, "<size> | none",
 	    "DEFAULTPROJECTOBJQUOTA", B_FALSE, sfeatures);
 
+	/* WORM properties, which are stored in the master node as well */
+	zprop_register_index(ZFS_PROP_WORM, "worm", ZFS_WORM_OFF, PROP_DEFAULT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
+	    "off | enterprise | compliance", "WORM", worm_table, sfeatures);
+	zprop_register_number(ZFS_PROP_WORMRETENTION, "wormretention", 0,
+	    PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
+	    "<seconds>", "WORMRETENTION", B_FALSE, sfeatures);
+	zprop_register_number(ZFS_PROP_WORMRETENTIONMIN, "wormretentionmin", 0,
+	    PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
+	    "<seconds>", "WORMRETENTIONMIN", B_FALSE, sfeatures);
+	zprop_register_number(ZFS_PROP_WORMRETENTIONMAX, "wormretentionmax", 0,
+	    PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
+	    "<seconds> | none", "WORMRETENTIONMAX", B_FALSE, sfeatures);
+
 	/* inherit number properties */
 	zprop_register_number(ZFS_PROP_RECORDSIZE, "recordsize",
 	    SPA_OLD_MAXBLOCKSIZE, PROP_INHERIT,
@@ -800,6 +821,10 @@ zfs_prop_init(void)
 	    PROP_READONLY, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME, "<nsec>",
 	    "SNAPSHOTS_CHANGED_NSECS", B_FALSE, B_TRUE, B_TRUE, NULL,
 	    sfeatures);
+
+	zprop_register_impl(ZFS_PROP_WORMCLOCK, "wormclock", PROP_TYPE_NUMBER,
+	    0, NULL, PROP_READONLY, ZFS_TYPE_FILESYSTEM, "<seconds>",
+	    "WORMCLOCK", B_FALSE, B_TRUE, B_TRUE, NULL, sfeatures);
 
 	zprop_register_index(ZFS_PROP_LONGNAME, "longname", 0, PROP_INHERIT,
 	    ZFS_TYPE_FILESYSTEM, "on | off", "LONGNAME", boolean_table,

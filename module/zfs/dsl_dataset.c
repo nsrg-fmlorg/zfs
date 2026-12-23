@@ -53,6 +53,7 @@
 #include <sys/dsl_deadlist.h>
 #include <sys/dsl_destroy.h>
 #include <sys/dsl_userhold.h>
+#include <sys/dsl_worm.h>
 #include <sys/dsl_bookmark.h>
 #include <sys/policy.h>
 #include <sys/dmu_send.h>
@@ -1250,6 +1251,8 @@ dsl_dataset_create_sync_dd(dsl_dir_t *dd, dsl_dataset_t *origin,
 				    origin->ds_feature[f], tx);
 			}
 		}
+
+		dsl_worm_clone_sync(dd, origin, tx);
 
 		dmu_buf_will_dirty(origin->ds_dbuf, tx);
 		dsl_dataset_phys(origin)->ds_num_children++;
@@ -2935,6 +2938,10 @@ dsl_dataset_stats(dsl_dataset_t *ds, nvlist_t *nv)
 			dsl_prop_nvlist_add_string(nv, ZFS_PROP_PREV_SNAP,
 			    buf);
 		dsl_dir_stats(ds->ds_dir, nv);
+		if (dsl_dataset_feature_is_active(ds, SPA_FEATURE_WORM)) {
+			dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_WORMCLOCK,
+			    NSEC2SEC(dsl_worm_clock(ds)));
+		}
 	}
 
 	nvlist_t *propval = fnvlist_alloc();
@@ -3856,6 +3863,9 @@ dsl_dataset_promote_sync(void *arg, dmu_tx_t *tx)
 	    NULL, FTAG, &odd));
 
 	dsl_dataset_promote_crypt_sync(hds->ds_dir, odd, tx);
+
+	/* the clone takes over snapshots that go by the clock of odd */
+	dsl_worm_clone_sync(hds->ds_dir, origin_ds, tx);
 
 	/* change origin's next snap */
 	dmu_buf_will_dirty(origin_ds->ds_dbuf, tx);

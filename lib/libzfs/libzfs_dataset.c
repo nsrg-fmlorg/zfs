@@ -1064,6 +1064,17 @@ zfs_valid_proplist(libzfs_handle_t *hdl, zfs_type_t type, nvlist_t *nvl,
 			break;
 		}
 
+		case ZFS_PROP_WORMRETENTION:
+		case ZFS_PROP_WORMRETENTIONMIN:
+		case ZFS_PROP_WORMRETENTIONMAX:
+			if (intval > ZFS_WORM_RETENTION_MAX) {
+				zfs_error_aux(hdl, "'%s' is too large",
+				    propname);
+				(void) zfs_error(hdl, EZFS_BADPROP, errbuf);
+				goto error;
+			}
+			break;
+
 		case ZFS_PROP_SPECIAL_SMALL_BLOCKS:
 		{
 			int maxbs = SPA_MAXBLOCKSIZE;
@@ -2177,6 +2188,10 @@ get_numeric_property(zfs_handle_t *zhp, zfs_prop_t prop, zprop_source_t *src,
 	case ZFS_PROP_DEFAULTUSEROBJQUOTA:
 	case ZFS_PROP_DEFAULTGROUPOBJQUOTA:
 	case ZFS_PROP_DEFAULTPROJECTOBJQUOTA:
+	case ZFS_PROP_WORM:
+	case ZFS_PROP_WORMRETENTION:
+	case ZFS_PROP_WORMRETENTIONMIN:
+	case ZFS_PROP_WORMRETENTIONMAX:
 		zcmd_alloc_dst_nvlist(zhp->zfs_hdl, &zc, 0);
 
 		(void) strlcpy(zc.zc_name, zhp->zfs_name, sizeof (zc.zc_name));
@@ -2842,6 +2857,9 @@ zfs_prop_get(zfs_handle_t *zhp, zfs_prop_t prop, char *propbuf, size_t proplen,
 	case ZFS_PROP_OBJSETID:
 	case ZFS_PROP_PBKDF2_ITERS:
 	case ZFS_PROP_ZONED_UID:
+	case ZFS_PROP_WORMRETENTION:
+	case ZFS_PROP_WORMRETENTIONMIN:
+	case ZFS_PROP_WORMRETENTIONMAX:
 		/*
 		 * These properties are stored as numbers, but they are
 		 * identifiers or counters.
@@ -2902,6 +2920,15 @@ zfs_prop_get(zfs_handle_t *zhp, zfs_prop_t prop, char *propbuf, size_t proplen,
 			(void) snprintf(propbuf, proplen, "%llu",
 			    (u_longlong_t)val);
 		}
+		zcp_check(zhp, prop, val, NULL);
+		break;
+
+	case ZFS_PROP_WORMCLOCK:
+		/* It starts at zero, so that does not mean there is none. */
+		if (!nvlist_exists(zhp->zfs_props, zfs_prop_to_name(prop)) ||
+		    get_numeric_property(zhp, prop, src, &source, &val) != 0)
+			return (-1);
+		(void) snprintf(propbuf, proplen, "%llu", (u_longlong_t)val);
 		zcp_check(zhp, prop, val, NULL);
 		break;
 

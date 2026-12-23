@@ -143,11 +143,13 @@ POOL_STATE_EXPORTED = '1'
 # zfs get -p shows them.  Set to its default, such a property is the same
 # as one not set.
 NOT_INHERITED = {
-    'canmount': 'on', 'volthreading': 'on',
+    'canmount': 'on', 'volthreading': 'on', 'worm': 'off',
     **dict.fromkeys(('quota refquota reservation refreservation '
                      'defaultuserquota defaultgroupquota '
                      'defaultprojectquota defaultuserobjquota '
-                     'defaultgroupobjquota defaultprojectobjquota').split(),
+                     'defaultgroupobjquota defaultprojectobjquota '
+                     'wormretention wormretentionmin '
+                     'wormretentionmax').split(),
                     '0'),
     **dict.fromkeys(('filesystem_limit snapshot_limit keylocation context '
                      'fscontext defcontext rootcontext').split(), 'none')}

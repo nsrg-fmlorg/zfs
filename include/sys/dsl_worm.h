@@ -17,14 +17,29 @@
 #ifndef	_SYS_DSL_WORM_H
 #define	_SYS_DSL_WORM_H
 
-#include <sys/types.h>
+#include <sys/dmu.h>
+#include <sys/fs/zfs.h>
 
 #ifdef	__cplusplus
 extern "C" {
 #endif
 
+struct dsl_dataset;
+struct dsl_dir;
 struct spa;
 struct dmu_tx;
+
+#define	DD_FIELD_WORM_CLOCK_DELTA	"org.openzfs:worm_clock_delta"
+
+/*
+ * What the master node of a filesystem says about WORM.
+ */
+typedef struct dsl_worm_state {
+	uint64_t	dws_mode;		/* zfs_worm_mode_t */
+	uint64_t	dws_retention;		/* default, in seconds */
+	uint64_t	dws_retention_min;	/* in seconds */
+	uint64_t	dws_retention_max;	/* in seconds, 0 is no limit */
+} dsl_worm_state_t;
 
 /*
  * The WORM clock of a pool.
@@ -32,6 +47,19 @@ struct dmu_tx;
 void spa_worm_clock_start(struct spa *spa);
 void spa_worm_clock_load(struct spa *spa);
 void spa_worm_clock_flush(struct spa *spa, uint64_t txg, boolean_t force);
+
+/*
+ * The WORM clock of a dataset, in nanoseconds.
+ */
+uint64_t dsl_worm_clock(struct dsl_dataset *ds);
+
+int dsl_worm_enable(const char *dsname);
+void dsl_worm_enable_sync(struct dsl_dataset *ds, struct dmu_tx *tx);
+void dsl_worm_clone_sync(struct dsl_dir *dd, struct dsl_dataset *origin,
+    struct dmu_tx *tx);
+
+boolean_t dsl_worm_prop_valid(zfs_prop_t prop, uint64_t val);
+int dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws);
 
 #ifdef	__cplusplus
 }

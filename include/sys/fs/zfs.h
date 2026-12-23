@@ -195,6 +195,11 @@ typedef enum {
 	ZFS_PROP_DEFAULTPROJECTOBJQUOTA,
 	ZFS_PROP_SNAPSHOTS_CHANGED_NSECS,
 	ZFS_PROP_ZONED_UID,
+	ZFS_PROP_WORM,
+	ZFS_PROP_WORMRETENTION,
+	ZFS_PROP_WORMRETENTIONMIN,
+	ZFS_PROP_WORMRETENTIONMAX,
+	ZFS_PROP_WORMCLOCK,
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -665,6 +670,18 @@ typedef enum {
 	ZFS_DIRECT_STANDARD,
 	ZFS_DIRECT_ALWAYS
 } zfs_direct_t;
+
+typedef enum {
+	ZFS_WORM_OFF = 0,
+	ZFS_WORM_ENTERPRISE = 1,
+	ZFS_WORM_COMPLIANCE = 2
+} zfs_worm_mode_t;
+
+/*
+ * The longest retention period that can be asked for, in seconds: 100 years.
+ * This is a limit on the request, not on what can be stored.
+ */
+#define	ZFS_WORM_RETENTION_MAX	(100ULL * 365 * 24 * 60 * 60)
 
 typedef enum zfs_keystatus {
 	ZFS_KEYSTATUS_NONE = 0,
@@ -1835,6 +1852,7 @@ typedef enum {
 	ZFS_ERR_NO_USER_NS_SUPPORT,
 	ZFS_ERR_CRYPTO_KEY_MISMATCH,
 	ZFS_ERR_RAIDZ_EXPAND_TOO_WIDE,
+	ZFS_ERR_WORM_RETAINED,
 } zfs_errno_t;
 
 /*

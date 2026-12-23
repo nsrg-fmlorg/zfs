@@ -15,13 +15,19 @@
  */
 
 #include <sys/dmu.h>
+#include <sys/dmu_objset.h>
 #include <sys/dmu_tx.h>
+#include <sys/dsl_dataset.h>
+#include <sys/dsl_dir.h>
 #include <sys/dsl_pool.h>
+#include <sys/dsl_synctask.h>
 #include <sys/dsl_worm.h>
 #include <sys/spa.h>
 #include <sys/spa_impl.h>
 #include <sys/zap.h>
 #include <sys/zfeature.h>
+#include <sys/zfs_znode.h>
+#include <zfs_prop.h>
 
 /*
  * The WORM clock
@@ -38,6 +44,21 @@
  * time but never gain any.  That is the safe direction, as a slow clock only
  * makes files be retained for longer.  For the same reason, a stored value
  * that cannot be read counts as zero.
+ *
+ * Every dataset has a clock too, which starts at zero when WORM is enabled on
+ * it, and which is what its retention is measured with.  It is not stored as
+ * such.  The dsl_dir holds by how much it is behind the clock of the pool:
+ *
+ *	clock of the dataset = clock of the pool - delta
+ *
+ * so it advances whether or not the dataset is mounted, or its key loaded.
+ * The delta is negative for a dataset that was received from a pool with an
+ * older clock.  Raising the delta is always safe, and it is never lowered.
+ * Being in the dsl_dir, it is not affected by a rollback, nor by receiving a
+ * new head.
+ *
+ * spa_worm_clock() and dsl_worm_clock() are the only places where these are
+ * read.
  */
 
 /*
@@ -127,6 +148,182 @@ spa_worm_clock_flush(spa_t *spa, uint64_t txg, boolean_t force)
 	tx = dmu_tx_create_assigned(spa_get_dsl(spa), txg);
 	spa_worm_clock_sync(spa, force, tx);
 	dmu_tx_commit(tx);
+}
+
+static int
+dsl_worm_delta_get(dsl_dir_t *dd, int64_t *delta)
+{
+	if (!dsl_dir_is_zapified(dd))
+		return (SET_ERROR(ENOENT));
+
+	return (zap_lookup(dd->dd_pool->dp_meta_objset, dd->dd_object,
+	    DD_FIELD_WORM_CLOCK_DELTA, sizeof (*delta), 1, delta));
+}
+
+/*
+ * Have the clock of the dataset be behind the clock of the pool by at least
+ * delta.
+ */
+static void
+dsl_worm_delta_raise(dsl_dir_t *dd, int64_t delta, dmu_tx_t *tx)
+{
+	dsl_pool_t *dp = dd->dd_pool;
+	int64_t old;
+	int error;
+
+	ASSERT(dmu_tx_is_syncing(tx));
+
+	error = dsl_worm_delta_get(dd, &old);
+	if (error == 0 && old >= delta)
+		return;
+
+	/*
+	 * If there is a delta that cannot be read, dsl_worm_clock() returns
+	 * zero.  Leave it at that, as delta may be less than what it was.
+	 */
+	if (error != 0 && error != ENOENT)
+		return;
+
+	dsl_dir_zapify(dd, tx);
+	VERIFY0(zap_update(dp->dp_meta_objset, dd->dd_object,
+	    DD_FIELD_WORM_CLOCK_DELTA, sizeof (delta), 1, &delta, tx));
+
+	/*
+	 * Store the clock of the pool along with what is derived from it, or
+	 * after a crash the dataset would wait for the pool to catch up.
+	 */
+	spa_worm_clock_sync(dp->dp_spa, B_TRUE, tx);
+}
+
+/*
+ * The time on the clock of the dataset.  Without a valid delta it is zero,
+ * which makes everything be retained for its whole period.
+ */
+uint64_t
+dsl_worm_clock(dsl_dataset_t *ds)
+{
+	uint64_t clock = spa_worm_clock(ds->ds_dir->dd_pool->dp_spa);
+	int64_t delta;
+
+	if (dsl_worm_delta_get(ds->ds_dir, &delta) != 0)
+		return (0);
+
+	if (delta >= 0)
+		return (clock > (uint64_t)delta ? clock - delta : 0);
+
+	/* The clock is at most INT64_MAX, so the sum cannot wrap. */
+	return (MIN(clock + -(uint64_t)delta, INT64_MAX));
+}
+
+/*
+ * Enable the feature on the dataset, and start its clock unless it has one.
+ */
+void
+dsl_worm_enable_sync(dsl_dataset_t *ds, dmu_tx_t *tx)
+{
+	spa_t *spa = ds->ds_dir->dd_pool->dp_spa;
+	int64_t delta;
+
+	if (!dsl_dataset_feature_is_active(ds, SPA_FEATURE_WORM)) {
+		dsl_dataset_activate_feature(ds->ds_object, SPA_FEATURE_WORM,
+		    (void *)B_TRUE, tx);
+		ds->ds_feature[SPA_FEATURE_WORM] = (void *)B_TRUE;
+	}
+
+	if (dsl_worm_delta_get(ds->ds_dir, &delta) == ENOENT)
+		dsl_worm_delta_raise(ds->ds_dir, spa_worm_clock(spa), tx);
+}
+
+static int
+dsl_worm_enable_check(void *arg, dmu_tx_t *tx)
+{
+	const char *dsname = arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_dataset_t *ds;
+	int error;
+
+	if (!spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_WORM))
+		return (SET_ERROR(ENOTSUP));
+
+	error = dsl_dataset_hold(dp, dsname, FTAG, &ds);
+	if (error != 0)
+		return (error);
+	if (ds->ds_is_snapshot)
+		error = SET_ERROR(EINVAL);
+	dsl_dataset_rele(ds, FTAG);
+
+	return (error);
+}
+
+static void
+dsl_worm_enable_sync_task(void *arg, dmu_tx_t *tx)
+{
+	const char *dsname = arg;
+	dsl_dataset_t *ds;
+
+	VERIFY0(dsl_dataset_hold(dmu_tx_pool(tx), dsname, FTAG, &ds));
+	dsl_worm_enable_sync(ds, tx);
+	dsl_dataset_rele(ds, FTAG);
+}
+
+int
+dsl_worm_enable(const char *dsname)
+{
+	return (dsl_sync_task(dsname, dsl_worm_enable_check,
+	    dsl_worm_enable_sync_task, (void *)(uintptr_t)dsname, 2,
+	    ZFS_SPACE_CHECK_RESERVED));
+}
+
+/*
+ * A clone has the files of its origin, so it must not have a faster clock.
+ */
+void
+dsl_worm_clone_sync(dsl_dir_t *dd, dsl_dataset_t *origin, dmu_tx_t *tx)
+{
+	int64_t delta;
+
+	if (dsl_dataset_feature_is_active(origin, SPA_FEATURE_WORM) &&
+	    dsl_worm_delta_get(origin->ds_dir, &delta) == 0)
+		dsl_worm_delta_raise(dd, delta, tx);
+}
+
+boolean_t
+dsl_worm_prop_valid(zfs_prop_t prop, uint64_t val)
+{
+	if (prop == ZFS_PROP_WORM)
+		return (val <= ZFS_WORM_COMPLIANCE);
+
+	return (val <= ZFS_WORM_RETENTION_MAX);
+}
+
+/*
+ * Read the WORM state of a filesystem.  It may come from a stream, so do not
+ * take the values for granted: whatever is out of range is replaced by the
+ * strictest value.
+ */
+int
+dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
+{
+	int error;
+
+	if ((error = zfs_get_zplprop(os, ZFS_PROP_WORM,
+	    &dws->dws_mode)) != 0 ||
+	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMRETENTION,
+	    &dws->dws_retention)) != 0 ||
+	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMRETENTIONMIN,
+	    &dws->dws_retention_min)) != 0 ||
+	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMRETENTIONMAX,
+	    &dws->dws_retention_max)) != 0)
+		return (error);
+
+	dws->dws_mode = MIN(dws->dws_mode, ZFS_WORM_COMPLIANCE);
+	dws->dws_retention = MIN(dws->dws_retention, ZFS_WORM_RETENTION_MAX);
+	dws->dws_retention_min = MIN(dws->dws_retention_min,
+	    ZFS_WORM_RETENTION_MAX);
+	dws->dws_retention_max = MIN(dws->dws_retention_max,
+	    ZFS_WORM_RETENTION_MAX);
+
+	return (0);
 }
 
 ZFS_MODULE_PARAM(zfs, zfs_, worm_clock_flush_secs, UINT, ZMOD_RW,
