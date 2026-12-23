@@ -1,0 +1,36 @@
+name: posix-acl-mask
+on: push
+concurrency: { group: posix-acl-mask, cancel-in-progress: true }
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env: { SHA: 204d9a62039b78714199e4e77b03d07618af1f3e }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y virtme-ng qemu-system-x86 libelf-dev flex bison bc libssl-dev sparse nfs-kernel-server nfs4-acl-tools acl xfsprogs rpcbind busybox-static > /dev/null
+          sudo systemctl stop nfs-kernel-server rpcbind || true
+          sudo chmod 666 /dev/kvm; nproc; vng --version
+      - run: |
+          git init -q /home/runner/l; cd /home/runner/l
+          for i in 1 2 3; do git fetch -q --depth 1 https://github.com/torvalds/linux $SHA && break; sleep 10; done
+          git checkout -q FETCH_HEAD; git log -1 --format='%h %cd'
+          vng --kconfig
+          scripts/config -e EXT4_FS -e EXT4_FS_POSIX_ACL -e XFS_FS -e XFS_POSIX_ACL -e TMPFS_POSIX_ACL -e BLK_DEV_LOOP -e NFSD -e NFSD_V4 -e NFS_FS -e NFS_V4 -e NFS_V4_1 -e NFS_V4_2 -e INET -e FILE_LOCKING -e KASAN -e PROVE_LOCKING -d DEBUG_INFO_BTF
+          make -s olddefconfig
+          grep -E 'EXT4_FS_POSIX_ACL|NFSD_V4=|XFS_POSIX|NFS_V4_2' .config
+          make -j$(nproc) -s bzImage; cp arch/x86/boot/bzImage ../stock
+      - run: |
+          cd /home/runner/l
+          make W=1 C=2 fs/namei.o > ../w0 2>&1 || true
+          cp fs/namei.c ../namei.orig; python3 $GITHUB_WORKSPACE/af/fix.py
+          diff -u ../namei.orig fs/namei.c || true
+          make W=1 C=2 fs/namei.o > ../w1 2>&1 || true
+          grep -cE 'warning|error' ../w0 ../w1 || true
+          make -j$(nproc) -s bzImage; cp arch/x86/boot/bzImage ../fixed
+      - run: |
+          for k in stock fixed; do
+          timeout 900 vng -r /home/runner/$k --user root --rw --memory 4G --cpus 4 -- sh $GITHUB_WORKSPACE/af/guest.sh $k $GITHUB_WORKSPACE/af
+          done
