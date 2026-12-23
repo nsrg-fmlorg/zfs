@@ -6477,6 +6477,19 @@ vdev_props_set_sync(void *arg, dmu_tx_t *tx)
 	mutex_exit(&spa->spa_props_lock);
 }
 
+/*
+ * UINT64_MAX stands for a property which is not set.
+ */
+static boolean_t
+vdev_prop_wear_valid(vdev_prop_t prop, uint64_t intval)
+{
+	if (intval == UINT64_MAX)
+		return (B_TRUE);
+	if (prop == VDEV_PROP_WEAR_SKEW)
+		return (intval <= VDEV_WEAR_SKEW_MAX);
+	return (intval >= 1 && intval <= VDEV_WEAR_LIMIT_MAX);
+}
+
 int
 vdev_prop_set(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 {
@@ -6700,6 +6713,20 @@ vdev_prop_set(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 				break;
 			}
 			vd->vdev_scheduler = intval;
+			break;
+		case VDEV_PROP_WEAR_SKEW:
+		case VDEV_PROP_WEAR_LIMIT:
+			/* Used by the ZED for each top-level vdev. */
+			if (vd != vd->vdev_top &&
+			    vd->vdev_ops != &vdev_root_ops) {
+				error = ENOTSUP;
+				break;
+			}
+			if (nvpair_value_uint64(elem, &intval) != 0 ||
+			    !vdev_prop_wear_valid(prop, intval)) {
+				error = EINVAL;
+				break;
+			}
 			break;
 		case VDEV_PROP_ALLOC_BIAS:
 			if (nvpair_value_uint64(elem, &intval) != 0) {
@@ -7239,6 +7266,8 @@ vdev_prop_get(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 			case VDEV_PROP_SLOW_IO_N:
 			case VDEV_PROP_SLOW_IO_T:
 			case VDEV_PROP_SCHEDULER:
+			case VDEV_PROP_WEAR_SKEW:
+			case VDEV_PROP_WEAR_LIMIT:
 				err = vdev_prop_get_int(vd, prop, &intval);
 				if (err && err != ENOENT)
 					break;

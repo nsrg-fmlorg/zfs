@@ -479,8 +479,17 @@ typedef enum {
 	VDEV_PROP_ANYRAID_CAP_TILES,
 	VDEV_PROP_ANYRAID_NUM_TILES,
 	VDEV_PROP_ANYRAID_TILE_SIZE,
+	VDEV_PROP_WEAR_SKEW,
+	VDEV_PROP_WEAR_LIMIT,
 	VDEV_NUM_PROPS
 } vdev_prop_t;
+
+/*
+ * Percentage points between the wear at which the disks of a vdev are
+ * replaced, and percentage of the rated endurance.
+ */
+#define	VDEV_WEAR_SKEW_MAX	50
+#define	VDEV_WEAR_LIMIT_MAX	100
 
 /*
  * Different scheduling behaviors for vdev scheduler property.

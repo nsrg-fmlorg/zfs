@@ -537,6 +537,12 @@ vdev_prop_init(void)
 	zprop_register_number(VDEV_PROP_SLOW_IO_T, "slow_io_t", UINT64_MAX,
 	    PROP_DEFAULT, ZFS_TYPE_VDEV, "<seconds>", "SLOW_IO_T", B_FALSE,
 	    sfeatures);
+	zprop_register_number(VDEV_PROP_WEAR_SKEW, "wear_skew", UINT64_MAX,
+	    PROP_DEFAULT, ZFS_TYPE_VDEV, "0-50 | none", "WEAR_SKEW", B_FALSE,
+	    sfeatures);
+	zprop_register_number(VDEV_PROP_WEAR_LIMIT, "wear_limit", UINT64_MAX,
+	    PROP_DEFAULT, ZFS_TYPE_VDEV, "1-100 | none", "WEAR_LIMIT", B_FALSE,
+	    sfeatures);
 
 	/* default index (boolean) properties */
 	zprop_register_index(VDEV_PROP_REMOVING, "removing", 0,

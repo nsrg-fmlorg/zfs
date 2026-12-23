@@ -6173,6 +6173,8 @@ zpool_get_vdev_prop_value(nvlist_t *nvprop, vdev_prop_t prop, char *prop_name,
 		case VDEV_PROP_IO_T:
 		case VDEV_PROP_SLOW_IO_N:
 		case VDEV_PROP_SLOW_IO_T:
+		case VDEV_PROP_WEAR_SKEW:
+		case VDEV_PROP_WEAR_LIMIT:
 		case VDEV_PROP_FDOMAIN:
 		case VDEV_PROP_FGROUP:
 			if (intval == UINT64_MAX) {

@@ -36,6 +36,7 @@ Every vdev has a set of properties that export statistics about the vdev
 as well as control various behaviors.
 Properties are not inherited from top-level vdevs, with the exception of
 checksum_n, checksum_t, io_n, io_t, slow_io_events, slow_io_n, and slow_io_t.
+The properties wear_skew and wear_limit are inherited from the root vdev.
 .Pp
 The values of numeric properties can be specified using human-readable suffixes
 .Po for example,
@@ -186,6 +187,57 @@ property controls whether slow I/O events are generated.
 Even when disabled, slow I/Os will be included in the
 .Nm zpool Cm status Fl s
 output.
+.It Sy wear_skew Ns = Ns Ar percentage Ns | Ns Sy none , Sy wear_limit Ns = Ns Ar percentage Ns | Ns Sy none
+Replace the SSDs of a top-level vdev one after the other, before they wear out
+together.
+The disks of a vdev are written at nearly the same rate, so disks which were
+installed together reach their rated endurance together.
+When
+.Sy wear_skew
+is set,
+.Xr zed 8
+looks at the wear of the disks after each scrub and resilver.
+It picks the most worn disk of a vdev for replacement as soon as this is needed
+to replace each following disk
+.Sy wear_skew
+percentage points of wear after the one before it, and none later than at
+.Sy wear_limit .
+From then on the disks wear out that far apart, and each can be used up to
+.Sy wear_limit .
+.Pp
+For example, with six new disks, a
+.Sy wear_skew
+of 5 and a
+.Sy wear_limit
+of 90, the first disk is replaced at 65% and the last one at 90%.
+.Pp
+A disk that is due is reported, and it is also replaced by an available hot
+spare if
+.Sy ZED_WEAR_SKEW_REPLACE
+is set in
+.Pa zed.rc .
+The spare then becomes a permanent member of the vdev.
+Only a spare which reports at least
+.Sy wear_skew
+less wear than the disk is used, and never a dRAID distributed spare.
+Disks which do not report the percentage of their endurance used are ignored;
+see
+.Nm zpool Cm status Fl c Sy wear .
+.Pp
+.Sy wear_skew
+can be 0 to 50, where 0 turns this off, and
+.Sy wear_limit
+1 to 100.
+Both can be set on top-level vdevs and on the root vdev, whose value is used
+for the top-level vdevs where the property is
+.Sy none ,
+which is the default.
+If
+.Sy wear_skew
+is set nowhere, nothing is replaced or reported.
+If
+.Sy wear_limit
+is set nowhere, 90 is used.
 .It Sy comment
 A text comment up to 8192 characters long
 .It Sy bootsize
