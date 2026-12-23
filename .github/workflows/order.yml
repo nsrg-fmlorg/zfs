@@ -1,0 +1,41 @@
+name: smb-order
+on:
+  push:
+    branches: [smb-order-full-ci]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: order-${{ github.sha }}
+jobs:
+  order:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [stock, fixed]
+        z: [base, full]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ko-draft
+          path: ko
+          run-id: 51192796664
+          github-token: ${{ github.token }}
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r af /var/tmp/s; cp -r ko /var/tmp/ko
+            sh /var/tmp/s/build.sh ${{ matrix.v }} && sh /var/tmp/s/order.sh ${{ matrix.v }} ${{ matrix.z }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ matrix.v }}-${{ matrix.z }}
+          path: out
