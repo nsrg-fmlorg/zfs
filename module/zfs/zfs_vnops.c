@@ -443,6 +443,9 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		    DMU_MAX_ACCESS / 2);
 	}
 
+	zfs_iolimit_miss_t miss;
+	zfs_iolimit_miss_enter(zfsvfs->z_os, &miss);
+
 	while (n > 0) {
 		ssize_t nbytes = MIN(n, chunk_size -
 		    P2PHASE(zfs_uio_offset(uio), blksz));
@@ -503,6 +506,10 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		}
 
 		n -= nbytes;
+
+		error = zfs_iolimit_miss_settle(&miss);
+		if (error != 0)
+			break;
 	}
 
 	if (error == 0 && (uio->uio_extflg & UIO_DIRECT) &&
@@ -531,6 +538,7 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	} else if (error && (uio->uio_extflg & UIO_DIRECT)) {
 		n += dio_remaining_resid;
 	}
+	zfs_iolimit_miss_exit(&miss);
 	int64_t nread = start_resid - n;
 
 	/* Interrupted while waiting for iolimit: return what we have. */

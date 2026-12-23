@@ -2259,6 +2259,7 @@ ZTS_SCRIPT_FILES = \
 	functional/iolimit/iolimit_data.ksh \
 	functional/iolimit/iolimit_mmap.ksh \
 	functional/iolimit/iolimit_paths.ksh \
+	functional/iolimit/iolimit_physical.ksh \
 	functional/iolimit/iolimit_random.ksh \
 	functional/iolimit/iolimit_received.ksh \
 	functional/iolimit/iolimit_recv_txg.ksh \

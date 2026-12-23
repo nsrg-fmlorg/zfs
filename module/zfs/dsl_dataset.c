@@ -58,6 +58,7 @@
 #include <sys/dmu_send.h>
 #include <sys/dmu_recv.h>
 #include <sys/zio_compress.h>
+#include <sys/zfs_iolimit.h>
 #include <zfs_fletcher.h>
 #include <sys/zio_checksum.h>
 #include <sys/brt.h>
@@ -2398,6 +2399,8 @@ dsl_dataset_sync_done(dsl_dataset_t *ds, dmu_tx_t *tx)
 	objset_t *os = ds->ds_objset;
 
 	dsl_dataset_apply_deltas(ds, tx);
+
+	zfs_iolimit_synced(os);
 
 	bplist_iterate(&ds->ds_pending_deadlist,
 	    dsl_deadlist_insert_alloc_cb, &ds->ds_deadlist, tx);

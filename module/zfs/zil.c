@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/zil.h>
 #include <sys/zil_impl.h>
+#include <sys/zfs_iolimit.h>
 #include <sys/dsl_dataset.h>
 #include <sys/vdev_impl.h>
 #include <sys/dmu_tx.h>
@@ -2074,6 +2075,7 @@ next_lwb:
 				zio_shrink(lwb->lwb_write_zio, wsz);
 			wsz = lwb->lwb_write_zio->io_size;
 		}
+		zfs_iolimit_written(zilog->zl_os, wsz);
 		memset(lwb->lwb_buf + lwb->lwb_nused, 0, wsz - lwb->lwb_nused);
 		zilc->zc_pad = 0;
 		zilc->zc_nused = lwb->lwb_nused;

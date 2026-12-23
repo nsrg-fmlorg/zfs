@@ -159,6 +159,14 @@ struct objset {
 	boolean_t os_rescan_dnodes;
 	boolean_t os_raw_receive;
 
+	/*
+	 * What was written for how much was asked for, see zfs_iolimit.c.
+	 * The first two are updated with atomics, the ratio when syncing.
+	 */
+	uint64_t os_iolimit_logical;
+	uint64_t os_iolimit_written;
+	uint64_t os_iolimit_ratio;
+
 	/* os_phys_buf should be written raw next txg */
 	boolean_t os_next_write_raw[TXG_SIZE];
 

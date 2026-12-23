@@ -55,6 +55,7 @@
 #include "zfs_prop.h"
 #include <sys/btree.h>
 #include <sys/zfeature.h>
+#include <sys/zfs_iolimit.h>
 #include <sys/qat.h>
 #include <sys/zstd/zstd.h>
 
@@ -2963,6 +2964,7 @@ spa_init(spa_mode_t mode)
 	ddt_init();
 	zio_init();
 	dmu_init();
+	zfs_iolimit_init();
 	zil_init();
 	vdev_mirror_stat_init();
 	vdev_raidz_math_init();
@@ -2988,6 +2990,7 @@ spa_fini(void)
 	vdev_raidz_math_fini();
 	chksum_fini();
 	zil_fini();
+	zfs_iolimit_fini();
 	dmu_fini();
 	zio_fini();
 	ddt_fini();

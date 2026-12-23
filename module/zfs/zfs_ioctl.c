@@ -719,6 +719,7 @@ zfs_secpolicy_setprop(const char *dsname, zfs_prop_t prop, nvpair_t *propval,
 	case ZFS_PROP_IOLIMIT_OP_READ:
 	case ZFS_PROP_IOLIMIT_OP_WRITE:
 	case ZFS_PROP_IOLIMIT_OP_TOTAL:
+	case ZFS_PROP_IOLIMIT_CHARGE:
 		if (!INGLOBALZONE(curproc)) {
 			uint64_t zoned;
 			char setpoint[ZFS_MAX_DATASET_NAME_LEN];

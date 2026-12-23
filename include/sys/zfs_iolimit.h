@@ -58,11 +58,24 @@ typedef struct zfs_iolimit_wait {
 	uint64_t	iw_gen;		/* spa_iolimit_gen when charged */
 } zfs_iolimit_wait_t;
 
+/*
+ * Collects what a thread owes for the blocks it had to read, so that it waits
+ * for those and nobody waits for reading what is cached.
+ */
+typedef struct zfs_iolimit_miss {
+	zfs_iolimit_wait_t	im_iw;
+	boolean_t		im_active;
+	struct zfs_iolimit_miss	*im_prev;
+} zfs_iolimit_miss_t;
+
+void zfs_iolimit_init(void);
+void zfs_iolimit_fini(void);
+
 boolean_t zfs_prop_is_iolimit(zfs_prop_t prop);
 zfs_prop_t zfs_iolimit_type_to_prop(int type);
 
 struct zfs_iolimit *zfs_iolimit_update(struct zfs_iolimit *iol,
-    const uint64_t *limits);
+    const uint64_t *limits, boolean_t physical);
 void zfs_iolimit_free(struct zfs_iolimit *iol);
 
 int zfs_iolimit_data_read(objset_t *os, size_t blocksize, size_t bytes);
@@ -82,6 +95,14 @@ void zfs_iolimit_charge(objset_t *os, boolean_t write, size_t blocksize,
     size_t bytes, zfs_iolimit_wait_t *iw);
 hrtime_t zfs_iolimit_remaining(const zfs_iolimit_wait_t *iw);
 void zfs_iolimit_wait(const zfs_iolimit_wait_t *iw);
+
+void zfs_iolimit_miss_enter(objset_t *os, zfs_iolimit_miss_t *im);
+int zfs_iolimit_miss_settle(zfs_iolimit_miss_t *im);
+void zfs_iolimit_miss_exit(zfs_iolimit_miss_t *im);
+void zfs_iolimit_miss(objset_t *os, const blkptr_t *bp);
+
+void zfs_iolimit_written(objset_t *os, uint64_t bytes);
+void zfs_iolimit_synced(objset_t *os);
 
 #ifdef	__cplusplus
 }

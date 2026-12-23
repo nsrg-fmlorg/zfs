@@ -183,6 +183,29 @@ rrw_enter_read_impl(rrwlock_t *rrl, boolean_t prio, const void *tag)
 	mutex_exit(&rrl->rr_lock);
 }
 
+/*
+ * Enter as a reader unless that means waiting for a writer, whether there
+ * already or not.  For those that a writer may in turn be waiting for.
+ */
+boolean_t
+rrw_tryenter_read(rrwlock_t *rrl, const void *tag)
+{
+	mutex_enter(&rrl->rr_lock);
+	if (rrl->rr_writer != NULL || rrl->rr_writer_wanted) {
+		mutex_exit(&rrl->rr_lock);
+		return (B_FALSE);
+	}
+	if (rrl->rr_track_all) {
+		rrn_add(rrl, tag);
+		(void) zfs_refcount_add(&rrl->rr_linked_rcount, tag);
+	} else {
+		(void) zfs_refcount_add(&rrl->rr_anon_rcount, tag);
+	}
+	mutex_exit(&rrl->rr_lock);
+
+	return (B_TRUE);
+}
+
 void
 rrw_enter_read(rrwlock_t *rrl, const void *tag)
 {
@@ -353,6 +376,12 @@ void
 rrm_enter_read(rrmlock_t *rrl, const void *tag)
 {
 	rrw_enter_read(&rrl->locks[RRM_TD_LOCK()], tag);
+}
+
+boolean_t
+rrm_tryenter_read(rrmlock_t *rrl, const void *tag)
+{
+	return (rrw_tryenter_read(&rrl->locks[RRM_TD_LOCK()], tag));
 }
 
 void

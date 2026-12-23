@@ -201,6 +201,7 @@ typedef enum {
 	ZFS_PROP_IOLIMIT_OP_READ,
 	ZFS_PROP_IOLIMIT_OP_WRITE,
 	ZFS_PROP_IOLIMIT_OP_TOTAL,
+	ZFS_PROP_IOLIMIT_CHARGE,
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -698,6 +699,11 @@ typedef enum {
 	ZFS_PREFETCH_METADATA = 1,
 	ZFS_PREFETCH_ALL = 2
 } zfs_prefetch_type_t;
+
+typedef enum zfs_iolimit_charge {
+	ZFS_IOLIMIT_CHARGE_LOGICAL = 0,
+	ZFS_IOLIMIT_CHARGE_PHYSICAL = 1
+} zfs_iolimit_charge_t;
 
 #define	DEFAULT_PBKDF2_ITERATIONS 350000
 #define	MIN_PBKDF2_ITERATIONS 100000

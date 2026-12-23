@@ -45,6 +45,7 @@
 #include <sys/vdev.h>
 #include <cityhash.h>
 #include <sys/spa_impl.h>
+#include <sys/zfs_iolimit.h>
 #include <sys/wmsum.h>
 #include <sys/vdev_impl.h>
 
@@ -1706,9 +1707,12 @@ dbuf_read_impl(dmu_buf_impl_t *db, dnode_t *dn, zio_t *zio, dmu_flags_t flags,
 	 */
 	blkptr_t copy = *bp;
 	dmu_buf_unlock_parent(db, dblt, tag);
-	return (arc_read(zio, db->db_objset->os_spa, &copy,
+	err = arc_read(zio, db->db_objset->os_spa, &copy,
 	    dbuf_read_done, db, ZIO_PRIORITY_SYNC_READ, zio_flags,
-	    &aflags, &zb));
+	    &aflags, &zb);
+	if (!(aflags & ARC_FLAG_CACHED))
+		zfs_iolimit_miss(db->db_objset, &copy);
+	return (err);
 
 early_unlock:
 	mutex_exit(&db->db_mtx);
@@ -3825,9 +3829,14 @@ dbuf_issue_final_prefetch(dbuf_prefetch_arg_t *dpa, blkptr_t *bp)
 
 	ASSERT3U(dpa->dpa_curlevel, ==, BP_GET_LEVEL(bp));
 	ASSERT3U(dpa->dpa_curlevel, ==, dpa->dpa_zb.zb_level);
+
+	/* dpa may be gone after arc_read(), but its dnode is our caller's. */
+	dnode_t *dn = dpa->dpa_dnode;
 	(void) arc_read(NULL, dpa->dpa_spa, bp,
 	    dbuf_issue_final_prefetch_done, dpa,
 	    dpa->dpa_prio, zio_flags, &aflags, &dpa->dpa_zb);
+	if (dn != NULL && !(aflags & ARC_FLAG_CACHED))
+		zfs_iolimit_miss(dn->dn_objset, bp);
 }
 
 /*
@@ -4063,6 +4072,8 @@ dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
 		    ZIO_PRIORITY_SYNC_READ,
 		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
 		    &iter_aflags, &zb);
+		if (!(iter_aflags & ARC_FLAG_CACHED))
+			zfs_iolimit_miss(dn->dn_objset, &bp);
 	}
 	return (1);
 no_issue:
@@ -5294,6 +5305,8 @@ dbuf_write_done(zio_t *zio, arc_buf_t *buf, void *vdb)
 		if (db->db_level == 0 && db->db_blkid != DMU_BONUS_BLKID &&
 		    db->db_data_pending->dt.dl.dr_brtwrite)
 			brt_clone_born(os->os_spa, bp);
+		else if (!BP_IS_HOLE(bp) && !BP_IS_EMBEDDED(bp))
+			zfs_iolimit_written(os, BP_GET_PSIZE(bp));
 	}
 
 	mutex_enter(&db->db_mtx);

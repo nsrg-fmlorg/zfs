@@ -339,6 +339,12 @@ zfs_prop_init(void)
 		{ NULL }
 	};
 
+	static const zprop_index_t iolimit_charge_table[] = {
+		{ "logical",	ZFS_IOLIMIT_CHARGE_LOGICAL },
+		{ "physical",	ZFS_IOLIMIT_CHARGE_PHYSICAL },
+		{ NULL }
+	};
+
 	static const zprop_index_t prefetch_table[] = {
 		{ "none",	ZFS_PREFETCH_NONE },
 		{ "metadata",	ZFS_PREFETCH_METADATA },
@@ -748,6 +754,10 @@ zfs_prop_init(void)
 	zprop_register_number(ZFS_PROP_IOLIMIT_OP_TOTAL, "iolimit_op_total",
 	    0, PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
 	    "<ops/sec> | none", "IOOPTL", B_FALSE, sfeatures);
+	zprop_register_index(ZFS_PROP_IOLIMIT_CHARGE, "iolimit_charge",
+	    ZFS_IOLIMIT_CHARGE_LOGICAL, PROP_DEFAULT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME, "logical | physical",
+	    "IOCHARGE", iolimit_charge_table, sfeatures);
 
 	/* inherit number properties */
 	zprop_register_number(ZFS_PROP_RECORDSIZE, "recordsize",

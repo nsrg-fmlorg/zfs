@@ -35,6 +35,9 @@
 #include <sys/zfs_delay.h>
 #include <sys/zfs_iolimit.h>
 #include <sys/zil_impl.h>
+#ifdef _KERNEL
+#include <sys/tsd.h>
+#endif
 
 /*
  * The following comment describes rate limiting bandwidth and operations for
@@ -84,6 +87,14 @@
  * the ds_dir->dd_iolimit_root will be set to NULL, so we know we don't
  * have to do any accounting.
  *
+ * By default the limits of a dataset charge what applications ask for. With
+ * iolimit_charge=physical they charge what is read from the disks because it
+ * was not in the ARC, and what is written after compression, instead. Reads are
+ * then charged as they happen and waited for afterwards, and writes are charged
+ * in advance at the ratio between the two seen in the recent transaction
+ * groups. The property belongs to the limits set on the same dataset; the ones
+ * of its ancestors charge in their own way.
+ *
  * How does the accounting work?
  *
  * When a request comes, we may need to consider multiple limits.
@@ -125,9 +136,44 @@
 
 struct zfs_iolimit {
 	kmutex_t	iol_lock;
+	boolean_t	iol_physical;	/* iolimit_charge=physical */
 	uint64_t	iol_limits[ZFS_IOLIMIT_NTYPES];
 	hrtime_t	iol_busy[ZFS_IOLIMIT_NTYPES];
 };
+
+/*
+ * What a request costs, for limits that charge what applications ask for and
+ * for those that charge what goes to the disks.
+ */
+typedef struct iolimit_request {
+	uint64_t	ir_logical[ZFS_IOLIMIT_NTYPES];
+	uint64_t	ir_physical[ZFS_IOLIMIT_NTYPES];
+} iolimit_request_t;
+
+/* os_iolimit_ratio is in units of 1/IOLIMIT_RATIO_ONE. */
+#define	IOLIMIT_RATIO_SHIFT	10
+#define	IOLIMIT_RATIO_ONE	(1ULL << IOLIMIT_RATIO_SHIFT)
+#define	IOLIMIT_RATIO_MIN	(IOLIMIT_RATIO_ONE / 64)
+#define	IOLIMIT_RATIO_MAX	(IOLIMIT_RATIO_ONE * 8)
+
+/* The least amount of writes to learn the ratio from. */
+#define	IOLIMIT_RATIO_SAMPLE	(1ULL << 20)
+
+static uint_t iolimit_miss_key;
+
+void
+zfs_iolimit_init(void)
+{
+
+	tsd_create(&iolimit_miss_key, NULL);
+}
+
+void
+zfs_iolimit_fini(void)
+{
+
+	tsd_destroy(&iolimit_miss_key);
+}
 
 boolean_t
 zfs_prop_is_iolimit(zfs_prop_t prop)
@@ -140,6 +186,7 @@ zfs_prop_is_iolimit(zfs_prop_t prop)
 	case ZFS_PROP_IOLIMIT_OP_READ:
 	case ZFS_PROP_IOLIMIT_OP_WRITE:
 	case ZFS_PROP_IOLIMIT_OP_TOTAL:
+	case ZFS_PROP_IOLIMIT_CHARGE:
 		return (B_TRUE);
 	default:
 		return (B_FALSE);
@@ -201,7 +248,8 @@ zfs_iolimit_free(struct zfs_iolimit *iol)
  * wait for requests charged at the old rate.
  */
 struct zfs_iolimit *
-zfs_iolimit_update(struct zfs_iolimit *iol, const uint64_t *limits)
+zfs_iolimit_update(struct zfs_iolimit *iol, const uint64_t *limits,
+    boolean_t physical)
 {
 
 	if (iolimit_is_none(limits)) {
@@ -215,11 +263,13 @@ zfs_iolimit_update(struct zfs_iolimit *iol, const uint64_t *limits)
 	}
 
 	for (int i = ZFS_IOLIMIT_FIRST; i <= ZFS_IOLIMIT_LAST; i++) {
-		if (iol->iol_limits[i] != limits[i]) {
+		if (iol->iol_limits[i] != limits[i] ||
+		    iol->iol_physical != physical) {
 			iol->iol_limits[i] = limits[i];
 			iol->iol_busy[i] = 0;
 		}
 	}
+	iol->iol_physical = physical;
 
 	return (iol);
 }
@@ -357,16 +407,30 @@ iolimit_parent(dsl_dir_t *dd, int types)
  * Charge for our request across all the types configured in this iolimit
  * structure.
  * Return the time until which the most used up of them is used up.
+ *
+ * What a read costs in physical terms is not known in advance. If there are
+ * others already waiting for the limit, it has to queue behind them, unless the
+ * thread is going to wait for its own misses (see zfs_iolimit_miss_enter()).
  */
 static hrtime_t
-iolimit_charge(struct zfs_iolimit *iol, hrtime_t now, const uint64_t *counts)
+iolimit_charge(struct zfs_iolimit *iol, hrtime_t now,
+    const iolimit_request_t *ir, boolean_t queue)
 {
+	const uint64_t *counts = iol->iol_physical ? ir->ir_physical :
+	    ir->ir_logical;
 	hrtime_t busy = now;
 
 	mutex_enter(&iol->iol_lock);
 
 	for (int i = ZFS_IOLIMIT_FIRST; i <= ZFS_IOLIMIT_LAST; i++) {
-		if (iol->iol_limits[i] == 0 || counts[i] == 0) {
+		if (iol->iol_limits[i] == 0) {
+			continue;
+		}
+		if (counts[i] == 0) {
+			if (iol->iol_physical && queue &&
+			    ir->ir_logical[i] != 0) {
+				busy = MAX(busy, iol->iol_busy[i]);
+			}
 			continue;
 		}
 
@@ -385,8 +449,10 @@ iolimit_charge(struct zfs_iolimit *iol, hrtime_t now, const uint64_t *counts)
  * Give back what a request that will not be executed was charged.
  */
 static void
-iolimit_refund(struct zfs_iolimit *iol, const uint64_t *counts)
+iolimit_refund(struct zfs_iolimit *iol, const iolimit_request_t *ir)
 {
+	const uint64_t *counts = iol->iol_physical ? ir->ir_physical :
+	    ir->ir_logical;
 
 	mutex_enter(&iol->iol_lock);
 
@@ -407,36 +473,50 @@ iolimit_refund(struct zfs_iolimit *iol, const uint64_t *counts)
  * Charge the dataset and its ancestors, and extend the wait to cover it.
  */
 static void
-iolimit_charge_all(objset_t *os, const uint64_t *counts, zfs_iolimit_wait_t *iw)
+iolimit_charge_locked(objset_t *os, const iolimit_request_t *ir,
+    boolean_t queue, zfs_iolimit_wait_t *iw)
 {
 	spa_t *spa = os->os_spa;
-	int types = iolimit_types(counts);
+	int types = iolimit_types(ir->ir_logical) |
+	    iolimit_types(ir->ir_physical);
 	hrtime_t now = gethrtime();
 
-	/*
-	 * Prevents the limits from being changed under us.
-	 */
-	rrm_enter_read(&spa->spa_iolimit_lock, FTAG);
+	ASSERT(RRM_READ_HELD(&spa->spa_iolimit_lock));
 
 	iw->iw_spa = spa;
 	iw->iw_gen = spa->spa_iolimit_gen;
 	for (dsl_dir_t *dd = iolimit_first(os, types); dd != NULL;
 	    dd = iolimit_parent(dd, types)) {
-		hrtime_t busy = iolimit_charge(dd->dd_iolimit, now, counts);
+		hrtime_t busy = iolimit_charge(dd->dd_iolimit, now, ir,
+		    queue);
 
 		/* MAX() evaluates its arguments twice. */
 		iw->iw_until = MAX(iw->iw_until, busy - IOLIMIT_BURST);
 	}
+}
 
+static void
+iolimit_charge_all(objset_t *os, const iolimit_request_t *ir,
+    zfs_iolimit_wait_t *iw)
+{
+	spa_t *spa = os->os_spa;
+	boolean_t queue = (tsd_get(iolimit_miss_key) == NULL);
+
+	/*
+	 * Prevents the limits from being changed under us.
+	 */
+	rrm_enter_read(&spa->spa_iolimit_lock, FTAG);
+	iolimit_charge_locked(os, ir, queue, iw);
 	rrm_exit(&spa->spa_iolimit_lock, FTAG);
 }
 
 static void
-iolimit_refund_all(objset_t *os, const uint64_t *counts,
+iolimit_refund_all(objset_t *os, const iolimit_request_t *ir,
     const zfs_iolimit_wait_t *iw)
 {
 	spa_t *spa = os->os_spa;
-	int types = iolimit_types(counts);
+	int types = iolimit_types(ir->ir_logical) |
+	    iolimit_types(ir->ir_physical);
 
 	rrm_enter_read(&spa->spa_iolimit_lock, FTAG);
 
@@ -444,7 +524,7 @@ iolimit_refund_all(objset_t *os, const uint64_t *counts,
 	if (iw->iw_gen == spa->spa_iolimit_gen) {
 		for (dsl_dir_t *dd = iolimit_first(os, types); dd != NULL;
 		    dd = iolimit_parent(dd, types)) {
-			iolimit_refund(dd->dd_iolimit, counts);
+			iolimit_refund(dd->dd_iolimit, ir);
 		}
 	}
 
@@ -515,6 +595,35 @@ iolimit_counts(uint64_t *counts, boolean_t write, size_t bytes,
 	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
 }
 
+/*
+ * Work out what a request costs in either way of charging. Reads are charged
+ * for in physical terms as they miss the ARC, see zfs_iolimit_miss(). Writes
+ * have to wait before anybody knows what compression makes of them, so they are
+ * charged what the recent ones turned out to take.
+ */
+static void
+iolimit_request(objset_t *os, iolimit_request_t *ir, boolean_t write,
+    size_t bytes, uint64_t operations)
+{
+	uint64_t ratio;
+
+	iolimit_counts(ir->ir_logical, write, bytes, operations);
+	if (!write) {
+		memset(ir->ir_physical, 0, sizeof (ir->ir_physical));
+		return;
+	}
+
+	atomic_add_64(&os->os_iolimit_logical, bytes);
+	ratio = atomic_load_64(&os->os_iolimit_ratio);
+	if (ratio == 0) {
+		ratio = IOLIMIT_RATIO_ONE;
+	}
+	iolimit_counts(ir->ir_physical, write,
+	    MAX(1, ((uint64_t)bytes >> IOLIMIT_RATIO_SHIFT) * ratio +
+	    ((((uint64_t)bytes & (IOLIMIT_RATIO_ONE - 1)) * ratio) >>
+	    IOLIMIT_RATIO_SHIFT)), operations);
+}
+
 static uint64_t
 iolimit_operations(size_t blocksize, size_t bytes)
 {
@@ -526,15 +635,15 @@ static int
 iolimit_charge_wait(objset_t *os, boolean_t write, size_t bytes,
     uint64_t operations)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
+	iolimit_request_t ir;
 	zfs_iolimit_wait_t iw = {0};
 	int error;
 
-	iolimit_counts(counts, write, bytes, operations);
-	iolimit_charge_all(os, counts, &iw);
+	iolimit_request(os, &ir, write, bytes, operations);
+	iolimit_charge_all(os, &ir, &iw);
 	error = iolimit_wait(&iw);
 	if (error != 0) {
-		iolimit_refund_all(os, counts, &iw);
+		iolimit_refund_all(os, &ir, &iw);
 	}
 
 	return (error);
@@ -587,11 +696,11 @@ static void
 iolimit_charge_wait_nofail(objset_t *os, boolean_t write, size_t bytes,
     uint64_t operations)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
+	iolimit_request_t ir;
 	zfs_iolimit_wait_t iw = {0};
 
-	iolimit_counts(counts, write, bytes, operations);
-	iolimit_charge_all(os, counts, &iw);
+	iolimit_request(os, &ir, write, bytes, operations);
+	iolimit_charge_all(os, &ir, &iw);
 	if (!current_is_reclaim_thread()) {
 		(void) iolimit_wait(&iw);
 	}
@@ -626,26 +735,27 @@ void
 zfs_iolimit_charge(objset_t *os, boolean_t write, size_t blocksize,
     size_t bytes, zfs_iolimit_wait_t *iw)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
+	iolimit_request_t ir;
 
 	memset(iw, 0, sizeof (*iw));
 	if (!iolimit_exists(os)) {
 		return;
 	}
 
-	iolimit_counts(counts, write, bytes, bytes == 0 ? 1 :
+	iolimit_request(os, &ir, write, bytes, bytes == 0 ? 1 :
 	    iolimit_operations(blocksize, bytes));
-	iolimit_charge_all(os, counts, iw);
+	iolimit_charge_all(os, &ir, iw);
 }
 
 /*
- * A copy is a read from one dataset and a write to the other.
+ * A copy is a read from one dataset and a write to the other. The blocks are
+ * shared, so in physical terms there is only metadata to write.
  */
 int
 zfs_iolimit_data_copy(objset_t *srcos, objset_t *dstos, size_t blocksize,
     size_t bytes)
 {
-	uint64_t rcounts[ZFS_IOLIMIT_NTYPES], wcounts[ZFS_IOLIMIT_NTYPES];
+	iolimit_request_t rir = {0}, wir = {0};
 	zfs_iolimit_wait_t iw = {0};
 	uint64_t operations;
 	int error;
@@ -656,15 +766,16 @@ zfs_iolimit_data_copy(objset_t *srcos, objset_t *dstos, size_t blocksize,
 	ASSERT3P(srcos->os_spa, ==, dstos->os_spa);
 
 	operations = iolimit_operations(blocksize, bytes);
-	iolimit_counts(rcounts, B_FALSE, bytes, operations);
-	iolimit_counts(wcounts, B_TRUE, bytes, operations);
+	iolimit_counts(rir.ir_logical, B_FALSE, bytes, operations);
+	iolimit_counts(wir.ir_logical, B_TRUE, bytes, operations);
+	iolimit_counts(wir.ir_physical, B_TRUE, 0, 1);
 
-	iolimit_charge_all(srcos, rcounts, &iw);
-	iolimit_charge_all(dstos, wcounts, &iw);
+	iolimit_charge_all(srcos, &rir, &iw);
+	iolimit_charge_all(dstos, &wir, &iw);
 	error = iolimit_wait(&iw);
 	if (error != 0) {
-		iolimit_refund_all(srcos, rcounts, &iw);
-		iolimit_refund_all(dstos, wcounts, &iw);
+		iolimit_refund_all(srcos, &rir, &iw);
+		iolimit_refund_all(dstos, &wir, &iw);
 	}
 
 	return (error);
@@ -698,4 +809,120 @@ zfs_iolimit_metadata_write_nofail(objset_t *os)
 	if (iolimit_exists(os)) {
 		iolimit_charge_wait_nofail(os, B_TRUE, 0, 1);
 	}
+}
+
+/*
+ * From here to zfs_iolimit_miss_exit(), the thread reads without waiting in
+ * advance for limits that charge physical reads. zfs_iolimit_miss_settle()
+ * makes it wait for what it has missed since the last time, so reading what is
+ * cached never waits. There is no way back from having read, so there is
+ * nothing to refund when it returns EINTR.
+ */
+void
+zfs_iolimit_miss_enter(objset_t *os, zfs_iolimit_miss_t *im)
+{
+
+	im->im_active = iolimit_exists(os);
+	if (im->im_active) {
+		memset(&im->im_iw, 0, sizeof (im->im_iw));
+		im->im_prev = tsd_get(iolimit_miss_key);
+		/* Out of memory; go without waiting for the misses. */
+		if (tsd_set(iolimit_miss_key, im) != 0)
+			im->im_active = B_FALSE;
+	}
+}
+
+int
+zfs_iolimit_miss_settle(zfs_iolimit_miss_t *im)
+{
+	int error;
+
+	if (!im->im_active || im->im_iw.iw_until == 0) {
+		return (0);
+	}
+
+	error = iolimit_wait(&im->im_iw);
+	memset(&im->im_iw, 0, sizeof (im->im_iw));
+
+	return (error);
+}
+
+void
+zfs_iolimit_miss_exit(zfs_iolimit_miss_t *im)
+{
+
+	if (im->im_active) {
+		VERIFY0(tsd_set(iolimit_miss_key, im->im_prev));
+		im->im_active = B_FALSE;
+	}
+}
+
+/*
+ * Charge for a block that had to be read because it was not in the ARC. This
+ * includes metadata and speculative prefetch, and the L2ARC counts as a disk.
+ *
+ * It is called from the middle of the DMU, so it doesn't wait, not even for the
+ * limits being changed: whoever changes them may need a read to complete.
+ */
+void
+zfs_iolimit_miss(objset_t *os, const blkptr_t *bp)
+{
+	iolimit_request_t ir;
+	zfs_iolimit_wait_t iw = {0};
+	zfs_iolimit_miss_t *im;
+	spa_t *spa = os->os_spa;
+
+	if (os->os_dsl_dataset == NULL || !iolimit_exists(os) ||
+	    BP_IS_EMBEDDED(bp) || BP_IS_HOLE(bp)) {
+		return;
+	}
+
+	memset(ir.ir_logical, 0, sizeof (ir.ir_logical));
+	iolimit_counts(ir.ir_physical, B_FALSE, BP_GET_PSIZE(bp), 1);
+
+	if (!rrm_tryenter_read(&spa->spa_iolimit_lock, FTAG)) {
+		return;
+	}
+	im = tsd_get(iolimit_miss_key);
+	iolimit_charge_locked(os, &ir, B_FALSE, im != NULL ? &im->im_iw : &iw);
+	rrm_exit(&spa->spa_iolimit_lock, FTAG);
+}
+
+/*
+ * Account for a block written on behalf of the dataset, be it data, metadata or
+ * the intent log. The size is the one after compression and before redundancy.
+ */
+void
+zfs_iolimit_written(objset_t *os, uint64_t bytes)
+{
+
+	if (os->os_dsl_dataset != NULL && iolimit_exists(os)) {
+		atomic_add_64(&os->os_iolimit_written, bytes);
+	}
+}
+
+/*
+ * A transaction group of the dataset is on disk: see how much was written for
+ * what was asked for. Requests are charged before they get into a transaction
+ * group, so the two don't match exactly in any single one of them, and hence
+ * the average. The bounds are there for the dataset not to get away with, or be
+ * stuck because of, a sample that has little to do with what comes next.
+ */
+void
+zfs_iolimit_synced(objset_t *os)
+{
+	uint64_t logical, written, ratio, sample;
+
+	if (atomic_load_64(&os->os_iolimit_logical) < IOLIMIT_RATIO_SAMPLE) {
+		return;
+	}
+
+	logical = atomic_swap_64(&os->os_iolimit_logical, 0);
+	written = atomic_swap_64(&os->os_iolimit_written, 0);
+
+	sample = MIN(written, logical * 8) / (logical >> IOLIMIT_RATIO_SHIFT);
+	sample = MIN(MAX(sample, IOLIMIT_RATIO_MIN), IOLIMIT_RATIO_MAX);
+	ratio = os->os_iolimit_ratio;
+	atomic_store_64(&os->os_iolimit_ratio, ratio == 0 ? sample :
+	    (ratio + sample) / 2);
 }

@@ -1443,6 +1443,29 @@ Just like
 limits, the
 .Sy iolimit_op
 limits are also hierarchical and applied at the VFS level.
+.It Sy iolimit_charge Ns = Ns Sy logical Ns | Ns Sy physical
+Controls what the
+.Sy iolimit_bw
+and
+.Sy iolimit_op
+limits set on this very dataset charge for, whichever descendant causes it.
+.Pp
+With
+.Sy logical ,
+the default, it is what applications ask for, as described above.
+.Pp
+With
+.Sy physical ,
+reading what is in the ARC is free.
+Every block that has to be read, including metadata and speculative prefetch,
+costs its size on disk before redundancy and one operation, also when it comes
+from an L2ARC device.
+Writes cost what they take after compression, including metadata and the intent
+log.
+As this is known only once they are written, new writes are charged at the
+ratio observed in the recent ones, so a limit is met on average and may be
+missed for a few seconds when the kind of data changes.
+Cloned blocks cost a single write operation per request.
 .It Sy exec Ns = Ns Sy on Ns | Ns Sy off
 Controls whether processes can be executed from within this file system.
 The default value is

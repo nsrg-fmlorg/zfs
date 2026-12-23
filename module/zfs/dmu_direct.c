@@ -17,6 +17,7 @@
 #include <sys/dnode.h>
 #include <sys/zfs_context.h>
 #include <sys/zfs_racct.h>
+#include <sys/zfs_iolimit.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dmu_objset.h>
 
@@ -354,6 +355,7 @@ dmu_read_abd(dnode_t *dn, uint64_t offset, uint64_t size,
 		zio_t *cio = zio_read(rio, spa, bp, mbuf, db->db.db_size,
 		    dmu_read_abd_done, NULL, ZIO_PRIORITY_SYNC_READ,
 		    ZIO_FLAG_CANFAIL | ZIO_FLAG_DIO_READ, &zb);
+		zfs_iolimit_miss(os, bp);
 		mutex_exit(&db->db_mtx);
 
 		zfs_racct_read(spa, db->db.db_size, 1, flags);
