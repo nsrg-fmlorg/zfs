@@ -1,0 +1,68 @@
+name: small
+on:
+  push:
+    branches: [snapreserve-ci, dedupauto-ci]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh fio acl attr bc lsscsi \
+            parted mandoc xxhash
+          chmod a+rx $HOME
+      - name: Build
+        run: |
+          set -o pipefail
+          ./autogen.sh >/dev/null
+          ./configure --enable-debug --with-config=all > configure.log
+          make -s -j$(nproc) 2>&1 | tee build.log
+          ! grep -E '\.[ch]:[0-9]+:[0-9]+: (warning|error):' build.log
+      - name: Style
+        continue-on-error: false
+        if: always()
+        run: |
+          make -s cstyle && make -s mancheck && make -s testscheck
+      - name: ZTS
+        if: success()
+        run: |
+          sudo ./scripts/zfs-helpers.sh -i
+          sudo ./scripts/zfs.sh
+          sudo dmesg -C
+          for t in $(cat .github/small/tests); do
+            ./scripts/zfs-tests.sh -v -T $t 2>&1 |
+              tee -a zts.log | grep -E '\[(PASS|FAIL|SKIP|KILLED)\]' || true
+          done
+          if sudo dmesg | grep -iE 'panic|VERIFY|ASSERT|BUG:|circular'; then exit 1; fi
+          ! grep -E '\[(FAIL|KILLED)\]' zts.log
+      - name: Failures
+        if: failure()
+        run: |
+          for t in $(sed -nE 's/.*functional\/(.*) \(run as.*\[(FAIL|KILLED)\]$/\1/p' zts.log | sort -u); do
+            for l in $(sudo find /var/tmp/test_results -path "*$t/std*"); do
+              echo "=== $l"; sudo sed '/Tailing last/,$d' $l | tail -40
+            done
+          done
+          sudo dmesg | tail -15
+  abi:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: ABI
+        run: |
+          (ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          ./autogen.sh; ./configure --with-config=user) > abi.log 2>&1 || { tail -20 abi.log; exit 1; }
+          make -j$(nproc) --silent >> abi.log 2>&1 || { tail -20 abi.log; exit 1; }
+          docker run -v $PWD:/source ghcr.io/openzfs/libabigail make --no-print-directory --silent checkabi

@@ -1,0 +1,4 @@
+dedup
+zpool_get
+zfs_rewrite
+bclone
