@@ -19,6 +19,7 @@
 
 #include <sys/dmu.h>
 #include <sys/fs/zfs.h>
+#include <sys/list.h>
 
 #ifdef	__cplusplus
 extern "C" {
@@ -51,6 +52,8 @@ typedef struct dsl_worm_state {
 	uint64_t	dws_required;		/* DSL_WORM_REQUIRED_* */
 	uint64_t	dws_hold;		/* object of WORM_HOLD */
 	uint64_t	dws_nholds;
+	uint64_t	dws_append;		/* object of WORM_APPEND */
+	uint64_t	dws_nappends;
 } dsl_worm_state_t;
 
 /*
@@ -109,6 +112,14 @@ typedef struct dsl_worm_recv {
 	uint64_t	dwr_clock;
 	uint64_t	dwr_last_obj;	/* the last answer, or zero */
 	boolean_t	dwr_last_retained;
+	/*
+	 * The files that can be appended to, and what the stream has written
+	 * to in them.
+	 */
+	uint64_t	dwr_append;	/* its WORM_APPEND */
+	boolean_t	dwr_raw;
+	boolean_t	dwr_resumed;
+	list_t		dwr_touched;	/* dsl_worm_touched_t */
 } dsl_worm_recv_t;
 
 int dsl_worm_send_info(struct dsl_dataset *ds, uint64_t *clock,
@@ -116,8 +127,11 @@ int dsl_worm_send_info(struct dsl_dataset *ds, uint64_t *clock,
 int dsl_worm_recv_info(nvlist_t *nvl, uint64_t *clock);
 int dsl_worm_replace_check(struct dsl_dataset *ds);
 int dsl_worm_recv_open(struct dsl_dataset *ds, dsl_worm_recv_t *dwr);
+void dsl_worm_recv_close(dsl_worm_recv_t *dwr);
 boolean_t dsl_worm_recv_retained(dsl_worm_recv_t *dwr, uint64_t object);
-int dsl_worm_recv_verify(const dsl_worm_recv_t *dwr, objset_t *os);
+int dsl_worm_recv_write_check(dsl_worm_recv_t *dwr, uint64_t object,
+    uint64_t offset);
+int dsl_worm_recv_verify(dsl_worm_recv_t *dwr, objset_t *os);
 int dsl_worm_recv_end_check(struct dsl_dataset *head,
     struct dsl_dataset *newds);
 void dsl_worm_recv_end_sync(struct dsl_dataset *ds, struct dsl_dataset *newds,

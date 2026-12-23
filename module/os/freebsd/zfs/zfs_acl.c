@@ -2048,8 +2048,13 @@ zfs_zaccess_dataset_check(znode_t *zp, uint32_t v4_mode)
 		return (SET_ERROR(EPERM));
 	}
 
-	/* Whether it can be removed is up to zfs_zaccess_delete(). */
-	if ((v4_mode & WRITE_MASK & ~ACE_DELETE) && zfs_worm_frozen(zp))
+	/*
+	 * Whether it can be removed is up to zfs_zaccess_delete(), and whether
+	 * it is really opened to append is up to zfs_open().
+	 */
+	if ((v4_mode & WRITE_MASK & ~ACE_DELETE) && zfs_worm_frozen(zp) &&
+	    (!zfs_worm_append_only(zp) || (v4_mode & WRITE_MASK &
+	    ~(ACE_DELETE | ACE_WRITE_DATA | ACE_APPEND_DATA))))
 		return (SET_ERROR(EPERM));
 
 	/*

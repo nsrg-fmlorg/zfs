@@ -316,6 +316,8 @@ fp_take(const char *path, fp_t *fp)
 		why = "not a file on ZFS, or WORM is not supported";
 	else if ((zwa.zwa_state & ZFS_WORM_STATE_COMMITTED) == 0)
 		why = "the file is not committed";
+	else if (zwa.zwa_state & ZFS_WORM_STATE_APPEND)
+		why = "the file can still be appended to";
 	else if ((error = fp_hash_contents(fd, fp->fp_value[FP_SHA256])) == 0)
 		error = fp_hash_xattrs(fd, fp->fp_value[FP_XATTRS]);
 	if (fd >= 0)

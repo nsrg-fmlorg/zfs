@@ -673,7 +673,8 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	 * Intentionally allow ZFS_READONLY through here.
 	 * See zfs_zaccess_common()
 	 */
-	if ((zp->z_pflags & ZFS_IMMUTABLE) || zfs_worm_frozen(zp) ||
+	if ((zp->z_pflags & ZFS_IMMUTABLE) || (zfs_worm_frozen(zp) &&
+	    !(zfs_worm_append_only(zp) && (ioflag & O_APPEND))) ||
 	    ((zp->z_pflags & ZFS_APPENDONLY) && !(ioflag & O_APPEND) &&
 	    (zfs_uio_offset(uio) < zp->z_size))) {
 		zfs_exit(zfsvfs, FTAG);

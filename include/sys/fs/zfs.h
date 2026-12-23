@@ -1816,7 +1816,8 @@ typedef enum {
 	ZFS_WORM_CMD_COMMIT = 1,	/* commit, or extend the retention */
 	ZFS_WORM_CMD_HOLD = 2,
 	ZFS_WORM_CMD_RELEASE = 3,	/* the hold */
-	ZFS_WORM_CMD_EXPIRE = 4		/* end the retention now */
+	ZFS_WORM_CMD_EXPIRE = 4,	/* end the retention now */
+	ZFS_WORM_CMD_APPEND = 5		/* commit, but allow to append */
 } zfs_worm_cmd_t;
 
 typedef struct zfs_worm_args {
@@ -1841,6 +1842,7 @@ typedef struct zfs_worm_args {
 #define	ZFS_WORM_STATE_COMMITTED	0x1	/* cannot be changed */
 #define	ZFS_WORM_STATE_RETAINED		0x2	/* cannot be removed */
 #define	ZFS_WORM_STATE_HELD		0x4	/* the same, by a hold */
+#define	ZFS_WORM_STATE_APPEND		0x8	/* can be appended to */
 
 /* zwa_period, zwa_expiry and zwa_remaining */
 #define	ZFS_WORM_FOREVER		UINT64_MAX

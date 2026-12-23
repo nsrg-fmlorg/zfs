@@ -3548,7 +3548,7 @@ skip:
 	 * The record is resent when the retention was extended, but neither
 	 * the contents nor the kind of object can be a different one.
 	 */
-	if ((do_free_range || drro->drr_type != doi->doi_type ||
+	if ((drro->drr_type != doi->doi_type ||
 	    drro->drr_bonustype != doi->doi_bonus_type ||
 	    (rwa->raw && drro->drr_maxblkid + 1 <
 	    doi->doi_max_offset / doi->doi_data_block_size)) &&
@@ -3556,6 +3556,10 @@ skip:
 		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 
 	if (do_free_range) {
+		err = dsl_worm_recv_write_check(&rwa->worm, drro->drr_object,
+		    0);
+		if (err != 0)
+			return (err);
 		err = dmu_free_long_range(rwa->os, drro->drr_object,
 		    0, DMU_OBJECT_END);
 		if (err != 0)
@@ -4279,8 +4283,10 @@ receive_process_write_record(struct receive_writer_arg *rwa,
 		return (SET_ERROR(EINVAL));
 	}
 
-	if (dsl_worm_recv_retained(&rwa->worm, drrw->drr_object))
-		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+	err = dsl_worm_recv_write_check(&rwa->worm, drrw->drr_object,
+	    drrw->drr_offset);
+	if (err != 0)
+		return (err);
 
 	struct receive_record_arg *first_rrd = list_head(&rwa->write_batch);
 	struct drr_write *first_drrw = NULL;
@@ -4324,8 +4330,10 @@ receive_write_embedded(struct receive_writer_arg *rwa,
 	if (err != 0)
 		return (err);
 
-	if (dsl_worm_recv_retained(&rwa->worm, drrwe->drr_object))
-		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+	err = dsl_worm_recv_write_check(&rwa->worm, drrwe->drr_object,
+	    drrwe->drr_offset);
+	if (err != 0)
+		return (err);
 
 	if (drrwe->drr_object > rwa->max_object)
 		rwa->max_object = drrwe->drr_object;
@@ -4528,9 +4536,12 @@ receive_free(struct receive_writer_arg *rwa, struct drr_free *drrf)
 		return (SET_ERROR(EINVAL));
 
 	/* What is past the end is always freed along with the object. */
-	if (drrf->drr_offset < doi.doi_max_offset &&
-	    dsl_worm_recv_retained(&rwa->worm, drrf->drr_object))
-		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+	if (drrf->drr_offset < doi.doi_max_offset) {
+		err = dsl_worm_recv_write_check(&rwa->worm, drrf->drr_object,
+		    drrf->drr_offset);
+		if (err != 0)
+			return (err);
+	}
 
 	if (drrf->drr_object > rwa->max_object)
 		rwa->max_object = drrf->drr_object;
@@ -5479,7 +5490,6 @@ int
 dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 {
 	int err = 0;
-	dsl_worm_recv_t worm = { 0 };
 	struct receive_writer_arg *rwa = kmem_zalloc(sizeof (*rwa), KM_SLEEP);
 
 	if (dsl_dataset_has_resume_receive_state(drc->drc_ds)) {
@@ -5559,8 +5569,12 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	 */
 	dsl_pool_config_enter(drc->drc_ds->ds_dir->dd_pool, FTAG);
 	drc->drc_max_blksz = dsl_dataset_max_blksz(drc->drc_ds);
-	if (!drc->drc_newfs && !drc->drc_heal && drc->drc_fromsnapobj != 0)
-		err = dsl_worm_recv_open(drc->drc_ds, &worm);
+	if (!drc->drc_newfs && !drc->drc_heal && drc->drc_fromsnapobj != 0) {
+		rwa->worm.dwr_raw = drc->drc_raw;
+		rwa->worm.dwr_resumed = (drc->drc_featureflags &
+		    DMU_BACKUP_FEATURE_RESUMING) != 0;
+		err = dsl_worm_recv_open(drc->drc_ds, &rwa->worm);
+	}
 	dsl_pool_config_exit(drc->drc_ds->ds_dir->dd_pool, FTAG);
 	if (err != 0)
 		goto out;
@@ -5604,7 +5618,6 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	rwa->spill = drc->drc_spill;
 	rwa->featureflags = drc->drc_featureflags;
 	rwa->full = (drc->drc_drr_begin->drr_u.drr_begin.drr_fromguid == 0);
-	rwa->worm = worm;
 	if (drc->drc_heal) {
 		rwa->heal_pio = zio_root(drc->drc_os->os_spa, NULL, NULL,
 		    ZIO_FLAG_GODFATHER);
@@ -5708,7 +5721,8 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	if (err == 0)
 		err = rwa->err;
 	if (err == 0)
-		err = dsl_worm_recv_verify(&worm, drc->drc_os);
+		err = dsl_worm_recv_verify(&rwa->worm, drc->drc_os);
+	dsl_worm_recv_close(&rwa->worm);
 	if (err == 0 && drc->drc_raw && !drc->drc_heal)
 		err = receive_reset_accounting(rwa->os);
 

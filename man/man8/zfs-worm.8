@@ -24,6 +24,10 @@
 .Op Fl r Ar period
 .Ar file Ns …
 .Nm zfs
+.Cm worm append
+.Op Fl r Ar period
+.Ar file Ns …
+.Nm zfs
 .Cm worm status
 .Op Fl p
 .Ar file Ns …
@@ -98,6 +102,22 @@ A file cannot be committed if it has more than one hard link, if it is mapped
 for writing by a process, or if it has the immutable, append-only, or nounlink
 flag.
 Processes that have the file open for writing get an error on the next write.
+.It Xo
+.Nm zfs
+.Cm worm append
+.Op Fl r Ar period
+.Ar file Ns …
+.Xc
+Commit the files like
+.Nm zfs Cm worm commit ,
+except that it is still possible to append to them, as for a log.
+What has been written cannot be changed or taken away.
+To append, a process has to open the file in append mode.
+.Nm zfs Cm worm commit
+ends this, and without
+.Fl r
+it does not make the file expire any earlier.
+Until then there is no fingerprint of the file.
 .It Xo
 .Nm zfs
 .Cm worm status
@@ -259,6 +279,8 @@ be renamed while they are empty, as the path of a file tells what it is.
 .Ss File systems and snapshots
 A file system cannot be destroyed, nor rolled back to a snapshot from before a
 commit, if it has files that are still retained.
+If any of its files can be appended to, it cannot be rolled back at all after it
+was changed.
 In
 .Sy enterprise
 mode a user who is allowed to can set the
@@ -278,12 +300,17 @@ Receiving an incremental stream fails if it would change or remove files that
 are still retained on the receiving side, even if they have expired where it was
 sent from.
 It can be received when they have expired on both sides.
+For files that can be appended to, the receiving side checks that they still
+begin with what it has.
+With a raw stream it only can tell that nothing was written before the last
+block of what it has.
 Holds are the same as on the sending side.
 .Ss The log
 A pool with WORM file systems has a log of what was done to them:
 .Bl -tag -compact -offset 4n -width "autocommit"
-.It Sy commit , autocommit , extend
+.It Sy commit , append , autocommit , extend
 A file was committed, or its retention was extended.
+What is appended to a file is not recorded.
 .It Sy remove
 A committed file was removed after it had expired.
 .It Sy hold , release

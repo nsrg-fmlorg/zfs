@@ -222,6 +222,12 @@ zfs_open(vnode_t **vpp, int flag, cred_t *cr)
 		return (SET_ERROR(EPERM));
 	}
 
+	if ((flag & FWRITE) && (error = zfs_worm_check_open(zp,
+	    (flag & FAPPEND) != 0)) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+
 	/*
 	 * Keep a count of the synchronous opens in the znode.  On first
 	 * synchronous open we must convert all previous async transactions
@@ -329,7 +335,8 @@ zfs_ioctl_setxattr(vnode_t *vp, zfsxattr_t *fsx, cred_t *cr)
  * zfs_getattr() reports.
  */
 static int
-zfs_ioctl_worm_commit(vnode_t *vp, uint64_t period, cred_t *cr)
+zfs_ioctl_worm_commit(vnode_t *vp, uint64_t period, boolean_t append,
+    cred_t *cr)
 {
 	znode_t *zp = VTOZ(vp);
 	vm_object_t object = vp->v_object;
@@ -355,7 +362,7 @@ zfs_ioctl_worm_commit(vnode_t *vp, uint64_t period, cred_t *cr)
 	if (zn_has_cached_data(zp, 0, OFF_MAX))
 		zn_flush_cached_data(zp, B_TRUE);
 
-	return (zfs_worm_commit(zp, period));
+	return (zfs_worm_commit(zp, period, append));
 }
 
 /*
@@ -397,8 +404,10 @@ zfs_ioctl_worm(vnode_t *vp, zfs_worm_args_t *args, cred_t *cr)
 	    LK_SHARED : LK_EXCLUSIVE);
 	if (error != 0)
 		return (error);
-	if (args->zwa_cmd == ZFS_WORM_CMD_COMMIT)
-		error = zfs_ioctl_worm_commit(vp, args->zwa_period, cr);
+	if (args->zwa_cmd == ZFS_WORM_CMD_COMMIT ||
+	    args->zwa_cmd == ZFS_WORM_CMD_APPEND)
+		error = zfs_ioctl_worm_commit(vp, args->zwa_period,
+		    args->zwa_cmd == ZFS_WORM_CMD_APPEND, cr);
 	else if (args->zwa_cmd != ZFS_WORM_CMD_STATUS)
 		error = zfs_worm_admin(VTOZ(vp), args->zwa_cmd, cr);
 	if (error == 0)

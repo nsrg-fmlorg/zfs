@@ -1348,7 +1348,7 @@ zpl_ioctl_getfsuuid(struct file *filp, void __user *arg)
  * writing, and write back what was changed that way.
  */
 static int
-zpl_worm_commit(struct file *filp, uint64_t period)
+zpl_worm_commit(struct file *filp, uint64_t period, boolean_t append)
 {
 	struct inode *ip = file_inode(filp);
 	struct address_space *mapping = ip->i_mapping;
@@ -1371,7 +1371,7 @@ zpl_worm_commit(struct file *filp, uint64_t period)
 	err = filemap_write_and_wait(mapping);
 	if (err == 0) {
 		cookie = spl_fstrans_mark();
-		err = -zfs_worm_commit(ITOZ(ip), period);
+		err = -zfs_worm_commit(ITOZ(ip), period, append);
 		spl_fstrans_unmark(cookie);
 	}
 
@@ -1419,8 +1419,10 @@ zpl_ioctl_worm(struct file *filp, void __user *arg)
 	if (err)
 		return (err);
 
-	if (args.zwa_cmd == ZFS_WORM_CMD_COMMIT) {
-		err = zpl_worm_commit(filp, args.zwa_period);
+	if (args.zwa_cmd == ZFS_WORM_CMD_COMMIT ||
+	    args.zwa_cmd == ZFS_WORM_CMD_APPEND) {
+		err = zpl_worm_commit(filp, args.zwa_period,
+		    args.zwa_cmd == ZFS_WORM_CMD_APPEND);
 	} else if (args.zwa_cmd != ZFS_WORM_CMD_STATUS) {
 		cookie = spl_fstrans_mark();
 		err = -zfs_worm_admin(ITOZ(file_inode(filp)), args.zwa_cmd,

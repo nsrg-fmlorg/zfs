@@ -128,7 +128,12 @@ worm_strerror(uint32_t cmd, int error)
 	default:
 		break;
 	}
-	if (cmd != ZFS_WORM_CMD_COMMIT)
+	if (cmd == ZFS_WORM_CMD_APPEND && error == EPERM)
+		return ("not the owner, retention cannot be shortened, the "
+		    "file is committed for good, or it has the immutable, "
+		    "append-only or nounlink flag");
+	if (cmd != ZFS_WORM_CMD_COMMIT && cmd != ZFS_WORM_CMD_APPEND &&
+	    error != ERANGE)
 		return (strerror(error));
 
 	switch (error) {
@@ -159,6 +164,7 @@ static const char *const worm_cmd_names[] = {
 	[ZFS_WORM_CMD_HOLD] = "hold",
 	[ZFS_WORM_CMD_RELEASE] = "release",
 	[ZFS_WORM_CMD_EXPIRE] = "remove",
+	[ZFS_WORM_CMD_APPEND] = "commit",
 };
 
 /*
@@ -188,8 +194,11 @@ worm_ioctl(const char *path, zfs_worm_args_t *zwa)
 	return (error);
 }
 
+/*
+ * A command with an optional period, for every file.
+ */
 static int
-worm_do_commit(int argc, char **argv)
+worm_do_period(int argc, char **argv, uint32_t cmd)
 {
 	uint64_t period = 0;
 	int c, ret = 0;
@@ -222,7 +231,7 @@ worm_do_commit(int argc, char **argv)
 
 	for (int i = 0; i < argc; i++) {
 		zfs_worm_args_t zwa = {
-			.zwa_cmd = ZFS_WORM_CMD_COMMIT,
+			.zwa_cmd = cmd,
 			.zwa_period = period,
 		};
 
@@ -233,6 +242,18 @@ worm_do_commit(int argc, char **argv)
 	return (ret);
 }
 
+static int
+worm_do_commit(int argc, char **argv)
+{
+	return (worm_do_period(argc, argv, ZFS_WORM_CMD_COMMIT));
+}
+
+static int
+worm_do_append(int argc, char **argv)
+{
+	return (worm_do_period(argc, argv, ZFS_WORM_CMD_APPEND));
+}
+
 static const char *
 worm_state_name(uint64_t state)
 {
@@ -240,6 +261,8 @@ worm_state_name(uint64_t state)
 		return ("-");
 	if (state & ZFS_WORM_STATE_HELD)
 		return ("held");
+	if (state & ZFS_WORM_STATE_APPEND)
+		return ("append");
 
 	return ((state & ZFS_WORM_STATE_RETAINED) ? "retained" : "expired");
 }
@@ -458,6 +481,7 @@ typedef struct worm_command {
 } worm_command_t;
 
 static const worm_command_t worm_commands[] = {
+	{ "append",	worm_do_append },
 	{ "commit",	worm_do_commit },
 	{ "fingerprint", zfs_worm_do_fingerprint },
 	{ "hold",	worm_do_hold },

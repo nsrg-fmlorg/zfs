@@ -38,11 +38,22 @@ zfs_worm_frozen(const znode_t *zp)
 	return ((zp->z_pflags & ZFS_WORM) != 0 && !ZTOZSB(zp)->z_replay);
 }
 
+/*
+ * Whether that does not apply to writing to the end of the file.
+ */
+static inline boolean_t
+zfs_worm_append_only(const znode_t *zp)
+{
+	return ((zp->z_pflags & (ZFS_WORM | ZFS_WORM_APPEND)) ==
+	    (ZFS_WORM | ZFS_WORM_APPEND));
+}
+
+int zfs_worm_check_open(znode_t *zp, boolean_t append);
 int zfs_worm_check_remove(znode_t *dzp, znode_t *zp);
 nvlist_t *zfs_worm_remove_begin(znode_t *zp);
 void zfs_worm_remove_end(znode_t *zp, nvlist_t *nvl, int result, dmu_tx_t *tx);
 int zfs_worm_check_rename(znode_t *szp, znode_t *tzp, boolean_t exchange);
-int zfs_worm_commit(znode_t *zp, uint64_t period);
+int zfs_worm_commit(znode_t *zp, uint64_t period, boolean_t append);
 int zfs_worm_admin(znode_t *zp, uint32_t cmd, cred_t *cr);
 int zfs_worm_check_args(const zfs_worm_args_t *zwa);
 int zfs_worm_status(znode_t *zp, zfs_worm_args_t *zwa);

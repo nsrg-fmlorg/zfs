@@ -64,6 +64,12 @@ extern "C" {
  */
 #define	ZFS_WORM		0x0001000000000000ull
 
+/*
+ * Only together with ZFS_WORM: something can still be written to the end of the
+ * file, until it is committed for good.
+ */
+#define	ZFS_WORM_APPEND		0x0002000000000000ull
+
 #define	ZFS_ATTR_SET(zp, attr, value, pflags, tx) \
 { \
 	if (value) \
@@ -169,6 +175,7 @@ extern "C" {
 #define	ZFS_WORM_SEQ		"WORM_SEQ"
 #define	ZFS_WORM_REQUIRED	"WORM_REQUIRED"
 #define	ZFS_WORM_HOLD		"WORM_HOLD"
+#define	ZFS_WORM_APPENDS	"WORM_APPEND"
 #define	ZFS_WORM_PENDING	"WORM_PENDING"
 #define	ZFS_WORM_SCAN		"WORM_SCAN"
 

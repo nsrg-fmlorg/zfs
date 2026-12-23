@@ -420,6 +420,7 @@ get_usage(zfs_help_t idx)
 		    "[-l <length>] <directory|file ...>\n");
 	case HELP_WORM:
 		return ("\tworm commit [-r <period>] <file ...>\n"
+		    "\tworm append [-r <period>] <file ...>\n"
 		    "\tworm status [-p] <file ...>\n"
 		    "\tworm hold <file ...>\n"
 		    "\tworm release <file ...>\n"

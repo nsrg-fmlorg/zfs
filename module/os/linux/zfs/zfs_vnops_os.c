@@ -188,6 +188,12 @@ zfs_open(struct inode *ip, int mode, int flag, cred_t *cr)
 		return (SET_ERROR(EPERM));
 	}
 
+	if (blk_mode_is_open_write(mode) && (error = zfs_worm_check_open(zp,
+	    (flag & O_APPEND) != 0)) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+
 	/*
 	 * Honor the DOS read-only attribute (ZFS_READONLY) as if the ACL did
 	 * not grant write access, so a privileged caller may still write, as

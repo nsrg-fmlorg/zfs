@@ -23,11 +23,14 @@
 #include <sys/dsl_pool.h>
 #include <sys/dsl_synctask.h>
 #include <sys/dsl_worm.h>
+#include <sys/sa.h>
+#include <sys/sa_impl.h>
 #include <sys/spa.h>
 #include <sys/spa_impl.h>
 #include <sys/zap.h>
 #include <sys/zfeature.h>
 #include <sys/zfs_znode.h>
+#include <sys/zfs_sa.h>
 #include <zfs_prop.h>
 
 /*
@@ -368,12 +371,18 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_REQUIRED,
 	    &dws->dws_required)) != 0 ||
 	    (error = dsl_worm_state_obj(os, ZFS_WORM_HOLD,
-	    &dws->dws_hold)) != 0)
+	    &dws->dws_hold)) != 0 ||
+	    (error = dsl_worm_state_obj(os, ZFS_WORM_APPENDS,
+	    &dws->dws_append)) != 0)
 		return (error);
 
 	dws->dws_nholds = 0;
 	if (dws->dws_hold != 0 &&
 	    (error = zap_count(os, dws->dws_hold, &dws->dws_nholds)) != 0)
+		return (error);
+	dws->dws_nappends = 0;
+	if (dws->dws_append != 0 &&
+	    (error = zap_count(os, dws->dws_append, &dws->dws_nappends)) != 0)
 		return (error);
 
 	if (dsl_worm_state_unknown(dws)) {
@@ -432,6 +441,19 @@ dsl_worm_state_retained(dsl_dataset_t *ds, const dsl_worm_state_t *dws)
 }
 
 /*
+ * Whether ds may have something to be kept that is not in its latest snapshot.
+ * What was appended to files is not counted by dws_seq, so where there are such
+ * files any change counts.
+ */
+static boolean_t
+dsl_worm_changed(dsl_dataset_t *ds, const dsl_worm_state_t *dws,
+    const dsl_worm_state_t *sdws)
+{
+	return (dws->dws_seq != sdws->dws_seq || (dws->dws_nappends != 0 &&
+	    dsl_dataset_modified_since_snap(ds, ds->ds_prev)));
+}
+
+/*
  * Check whether a head dataset can be destroyed.  Its snapshots always can, as
  * the head has every file of theirs that has to be kept.  For the same reason
  * a clone can be destroyed in which nothing was committed since it was
@@ -454,7 +476,7 @@ dsl_worm_destroy_check(dsl_dataset_t *ds)
 		error = dsl_worm_ds_state_get(ds->ds_prev, &odws);
 		if (error != 0)
 			return (error);
-		if (odws.dws_seq == dws.dws_seq &&
+		if (!dsl_worm_changed(ds, &dws, &odws) &&
 		    !dsl_worm_state_unknown(&dws))
 			return (0);
 	}
@@ -478,7 +500,8 @@ dsl_worm_rollback_check(dsl_dataset_t *ds)
 
 	if ((dws.dws_mode == ZFS_WORM_COMPLIANCE &&
 	    sdws.dws_mode != ZFS_WORM_COMPLIANCE) ||
-	    (dws.dws_seq != sdws.dws_seq && dsl_worm_state_retained(ds, &dws)))
+	    (dsl_worm_changed(ds, &dws, &sdws) &&
+	    dsl_worm_state_retained(ds, &dws)))
 		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 
 	return (0);
@@ -584,9 +607,21 @@ dsl_worm_checkpoint_rewind_check(spa_t *spa)
  * Holds are not compared.  They follow the sender, as releasing one takes no
  * more than receiving a stream does.
  *
+ * Files that can be appended to are an exception, as they do change.  Whatever
+ * the stream writes to them is let through at first, except that a raw one must
+ * not write before the last block that was there.  Then, once everything has
+ * been received, what was there before is compared.  For a raw stream that is
+ * not possible, so the end of what the last block had is up to the sender.
+ *
  * Attributes like the owner, which are in the same record as the expiry, are
  * not compared.
  */
+typedef struct dsl_worm_touched {
+	list_node_t	dwt_node;
+	uint64_t	dwt_object;
+	uint64_t	dwt_offset;	/* nothing was written before this */
+} dsl_worm_touched_t;
+
 int
 dsl_worm_send_info(dsl_dataset_t *ds, uint64_t *clock, uint64_t *required)
 {
@@ -661,6 +696,9 @@ dsl_worm_recv_open(dsl_dataset_t *ds, dsl_worm_recv_t *dwr)
 
 	/* This does not advance, which can only refuse more than needed. */
 	dwr->dwr_clock = dsl_worm_clock(base);
+	dwr->dwr_append = dws.dws_append;
+	list_create(&dwr->dwr_touched, sizeof (dsl_worm_touched_t),
+	    offsetof(dsl_worm_touched_t, dwt_node));
 
 	return (dsl_worm_files_obj(dwr->dwr_os, &dwr->dwr_files));
 }
@@ -685,11 +723,236 @@ dsl_worm_recv_retained(dsl_worm_recv_t *dwr, uint64_t object)
 	return (dwr->dwr_last_retained);
 }
 
+void
+dsl_worm_recv_close(dsl_worm_recv_t *dwr)
+{
+	dsl_worm_touched_t *dwt;
+
+	if (dwr->dwr_os == NULL)
+		return;
+
+	while ((dwt = list_remove_head(&dwr->dwr_touched)) != NULL)
+		kmem_free(dwt, sizeof (*dwt));
+	list_destroy(&dwr->dwr_touched);
+	dwr->dwr_os = NULL;
+}
+
+/*
+ * Whether the file could be appended to in the snapshot.
+ */
+static int
+dsl_worm_recv_appendable(const dsl_worm_recv_t *dwr, uint64_t object)
+{
+	uint64_t since;
+	int error;
+
+	if (dwr->dwr_append == 0)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
+	error = zap_lookup_int_key(dwr->dwr_os, dwr->dwr_append, object,
+	    &since);
+
+	return (error == ENOENT ? SET_ERROR(ZFS_ERR_WORM_RETAINED) : error);
+}
+
+/*
+ * Check whether the stream can change an object from offset on.  Records come
+ * in the order of the objects, so what was touched last is most likely the one.
+ */
+int
+dsl_worm_recv_write_check(dsl_worm_recv_t *dwr, uint64_t object,
+    uint64_t offset)
+{
+	dsl_worm_touched_t *dwt;
+	dmu_object_info_t doi;
+	int error;
+
+	if (!dsl_worm_recv_retained(dwr, object))
+		return (0);
+
+	for (dwt = list_tail(&dwr->dwr_touched); dwt != NULL;
+	    dwt = list_prev(&dwr->dwr_touched, dwt)) {
+		if (dwt->dwt_object <= object)
+			break;
+	}
+	if (dwt != NULL && dwt->dwt_object == object &&
+	    dwt->dwt_offset <= offset)
+		return (0);
+
+	if ((error = dsl_worm_recv_appendable(dwr, object)) != 0 ||
+	    (error = dmu_object_info(dwr->dwr_os, object, &doi)) != 0)
+		return (error);
+	if (dwr->dwr_raw && doi.doi_max_offset > doi.doi_data_block_size &&
+	    offset < doi.doi_max_offset - doi.doi_data_block_size)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
+	if (dwt == NULL || dwt->dwt_object != object) {
+		dsl_worm_touched_t *new = kmem_alloc(sizeof (*new), KM_SLEEP);
+
+		new->dwt_object = object;
+		list_insert_after(&dwr->dwr_touched, dwt, new);
+		dwt = new;
+	}
+	dwt->dwt_offset = offset;
+
+	return (0);
+}
+
+/*
+ * The size of a file, for which there need not be a znode.  All layouts begin
+ * with the same attributes, see zpl_get_file_info().
+ */
+static int
+dsl_worm_file_size(objset_t *os, uint64_t object, uint64_t *size)
+{
+	const sa_hdr_phys_t *sap;
+	sa_hdr_phys_t sa;
+	dmu_object_info_t doi;
+	dmu_buf_t *db;
+	int error, hdrsize;
+
+	error = dmu_bonus_hold(os, object, FTAG, &db);
+	if (error != 0)
+		return (error);
+
+	dmu_object_info_from_db(db, &doi);
+	sap = db->db_data;
+	error = SET_ERROR(EINVAL);
+	if (doi.doi_bonus_type != DMU_OT_SA ||
+	    doi.doi_bonus_size < sizeof (sa) + SA_SIZE_OFFSET + sizeof (*size))
+		goto out;
+
+	sa = *sap;
+	if (sa.sa_magic == BSWAP_32(SA_MAGIC))
+		sa.sa_layout_info = BSWAP_16(sa.sa_layout_info);
+	else if (sa.sa_magic != SA_MAGIC)
+		goto out;
+	hdrsize = sa_hdrsize(&sa);
+	if (hdrsize < sizeof (sa) ||
+	    doi.doi_bonus_size < hdrsize + SA_SIZE_OFFSET + sizeof (*size))
+		goto out;
+
+	memcpy(size, (const char *)sap + hdrsize + SA_SIZE_OFFSET,
+	    sizeof (*size));
+	if (sa.sa_magic != SA_MAGIC)
+		*size = BSWAP_64(*size);
+	error = 0;
+out:
+	dmu_buf_rele(db, FTAG);
+	return (error);
+}
+
+/*
+ * Check that a file still begins with what was there from offset on.
+ */
+static int
+dsl_worm_recv_compare(const dsl_worm_recv_t *dwr, objset_t *os,
+    uint64_t object, uint64_t offset)
+{
+	uint64_t size, newsize, len;
+	char *old, *new;
+	int error;
+
+	if ((error = dsl_worm_file_size(dwr->dwr_os, object, &size)) != 0 ||
+	    (error = dsl_worm_file_size(os, object, &newsize)) != 0)
+		return (error);
+	if (newsize < size)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
+	old = vmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
+	new = vmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
+	for (; error == 0 && offset < size; offset += len) {
+		len = MIN(size - offset, SPA_OLD_MAXBLOCKSIZE);
+		error = dmu_read(dwr->dwr_os, object, offset, len, old,
+		    DMU_READ_PREFETCH);
+		if (error == 0) {
+			error = dmu_read(os, object, offset, len, new,
+			    DMU_READ_PREFETCH);
+		}
+		if (error == 0 && memcmp(old, new, len) != 0)
+			error = SET_ERROR(ZFS_ERR_WORM_RETAINED);
+	}
+	vmem_free(new, SPA_OLD_MAXBLOCKSIZE);
+	vmem_free(old, SPA_OLD_MAXBLOCKSIZE);
+
+	return (error);
+}
+
+/*
+ * Compare what the stream has written to.  If it was resumed, that is only
+ * known for the last part of it, so compare every file that can be appended to.
+ */
+static int
+dsl_worm_recv_compare_all(dsl_worm_recv_t *dwr, objset_t *os)
+{
+	zap_cursor_t zc;
+	zap_attribute_t *za;
+	uint64_t object;
+	int error = 0;
+
+	if (!dwr->dwr_resumed) {
+		for (dsl_worm_touched_t *dwt = list_head(&dwr->dwr_touched);
+		    error == 0 && dwt != NULL;
+		    dwt = list_next(&dwr->dwr_touched, dwt)) {
+			error = dsl_worm_recv_compare(dwr, os, dwt->dwt_object,
+			    dwt->dwt_offset);
+		}
+		return (error);
+	}
+
+	za = zap_attribute_alloc();
+	for (zap_cursor_init(&zc, dwr->dwr_os, dwr->dwr_append);
+	    (error = zap_cursor_retrieve(&zc, za)) == 0;
+	    zap_cursor_advance(&zc)) {
+		object = zfs_strtonum(za->za_name, NULL);
+		if (!dsl_worm_recv_retained(dwr, object))
+			continue;
+		error = dsl_worm_recv_compare(dwr, os, object, 0);
+		if (error != 0)
+			break;
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
+
+	return (error == ENOENT ? 0 : error);
+}
+
+/*
+ * The snapshot is not owned by anybody, so its key is not there for reading its
+ * files unless that is asked for.
+ */
+static int
+dsl_worm_recv_verify_appended(dsl_worm_recv_t *dwr, objset_t *os)
+{
+	dsl_dataset_t *base = dmu_objset_ds(dwr->dwr_os);
+	dsl_pool_t *dp = dmu_objset_pool(dwr->dwr_os);
+	spa_t *spa = dp->dp_spa;
+	int error;
+
+	if (dwr->dwr_append == 0 || dwr->dwr_raw)
+		return (0);
+	if (!dwr->dwr_resumed && list_is_empty(&dwr->dwr_touched))
+		return (0);
+
+	if (!dwr->dwr_os->os_encrypted)
+		return (dsl_worm_recv_compare_all(dwr, os));
+
+	dsl_pool_config_enter(dp, FTAG);
+	error = spa_keystore_create_mapping(spa, base, FTAG, NULL);
+	dsl_pool_config_exit(dp, FTAG);
+	if (error != 0)
+		return (error);
+	error = dsl_worm_recv_compare_all(dwr, os);
+	(void) spa_keystore_remove_mapping(spa, base->ds_object, FTAG);
+
+	return (error);
+}
+
 /*
  * Check that everything that was retained still is, and for no less time.
  */
 int
-dsl_worm_recv_verify(const dsl_worm_recv_t *dwr, objset_t *os)
+dsl_worm_recv_verify(dsl_worm_recv_t *dwr, objset_t *os)
 {
 	zap_cursor_t zc;
 	zap_attribute_t *za;
@@ -714,6 +977,8 @@ dsl_worm_recv_verify(const dsl_worm_recv_t *dwr, objset_t *os)
 		return (error);
 	if (files == 0)
 		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+	if ((error = dsl_worm_recv_verify_appended(dwr, os)) != 0)
+		return (error);
 
 	za = zap_attribute_alloc();
 	for (zap_cursor_init(&zc, dwr->dwr_os, dwr->dwr_files);
@@ -764,7 +1029,9 @@ dsl_worm_recv_end_check(dsl_dataset_t *head, dsl_dataset_t *newds)
 	 * Nothing was committed on this side since the common snapshot, and
 	 * what the stream says must not be less than what is known.
 	 */
-	if (dws.dws_seq != bdws.dws_seq || ndws.dws_seq < dws.dws_seq ||
+	if (dws.dws_seq != bdws.dws_seq || (dws.dws_nappends != 0 &&
+	    dsl_dataset_modified_since_snap(head, newds->ds_prev)) ||
+	    ndws.dws_seq < dws.dws_seq ||
 	    ndws.dws_until < dws.dws_until || ndws.dws_cuntil < dws.dws_cuntil)
 		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 
