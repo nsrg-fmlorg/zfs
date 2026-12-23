@@ -12,6 +12,7 @@ zfs_SOURCES = \
 	%D%/zfs_projectutil.h \
 	%D%/zfs_util.h \
 	%D%/zfs_worm.c \
+	%D%/zfs_worm_fingerprint.c \
 	%D%/zfs_worm_log.c \
 	%D%/zfs_wormutil.h
 

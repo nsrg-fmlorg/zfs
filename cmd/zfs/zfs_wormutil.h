@@ -22,5 +22,7 @@
 
 int zfs_worm_command(int argc, char **argv);
 int zfs_worm_do_log(int argc, char **argv);
+int zfs_worm_do_fingerprint(int argc, char **argv);
+int zfs_worm_do_verify(int argc, char **argv);
 
 #endif	/* _ZFS_WORMUTIL_H */

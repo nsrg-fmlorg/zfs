@@ -60,6 +60,7 @@ const sa_attr_reg_t zfs_attr_table[ZPL_END+1] = {
 	{"ZPL_PROJID", sizeof (uint64_t), SA_UINT64_ARRAY, 0},
 	{"ZPL_SEQ", sizeof (uint64_t), SA_UINT64_ARRAY, 0},
 	{"ZPL_RETAIN", sizeof (uint64_t) * 2, SA_UINT64_ARRAY, 0},
+	{"ZPL_WORM_COMMIT", sizeof (uint64_t) * 2, SA_UINT64_ARRAY, 0},
 	{NULL, 0, 0, 0}
 };
 

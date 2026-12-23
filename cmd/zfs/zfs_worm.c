@@ -301,8 +301,10 @@ typedef struct worm_command {
 
 static const worm_command_t worm_commands[] = {
 	{ "commit",	worm_do_commit },
+	{ "fingerprint", zfs_worm_do_fingerprint },
 	{ "log",	zfs_worm_do_log },
 	{ "status",	worm_do_status },
+	{ "verify",	zfs_worm_do_verify },
 };
 
 int

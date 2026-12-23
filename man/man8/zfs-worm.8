@@ -31,6 +31,13 @@
 .Cm worm log
 .Op Fl c Ns | Ns Fl j
 .Ar pool
+.Nm zfs
+.Cm worm fingerprint
+.Ar file Ns …
+.Nm zfs
+.Cm worm verify
+.Op Fl q
+.Op Ar fingerprint-file
 .
 .Sh DESCRIPTION
 On a file system with the
@@ -108,6 +115,37 @@ Only check the log, and print how many records it has and the hash of the last
 one.
 .It Fl j
 Print the log in JSON format.
+.El
+.It Xo
+.Nm zfs
+.Cm worm fingerprint
+.Ar file Ns …
+.Xc
+Print a fingerprint of each of the files, which have to be committed.
+It is text with the SHA-256 of the contents and of the extended attributes in
+the user namespace, the size, owner, mode, modification time, the times at which
+the file was committed and at which it expires, its object number, the GUID of
+its file system, and a SHA-256 of all of that.
+It does not depend on how the file is stored.
+.Pp
+The fingerprint is not signed.
+To prove something with it, it has to be kept, or signed, by somebody who can be
+trusted not to replace it.
+.It Xo
+.Nm zfs
+.Cm worm verify
+.Op Fl q
+.Op Ar fingerprint-file
+.Xc
+Read fingerprints, by default from the standard input, and check whether the
+files are still what they were.
+It is allowed that the retention was extended, and that the file is in another
+file system, as it is when that was received from a stream.
+The exit status is non-zero if anything else is different, if a file cannot be
+read, or if a fingerprint was changed.
+.Bl -tag -width "-q"
+.It Fl q
+Only print what is not allowed.
 .El
 .El
 .

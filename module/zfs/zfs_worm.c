@@ -37,7 +37,9 @@
  * ----------
  *
  * Committing a file sets ZFS_WORM in its pflags, and ZPL_RETAIN to the time at
- * which it expires, on the WORM clock of the dataset (see dsl_worm.c).  From
+ * which it expires, on the WORM clock of the dataset (see dsl_worm.c).  When
+ * that happened is in ZPL_WORM_COMMIT, by the system clock and by the WORM
+ * clock.  It only serves to tell, and does not change with an extension.  From
  * then on nothing about the file can be changed, not even after it expired:
  * all it can be is removed.  Its extended attributes are part of it, so if
  * they are files, the attribute directory and everything in it get the same.
@@ -363,7 +365,8 @@ zfs_worm_mark(znode_t *zp, uint64_t files, uint64_t expiry, dmu_tx_t *tx)
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
 	uint64_t retain[2] = { expiry / NANOSEC, expiry % NANOSEC };
 	uint64_t pflags = zp->z_pflags | ZFS_WORM;
-	sa_bulk_attr_t bulk[2];
+	uint64_t commit[2];
+	sa_bulk_attr_t bulk[3];
 	int count = 0;
 	int error;
 
@@ -376,6 +379,13 @@ zfs_worm_mark(znode_t *zp, uint64_t files, uint64_t expiry, dmu_tx_t *tx)
 	    sizeof (retain));
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL, &pflags,
 	    sizeof (pflags));
+	if ((zp->z_pflags & ZFS_WORM) == 0) {
+		commit[0] = gethrestime_sec();
+		commit[1] = NSEC2SEC(dsl_worm_clock(
+		    dmu_objset_ds(zfsvfs->z_os)));
+		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_WORM_COMMIT(zfsvfs), NULL,
+		    commit, sizeof (commit));
+	}
 	error = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
 	if (error == 0)
 		zp->z_pflags = pflags;
@@ -655,7 +665,7 @@ zfs_worm_status(znode_t *zp, zfs_worm_args_t *zwa)
 {
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
 	dsl_worm_state_t dws;
-	uint64_t clock, expiry;
+	uint64_t clock, expiry, commit[2];
 	int error;
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
@@ -670,10 +680,21 @@ zfs_worm_status(znode_t *zp, zfs_worm_args_t *zwa)
 	zwa->zwa_state = 0;
 	zwa->zwa_expiry = 0;
 	zwa->zwa_remaining = 0;
+	zwa->zwa_commit_time = 0;
+	zwa->zwa_commit_clock = 0;
+	zwa->zwa_object = zp->z_id;
+	zwa->zwa_dataset = dsl_dataset_phys(
+	    dmu_objset_ds(zfsvfs->z_os))->ds_guid;
 	if (!zfs_worm_frozen(zp))
 		goto out;
 
 	expiry = zfs_worm_expiry(zp);
+	error = sa_lookup(zp->z_sa_hdl, SA_ZPL_WORM_COMMIT(zfsvfs), commit,
+	    sizeof (commit));
+	if (error != 0)
+		goto out;
+	zwa->zwa_commit_time = commit[0];
+	zwa->zwa_commit_clock = commit[1];
 	zwa->zwa_state |= ZFS_WORM_STATE_COMMITTED;
 	zwa->zwa_expiry = expiry == UINT64_MAX ? ZFS_WORM_FOREVER :
 	    NSEC2SEC(expiry);

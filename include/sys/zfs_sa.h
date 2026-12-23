@@ -68,6 +68,7 @@ typedef enum zpl_attr {
 	ZPL_PROJID,
 	ZPL_SEQ,
 	ZPL_RETAIN,
+	ZPL_WORM_COMMIT,
 	ZPL_END
 } zpl_attr_t;
 

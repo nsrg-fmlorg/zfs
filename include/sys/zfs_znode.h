@@ -111,6 +111,7 @@ extern "C" {
 #define	SA_ZPL_PROJID(z)	z->z_attr_table[ZPL_PROJID]
 #define	SA_ZPL_SEQ(z)		z->z_attr_table[ZPL_SEQ]
 #define	SA_ZPL_RETAIN(z)	z->z_attr_table[ZPL_RETAIN]
+#define	SA_ZPL_WORM_COMMIT(z)	z->z_attr_table[ZPL_WORM_COMMIT]
 
 /*
  * may_grow for a dmu_tx_hold_sa() that may persist z_seq: the SA layout

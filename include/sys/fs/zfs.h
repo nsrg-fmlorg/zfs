@@ -1824,7 +1824,11 @@ typedef struct zfs_worm_args {
 	uint64_t	zwa_clock;	/* WORM clock of the dataset, seconds */
 	uint64_t	zwa_expiry;	/* on that clock, in seconds */
 	uint64_t	zwa_remaining;	/* in seconds */
-	uint64_t	zwa_pad[9];	/* must be zero */
+	uint64_t	zwa_commit_time; /* system clock, in seconds */
+	uint64_t	zwa_commit_clock; /* WORM clock, in seconds */
+	uint64_t	zwa_object;
+	uint64_t	zwa_dataset;	/* guid */
+	uint64_t	zwa_pad[5];	/* must be zero */
 } zfs_worm_args_t;
 
 /* zwa_state */
