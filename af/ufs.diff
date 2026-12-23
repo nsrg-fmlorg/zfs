@@ -1,0 +1,269 @@
+diff -ru a/sys/kern/subr_acl_nfs4.c b/sys/kern/subr_acl_nfs4.c
+--- a/sys/kern/subr_acl_nfs4.c	2026-12-23 17:45:10
++++ b/sys/kern/subr_acl_nfs4.c	2026-12-23 17:45:44
+@@ -1211,6 +1211,192 @@
+ 	acl_nfs4_compute_inherited_acl_psarc(NULL, aclp, mode, -1, -1);
+ }
+ 
++#ifdef _KERNEL
++int acl_nfs4_chmod_keep_deny = 0;
++
++SYSCTL_INT(_vfs, OID_AUTO, acl_nfs4_chmod_keep_deny, CTLFLAG_RW,
++    &acl_nfs4_chmod_keep_deny, 0,
++    "Keep NFSv4 DENY entries of named users and groups on chmod");
++
++/*
++ * Whether an entry denies something to id by name.  The tag is ACL_USER or
++ * ACL_GROUP.  What a directory only passes on does not count.
++ */
++static int
++_acl_denies_name(const struct acl_entry *entry, acl_tag_t tag, uid_t id)
++{
++
++	return (entry->ae_entry_type == ACL_ENTRY_TYPE_DENY &&
++	    (entry->ae_flags & ACL_ENTRY_INHERIT_ONLY) == 0 &&
++	    entry->ae_tag == tag && entry->ae_id == id);
++}
++
++/*
++ * Copy an entry, without what a directory passes on.
++ */
++static int
++_acl_append_entry(struct acl *aclp, const struct acl_entry *entry, int flags)
++{
++
++	if (aclp->acl_cnt >= ACL_MAX_ENTRIES)
++		return (ENOSPC);
++	aclp->acl_entry[aclp->acl_cnt] = *entry;
++	aclp->acl_entry[aclp->acl_cnt].ae_flags = flags;
++	aclp->acl_cnt++;
++
++	return (0);
++}
++
++static int
++_acl_append_denies(struct acl *aclp, const struct acl *old, acl_tag_t tag,
++    uid_t id)
++{
++	const struct acl_entry *entry;
++	int error, i;
++
++	for (i = 0; i < old->acl_cnt; i++) {
++		entry = &old->acl_entry[i];
++		if (!_acl_denies_name(entry, tag, id))
++			continue;
++		error = _acl_append_entry(aclp, entry, entry->ae_flags &
++		    ~(ACL_ENTRY_FILE_INHERIT | ACL_ENTRY_DIRECTORY_INHERIT |
++		    ACL_ENTRY_NO_PROPAGATE_INHERIT));
++		if (error != 0)
++			return (error);
++	}
++
++	return (0);
++}
++
++static acl_perm_t
++_acl_denied_to(const struct acl *aclp, acl_tag_t tag, uid_t id)
++{
++	acl_perm_t perm = 0;
++	int i;
++
++	for (i = 0; i < aclp->acl_cnt; i++) {
++		if (_acl_denies_name(&aclp->acl_entry[i], tag, id))
++			perm |= aclp->acl_entry[i].ae_perm;
++	}
++
++	return (perm);
++}
++
++/*
++ * Make the ACL match a new mode, but keep out whom a DENY entry keeps out by
++ * name.  Those that name the owner or the owning group go behind the entry
++ * that allows what the mode gives, where they take nothing from it, but count
++ * again once the file belongs to somebody else.
++ */
++int
++acl_nfs4_chmod_acl(struct acl *aclp, mode_t mode, uid_t uid, gid_t gid,
++    int is_directory)
++{
++	const struct acl_entry *entry;
++	struct acl *old, *triv;
++	acl_perm_t deny, gdeny, *owner, *group;
++	int error, i, inherit, replaced;
++
++	old = acl_alloc(M_WAITOK);
++	triv = acl_alloc(M_WAITOK | M_ZERO);
++	*old = *aclp;
++	aclp->acl_cnt = 0;
++	error = 0;
++
++	for (i = 0; i < old->acl_cnt && error == 0; i++) {
++		entry = &old->acl_entry[i];
++		replaced = entry->ae_entry_type != ACL_ENTRY_TYPE_DENY ||
++		    (entry->ae_tag != ACL_USER && entry->ae_tag != ACL_GROUP) ||
++		    (entry->ae_tag == ACL_USER && entry->ae_id == uid) ||
++		    (entry->ae_tag == ACL_GROUP && entry->ae_id == gid);
++		inherit = is_directory && (entry->ae_flags &
++		    (ACL_ENTRY_FILE_INHERIT | ACL_ENTRY_DIRECTORY_INHERIT));
++		if (!replaced)
++			error = _acl_append_entry(aclp, entry,
++			    entry->ae_flags);
++		else if (inherit)
++			error = _acl_append_entry(aclp, entry,
++			    entry->ae_flags | ACL_ENTRY_INHERIT_ONLY);
++	}
++	if (error != 0)
++		goto out;
++
++	/* The last three are owner@, group@ and everyone@. */
++	acl_nfs4_trivial_from_mode(triv, mode);
++	owner = &triv->acl_entry[triv->acl_cnt - 3].ae_perm;
++	group = &triv->acl_entry[triv->acl_cnt - 2].ae_perm;
++
++	/*
++	 * Write and execute on a directory let one delete what is in it,
++	 * unless ACL_DELETE_CHILD is denied.  See ufs_delete_denied().  With
++	 * the sticky bit they do not let the group delete everything.
++	 */
++	if (is_directory) {
++		gdeny = _acl_denied_to(old, ACL_GROUP, gid);
++		deny = gdeny | _acl_denied_to(old, ACL_USER, uid);
++		if ((mode & (S_IWGRP | S_IXGRP)) == (S_IWGRP | S_IXGRP) &&
++		    (mode & S_ISVTX) == 0)
++			*group |= gdeny & ACL_DELETE_CHILD;
++		if ((mode & (S_IWUSR | S_IXUSR)) == (S_IWUSR | S_IXUSR))
++			*owner |= deny & ACL_DELETE_CHILD;
++		else if ((*group & ACL_DELETE_CHILD) != 0) {
++			if (aclp->acl_cnt >= ACL_MAX_ENTRIES) {
++				error = ENOSPC;
++				goto out;
++			}
++			_acl_append(aclp, ACL_USER_OBJ, ACL_DELETE_CHILD,
++			    ACL_ENTRY_TYPE_DENY);
++		}
++	}
++
++	for (i = 0; i < triv->acl_cnt && error == 0; i++) {
++		entry = &triv->acl_entry[i];
++		error = _acl_append_entry(aclp, entry, entry->ae_flags);
++		if (error == 0 && i == triv->acl_cnt - 3)
++			error = _acl_append_denies(aclp, old, ACL_USER, uid);
++		if (error == 0 && i == triv->acl_cnt - 2)
++			error = _acl_append_denies(aclp, old, ACL_GROUP, gid);
++	}
++out:
++	acl_free(triv);
++	acl_free(old);
++	return (error);
++}
++
++/*
++ * Once the file has another group, a DENY entry that names the old one, gid,
++ * has to come before what group@ is allowed, or it does not hold for a member
++ * of both.  Return whether anything moved.
++ */
++int
++acl_nfs4_chgrp_acl(struct acl *aclp, gid_t gid)
++{
++	struct acl_entry entry;
++	int first, i, j, moved;
++
++	first = -1;
++	moved = 0;
++	for (i = 0; i < aclp->acl_cnt; i++) {
++		entry = aclp->acl_entry[i];
++		if (first < 0) {
++			if (entry.ae_tag == ACL_GROUP_OBJ &&
++			    entry.ae_entry_type == ACL_ENTRY_TYPE_ALLOW &&
++			    (entry.ae_flags & ACL_ENTRY_INHERIT_ONLY) == 0)
++				first = i;
++			continue;
++		}
++		if (!_acl_denies_name(&entry, ACL_GROUP, gid))
++			continue;
++		for (j = i; j > first; j--)
++			aclp->acl_entry[j] = aclp->acl_entry[j - 1];
++		aclp->acl_entry[first++] = entry;
++		moved = 1;
++	}
++
++	return (moved);
++}
++#endif /* _KERNEL */
++
+ #ifndef _KERNEL
+ /*
+  * This routine is used by libc to implement acl_strip_np(3)
+diff -ru a/sys/sys/acl.h b/sys/sys/acl.h
+--- a/sys/sys/acl.h	2026-12-23 17:45:12
++++ b/sys/sys/acl.h	2026-12-23 17:45:44
+@@ -299,6 +299,10 @@
+ struct acl		*acl_alloc(int flags);
+ void			acl_free(struct acl *aclp);
+ 
++extern int		acl_nfs4_chmod_keep_deny;
++int			acl_nfs4_chmod_acl(struct acl *aclp, mode_t mode,
++			    uid_t uid, gid_t gid, int is_directory);
++int			acl_nfs4_chgrp_acl(struct acl *aclp, gid_t gid);
+ void			acl_nfs4_sync_acl_from_mode(struct acl *aclp,
+ 			    mode_t mode, int file_owner_id);
+ void			acl_nfs4_sync_mode_from_acl(mode_t *mode,
+diff -ru a/sys/ufs/ufs/ufs_vnops.c b/sys/ufs/ufs/ufs_vnops.c
+--- a/sys/ufs/ufs/ufs_vnops.c	2026-12-23 17:45:11
++++ b/sys/ufs/ufs/ufs_vnops.c	2026-12-23 17:45:44
+@@ -824,7 +824,13 @@
+ 	if (error)
+ 		goto out;
+ 
+-	acl_nfs4_sync_acl_from_mode(aclp, mode, file_owner_id);
++	if (acl_nfs4_chmod_keep_deny) {
++		error = acl_nfs4_chmod_acl(aclp, mode, file_owner_id,
++		    VTOI(vp)->i_gid, vp->v_type == VDIR);
++		if (error)
++			goto out;
++	} else
++		acl_nfs4_sync_acl_from_mode(aclp, mode, file_owner_id);
+ 	error = ufs_setacl_nfs4_internal(vp, aclp, td);
+ 
+ out:
+@@ -833,7 +839,25 @@
+ }
+ #endif /* UFS_ACL */
+ 
++#ifdef UFS_ACL
+ static int
++ufs_update_nfs4_acl_after_group_change(struct vnode *vp, gid_t ogid,
++    struct thread *td)
++{
++	int error;
++	struct acl *aclp;
++
++	aclp = acl_alloc(M_WAITOK);
++	error = ufs_getacl_nfs4_internal(vp, aclp, td);
++	if (error == 0 && acl_nfs4_chgrp_acl(aclp, ogid))
++		error = ufs_setacl_nfs4_internal(vp, aclp, td);
++	acl_free(aclp);
++
++	return (error);
++}
++#endif /* UFS_ACL */
++
++static int
+ ufs_update_atime(
+ 	struct vop_update_atime_args /* {
+ 		struct vnode *a_vp;
+@@ -1031,6 +1055,14 @@
+ 			DIP_SET(ip, i_mode, ip->i_mode);
+ 		}
+ 	}
++#ifdef UFS_ACL
++	if (ogid != gid && acl_nfs4_chmod_keep_deny &&
++	    (vp->v_mount->mnt_flag & MNT_NFS4ACLS) != 0) {
++		error = ufs_update_nfs4_acl_after_group_change(vp, ogid, td);
++		if (error)
++			return (error);
++	}
++#endif
+ 	error = UFS_UPDATE(vp, 0);
+ 	return (error);
+ }

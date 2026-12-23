@@ -1,0 +1,25 @@
+name: acl-chmod-other-fs
+on: push
+concurrency: { group: acl-chmod-other-fs, cancel-in-progress: true }
+jobs:
+  freebsd-ufs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          mem: 8192
+          run: sh af/build.sh $PWD
+      - name: reboot into it
+        run: |
+          ssh freebsd 'shutdown -r now' || true
+          sleep 20
+          for i in $(seq 60); do ssh -o ConnectTimeout=5 freebsd uname -i && break; sleep 5; done
+      - name: test
+        run: |
+          rsync -a af freebsd:/root/ || scp -r af freebsd:/root/
+          ssh freebsd 'sh /root/af/run.sh /root'
