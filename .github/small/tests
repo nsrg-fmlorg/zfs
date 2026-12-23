@@ -1,0 +1,11 @@
+snapreserv
+refreserv
+snapused
+quota
+reservation
+refquota
+zfs_get
+zpool_get
+zfs_promote
+zfs_rollback
+zfs_snapshot
