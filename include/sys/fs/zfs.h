@@ -1817,13 +1817,14 @@ typedef enum {
 	ZFS_WORM_CMD_HOLD = 2,
 	ZFS_WORM_CMD_RELEASE = 3,	/* the hold */
 	ZFS_WORM_CMD_EXPIRE = 4,	/* end the retention now */
-	ZFS_WORM_CMD_APPEND = 5		/* commit, but allow to append */
+	ZFS_WORM_CMD_APPEND = 5,	/* commit, but allow to append */
+	ZFS_WORM_CMD_EVENT = 6		/* begin the retention now */
 } zfs_worm_cmd_t;
 
 typedef struct zfs_worm_args {
 	uint32_t	zwa_cmd;	/* zfs_worm_cmd_t */
 	uint32_t	zwa_flags;	/* none defined, must be zero */
-	/* in seconds, 0 for the default, or ZFS_WORM_FOREVER */
+	/* in seconds, 0 for the default, or a ZFS_WORM_* value below */
 	uint64_t	zwa_period;
 	/* output, for all commands */
 	uint64_t	zwa_mode;	/* zfs_worm_mode_t of the dataset */
@@ -1843,9 +1844,12 @@ typedef struct zfs_worm_args {
 #define	ZFS_WORM_STATE_RETAINED		0x2	/* cannot be removed */
 #define	ZFS_WORM_STATE_HELD		0x4	/* the same, by a hold */
 #define	ZFS_WORM_STATE_APPEND		0x8	/* can be appended to */
+#define	ZFS_WORM_STATE_WAITING		0x10	/* for the event */
 
 /* zwa_period, zwa_expiry and zwa_remaining */
 #define	ZFS_WORM_FOREVER		UINT64_MAX
+/* zwa_period of a commit: until ZFS_WORM_CMD_EVENT tells for how long */
+#define	ZFS_WORM_UNTIL_EVENT		(UINT64_MAX - 1)
 
 #define	ZFS_IOC_WORM		_IOWR(0x83, 4, zfs_worm_args_t)
 

@@ -128,6 +128,10 @@ worm_strerror(uint32_t cmd, int error)
 	default:
 		break;
 	}
+	if (cmd == ZFS_WORM_CMD_EVENT && error == EINVAL)
+		return ("the file is not waiting for an event, or no "
+		    "retention period given and the file system has no "
+		    "default");
 	if (cmd == ZFS_WORM_CMD_APPEND && error == EPERM)
 		return ("not the owner, retention cannot be shortened, the "
 		    "file is committed for good, or it has the immutable, "
@@ -164,6 +168,7 @@ static const char *const worm_cmd_names[] = {
 	[ZFS_WORM_CMD_HOLD] = "hold",
 	[ZFS_WORM_CMD_RELEASE] = "release",
 	[ZFS_WORM_CMD_EXPIRE] = "remove",
+	[ZFS_WORM_CMD_EVENT] = "begin the retention of",
 	[ZFS_WORM_CMD_APPEND] = "commit",
 };
 
@@ -206,7 +211,10 @@ worm_do_period(int argc, char **argv, uint32_t cmd)
 	while ((c = getopt(argc, argv, ":r:")) != -1) {
 		switch (c) {
 		case 'r':
-			if (worm_parse_period(optarg, &period) != 0) {
+			if (cmd != ZFS_WORM_CMD_EVENT &&
+			    strcmp(optarg, "event") == 0) {
+				period = ZFS_WORM_UNTIL_EVENT;
+			} else if (worm_parse_period(optarg, &period) != 0) {
 				(void) fprintf(stderr,
 				    "invalid retention period '%s'\n", optarg);
 				return (ZFS_WORM_USAGE);
@@ -254,6 +262,12 @@ worm_do_append(int argc, char **argv)
 	return (worm_do_period(argc, argv, ZFS_WORM_CMD_APPEND));
 }
 
+static int
+worm_do_event(int argc, char **argv)
+{
+	return (worm_do_period(argc, argv, ZFS_WORM_CMD_EVENT));
+}
+
 static const char *
 worm_state_name(uint64_t state)
 {
@@ -263,6 +277,8 @@ worm_state_name(uint64_t state)
 		return ("held");
 	if (state & ZFS_WORM_STATE_APPEND)
 		return ("append");
+	if (state & ZFS_WORM_STATE_WAITING)
+		return ("waiting");
 
 	return ((state & ZFS_WORM_STATE_RETAINED) ? "retained" : "expired");
 }
@@ -483,6 +499,7 @@ typedef struct worm_command {
 static const worm_command_t worm_commands[] = {
 	{ "append",	worm_do_append },
 	{ "commit",	worm_do_commit },
+	{ "event",	worm_do_event },
 	{ "fingerprint", zfs_worm_do_fingerprint },
 	{ "hold",	worm_do_hold },
 	{ "lock",	worm_do_lock },

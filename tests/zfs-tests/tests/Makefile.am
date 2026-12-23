@@ -2747,6 +2747,7 @@ ZTS_SCRIPT_FILES = \
 	functional/worm/worm_clock.ksh \
 	functional/worm/worm_commit.ksh \
 	functional/worm/worm_dataset.ksh \
+	functional/worm/worm_event.ksh \
 	functional/worm/worm_fingerprint.ksh \
 	functional/worm/worm_hold.ksh \
 	functional/worm/worm_lock.ksh \

@@ -52,6 +52,10 @@
 .Cm worm lock
 .Fl r Ar period
 .Ar snapshot Ns …
+.Nm zfs
+.Cm worm event
+.Op Fl r Ar period
+.Ar file Ns …
 .
 .Sh DESCRIPTION
 On a file system with the
@@ -92,6 +96,13 @@ the files can never be removed, which is only possible if
 .Sy wormretentionmax
 is
 .Sy 0 .
+With
+.Sy event
+the period is not known yet.
+The files cannot be removed until
+.Nm zfs Cm worm event
+has told how long it is, and it has passed.
+This cannot be used for files that have been committed already.
 By default the
 .Sy wormretention
 property is used.
@@ -235,6 +246,19 @@ property shows how much time is left.
 Only privileged users can lock snapshots.
 A lock is not part of what is sent, a copy has to be locked by itself.
 The space that a locked snapshot uses cannot be freed.
+.It Xo
+.Nm zfs
+.Cm worm event
+.Op Fl r Ar period
+.Ar file Ns …
+.Xc
+Begin the retention period of files that were committed with
+.Fl r Sy event .
+This is for records that have to be kept for some time after something has
+happened, like the end of a contract.
+The period is counted from now, and has to be within the limits of the file
+system.
+Only privileged users can do this, and only once for a file.
 .El
 .
 .Sh NOTES
@@ -304,7 +328,8 @@ For files that can be appended to, the receiving side checks that they still
 begin with what it has.
 With a raw stream it only can tell that nothing was written before the last
 block of what it has.
-Holds are the same as on the sending side.
+Holds, and whether the retention of a file has begun, are the same as on the
+sending side.
 .Ss The log
 A pool with WORM file systems has a log of what was done to them:
 .Bl -tag -compact -offset 4n -width "autocommit"
@@ -315,6 +340,8 @@ What is appended to a file is not recorded.
 A committed file was removed after it had expired.
 .It Sy hold , release
 A hold was put on a file or released.
+.It Sy event
+The retention period of a file has begun.
 .It Sy expire
 The retention of a file was ended before its time, to remove it.
 .It Sy create
@@ -378,7 +405,8 @@ which loses the commits of the last seconds, or since the given transaction
 group.
 Rewinding to a checkpoint is refused if files are retained in
 .Sy compliance
-mode, or if there are locked snapshots, but not for the sake of holds.
+mode, or if there are locked snapshots, but not for the sake of holds or of
+files whose retention period has not begun.
 .It
 Making the files of an encrypted file system unreadable by losing its key.
 .It

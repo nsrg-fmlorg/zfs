@@ -409,7 +409,8 @@ zfs_ioctl_worm(vnode_t *vp, zfs_worm_args_t *args, cred_t *cr)
 		error = zfs_ioctl_worm_commit(vp, args->zwa_period,
 		    args->zwa_cmd == ZFS_WORM_CMD_APPEND, cr);
 	else if (args->zwa_cmd != ZFS_WORM_CMD_STATUS)
-		error = zfs_worm_admin(VTOZ(vp), args->zwa_cmd, cr);
+		error = zfs_worm_admin(VTOZ(vp), args->zwa_cmd,
+		    args->zwa_period, cr);
 	if (error == 0)
 		error = zfs_worm_status(VTOZ(vp), args);
 	VOP_UNLOCK(vp);

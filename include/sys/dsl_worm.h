@@ -52,6 +52,8 @@ typedef struct dsl_worm_state {
 	uint64_t	dws_required;		/* DSL_WORM_REQUIRED_* */
 	uint64_t	dws_hold;		/* object of WORM_HOLD */
 	uint64_t	dws_nholds;
+	uint64_t	dws_event;		/* object of WORM_EVENT */
+	uint64_t	dws_nevents;
 	uint64_t	dws_append;		/* object of WORM_APPEND */
 	uint64_t	dws_nappends;
 } dsl_worm_state_t;
@@ -63,8 +65,10 @@ typedef struct dsl_worm_state {
  * it is used.  Where there is an unknown bit, nothing is ever removed.
  */
 #define	DSL_WORM_REQUIRED_HOLD	(1ULL << 0)	/* WORM_HOLD */
+#define	DSL_WORM_REQUIRED_EVENT	(1ULL << 1)	/* WORM_EVENT */
 
-#define	DSL_WORM_REQUIRED_KNOWN	(DSL_WORM_REQUIRED_HOLD)
+#define	DSL_WORM_REQUIRED_KNOWN	\
+	(DSL_WORM_REQUIRED_HOLD | DSL_WORM_REQUIRED_EVENT)
 
 static inline boolean_t
 dsl_worm_state_unknown(const dsl_worm_state_t *dws)
@@ -109,6 +113,8 @@ boolean_t dsl_worm_state_retained(struct dsl_dataset *ds,
 typedef struct dsl_worm_recv {
 	objset_t	*dwr_os;
 	uint64_t	dwr_files;	/* its WORM_FILES */
+	uint64_t	dwr_event;	/* its WORM_EVENT */
+	uint64_t	dwr_min;	/* the minimum retention, in seconds */
 	uint64_t	dwr_clock;
 	uint64_t	dwr_last_obj;	/* the last answer, or zero */
 	boolean_t	dwr_last_retained;

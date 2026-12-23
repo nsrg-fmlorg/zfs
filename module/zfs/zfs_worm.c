@@ -69,6 +69,10 @@
  *	WORM_REQUIRED	see DSL_WORM_REQUIRED_KNOWN
  *	WORM_HOLD	a ZAP with the files that are held, by object number.
  *			They cannot be removed even when they have expired.
+ *	WORM_EVENT	a ZAP with the objects whose retention only begins with
+ *			an event, and the time at which they were committed.
+ *			Until then they never expire.  They are not taken into
+ *			account in WORM_UNTIL and WORM_CUNTIL.
  *	WORM_APPEND	a ZAP with the files that can be appended to, for the
  *			same reason as WORM_FILES
  *	WORM_PENDING, WORM_SCAN
@@ -313,7 +317,8 @@ zfs_worm_check_rename_source(znode_t *zp)
 	error = dsl_worm_state_get(os, &dws);
 	if (error != 0)
 		return (error);
-	if ((dws.dws_until > dsl_worm_clock(ds) || dws.dws_nholds != 0) &&
+	if ((dws.dws_until > dsl_worm_clock(ds) || dws.dws_nholds != 0 ||
+	    dws.dws_nevents != 0) &&
 	    !zfs_dirempty(zp))
 		return (zfs_worm_refuse(zp, DSL_WORM_REFUSED_RENAME));
 
@@ -420,6 +425,7 @@ out:
  */
 typedef struct zfs_worm_change {
 	uint64_t	zwc_expiry;
+	boolean_t	zwc_event;	/* does not begin before the event */
 	boolean_t	zwc_append;	/* can be appended to */
 } zfs_worm_change_t;
 
@@ -510,6 +516,54 @@ out:
 }
 
 /*
+ * Have the objects wait for an event, or not any more.
+ */
+static int
+zfs_worm_event_store(objset_t *os, const zfs_worm_objs_t *zwo, boolean_t event,
+    dmu_tx_t *tx)
+{
+	uint64_t clock = dsl_worm_clock(dmu_objset_ds(os));
+	dsl_worm_state_t dws;
+	int error;
+
+	mutex_enter(&zfs_worm_state_lock);
+	error = dsl_worm_state_get(os, &dws);
+	if (error != 0 || (!event && dws.dws_event == 0))
+		goto out;
+
+	if (dws.dws_event == 0) {
+		dws.dws_event = zap_create(os, DMU_OTN_ZAP_METADATA,
+		    DMU_OT_NONE, 0, tx);
+		error = zap_add(os, MASTER_NODE_OBJ, ZFS_WORM_EVENT,
+		    sizeof (dws.dws_event), 1, &dws.dws_event, tx);
+		if (error != 0)
+			goto out;
+	}
+	if (event) {
+		dws.dws_required |= DSL_WORM_REQUIRED_EVENT;
+		error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_REQUIRED,
+		    sizeof (dws.dws_required), 1, &dws.dws_required, tx);
+	}
+	for (uint_t i = 0; error == 0 && i < zwo->zwo_count; i++) {
+		uint64_t obj = zwo->zwo_zp[i]->z_id;
+
+		if (event) {
+			error = zap_add_int_key(os, dws.dws_event, obj, clock,
+			    tx);
+			if (error == EEXIST)
+				error = 0;
+		} else {
+			error = zap_remove_int(os, dws.dws_event, obj, tx);
+			if (error == ENOENT)
+				error = 0;
+		}
+	}
+out:
+	mutex_exit(&zfs_worm_state_lock);
+	return (error);
+}
+
+/*
  * Keep WORM_APPEND the same as the flag of the file.
  */
 static int
@@ -545,6 +599,7 @@ zfs_worm_commit_objs(zfs_worm_objs_t *zwo, const zfs_worm_change_t *zwc,
     nvlist_t *nvl, uint64_t *txg)
 {
 	uint64_t expiry = zwc->zwc_expiry;
+	boolean_t event = zwc->zwc_event;
 	objset_t *os = ZTOZSB(zwo->zwo_zp[0])->z_os;
 	dsl_worm_state_t dws;
 	uint64_t files;
@@ -562,6 +617,10 @@ zfs_worm_commit_objs(zfs_worm_objs_t *zwo, const zfs_worm_change_t *zwc,
 	tx = dmu_tx_create(os);
 	dmu_tx_hold_zap(tx, MASTER_NODE_OBJ, B_TRUE, NULL);
 	dmu_tx_hold_zap(tx, files != 0 ? files : DMU_NEW_OBJECT, B_TRUE, NULL);
+	if (event || dws.dws_event != 0) {
+		dmu_tx_hold_zap(tx, dws.dws_event != 0 ? dws.dws_event :
+		    DMU_NEW_OBJECT, B_TRUE, NULL);
+	}
 	if (zwc->zwc_append || dws.dws_append != 0) {
 		dmu_tx_hold_zap(tx, dws.dws_append != 0 ? dws.dws_append :
 		    DMU_NEW_OBJECT, B_TRUE, NULL);
@@ -575,7 +634,9 @@ zfs_worm_commit_objs(zfs_worm_objs_t *zwo, const zfs_worm_change_t *zwc,
 		return (error);
 	}
 
-	error = zfs_worm_account(os, expiry, &files, tx);
+	error = zfs_worm_account(os, event ? 0 : expiry, &files, tx);
+	if (error == 0)
+		error = zfs_worm_event_store(os, zwo, event, tx);
 	if (error == 0) {
 		error = zfs_worm_append_store(zwo->zwo_zp[0], zwc->zwc_append,
 		    tx);
@@ -614,6 +675,9 @@ zfs_worm_period(const dsl_worm_state_t *dws, uint64_t *period)
 			return (SET_ERROR(EINVAL));
 		return (0);
 	}
+	/* The limits apply when the event comes. */
+	if (*period == ZFS_WORM_UNTIL_EVENT)
+		return (0);
 	/* Without an end is only possible if there is no limit. */
 	if (*period == ZFS_WORM_FOREVER && dws->dws_retention_max == 0)
 		return (0);
@@ -651,6 +715,18 @@ zfs_worm_check_commit(znode_t *zp)
 }
 
 /*
+ * Whether the file is waiting for an event.
+ */
+static boolean_t
+zfs_worm_waiting(znode_t *zp, const dsl_worm_state_t *dws)
+{
+	uint64_t since;
+
+	return (dws->dws_event != 0 && zap_lookup_int_key(ZTOZSB(zp)->z_os,
+	    dws->dws_event, zp->z_id, &since) == 0);
+}
+
+/*
  * What a commit makes of a file.  Without a period, the final commit of one
  * that can be appended to does not make it expire earlier.
  */
@@ -675,7 +751,8 @@ zfs_worm_plan(znode_t *zp, const dsl_worm_state_t *dws, uint64_t *period,
 	 * This cannot wrap: the clock is at most INT64_MAX, and the period at
 	 * most ZFS_WORM_RETENTION_MAX.
 	 */
-	if (*period == ZFS_WORM_FOREVER)
+	zwc->zwc_event = *period == ZFS_WORM_UNTIL_EVENT;
+	if (*period == ZFS_WORM_FOREVER || zwc->zwc_event)
 		zwc->zwc_expiry = UINT64_MAX;
 	else
 		zwc->zwc_expiry = clock + *period * NANOSEC;
@@ -685,9 +762,10 @@ zfs_worm_plan(znode_t *zp, const dsl_worm_state_t *dws, uint64_t *period,
 	old = zfs_worm_expiry(zp);
 	if (appendable && !asked && zwc->zwc_expiry < old) {
 		zwc->zwc_expiry = old;
+		zwc->zwc_event = zfs_worm_waiting(zp, dws);
 		return (0);
 	}
-	if (zwc->zwc_expiry < old)
+	if (zwc->zwc_event || zwc->zwc_expiry < old)
 		return (SET_ERROR(EPERM));
 
 	return (0);
@@ -891,11 +969,56 @@ zfs_worm_expire_impl(znode_t *zp, uint64_t *txg)
 }
 
 /*
+ * The event that the file is waiting for has come.
+ */
+static int
+zfs_worm_event_impl(znode_t *zp, uint64_t period, uint64_t *txg)
+{
+	objset_t *os = ZTOZSB(zp)->z_os;
+	dsl_worm_state_t dws;
+	zfs_worm_change_t zwc = {
+		.zwc_expiry = UINT64_MAX,
+		.zwc_append = zfs_worm_append_only(zp),
+	};
+	zfs_worm_objs_t zwo;
+	nvlist_t *nvl;
+	int error;
+
+	if (zfs_is_readonly(ZTOZSB(zp)))
+		return (SET_ERROR(EROFS));
+	if ((error = zfs_verify_zp(zp)) != 0 ||
+	    (error = dsl_worm_state_get(os, &dws)) != 0 ||
+	    (error = dsl_worm_log_check(dmu_objset_spa(os))) != 0)
+		return (error);
+	if (dsl_worm_state_unknown(&dws))
+		return (SET_ERROR(ENOTSUP));
+	if (!zfs_worm_frozen(zp) || (zp->z_pflags & ZFS_XATTR) != 0 ||
+	    period == ZFS_WORM_UNTIL_EVENT || !zfs_worm_waiting(zp, &dws))
+		return (SET_ERROR(EINVAL));
+	if ((error = zfs_worm_period(&dws, &period)) != 0 ||
+	    (error = zfs_worm_objs_get(zp, &zwo)) != 0)
+		return (error);
+
+	if (period != ZFS_WORM_FOREVER) {
+		zwc.zwc_expiry = dsl_worm_clock(dmu_objset_ds(os)) +
+		    period * NANOSEC;
+	}
+	nvl = zfs_worm_log_begin(zp, "event");
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_PERIOD, period);
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_EXPIRY,
+	    NSEC2SEC(zwc.zwc_expiry));
+	error = zfs_worm_commit_objs(&zwo, &zwc, nvl, txg);
+	zfs_worm_objs_rele(&zwo);
+
+	return (error);
+}
+
+/*
  * Carry out one of the commands that take privilege, no matter who owns the
  * file.
  */
 int
-zfs_worm_admin(znode_t *zp, uint32_t cmd, cred_t *cr)
+zfs_worm_admin(znode_t *zp, uint32_t cmd, uint64_t period, cred_t *cr)
 {
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
 	objset_t *os = zfsvfs->z_os;
@@ -910,6 +1033,8 @@ zfs_worm_admin(znode_t *zp, uint32_t cmd, cred_t *cr)
 		error = SET_ERROR(EIO);
 	else if (cmd == ZFS_WORM_CMD_EXPIRE)
 		error = zfs_worm_expire_impl(zp, &txg);
+	else if (cmd == ZFS_WORM_CMD_EVENT)
+		error = zfs_worm_event_impl(zp, period, &txg);
 	else
 		error = zfs_worm_hold_impl(zp, cmd == ZFS_WORM_CMD_HOLD, &txg);
 	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
@@ -966,7 +1091,7 @@ zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn)
 int
 zfs_worm_check_args(const zfs_worm_args_t *zwa)
 {
-	if (zwa->zwa_cmd > ZFS_WORM_CMD_APPEND || zwa->zwa_flags != 0)
+	if (zwa->zwa_cmd > ZFS_WORM_CMD_EVENT || zwa->zwa_flags != 0)
 		return (SET_ERROR(EINVAL));
 	for (int i = 0; i < ARRAY_SIZE(zwa->zwa_pad); i++) {
 		if (zwa->zwa_pad[i] != 0)
@@ -1018,6 +1143,8 @@ zfs_worm_status(znode_t *zp, zfs_worm_args_t *zwa)
 		zwa->zwa_state |= ZFS_WORM_STATE_HELD |
 		    ZFS_WORM_STATE_RETAINED;
 	}
+	if (zfs_worm_waiting(zp, &dws))
+		zwa->zwa_state |= ZFS_WORM_STATE_WAITING;
 	if (zfs_worm_append_only(zp))
 		zwa->zwa_state |= ZFS_WORM_STATE_APPEND;
 	if (expiry > clock) {

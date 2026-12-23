@@ -426,6 +426,7 @@ get_usage(zfs_help_t idx)
 		    "\tworm release <file ...>\n"
 		    "\tworm remove <file ...>\n"
 		    "\tworm lock -r <period> <snapshot ...>\n"
+		    "\tworm event [-r <period>] <file ...>\n"
 		    "\tworm log [-c | -j] <pool>\n"
 		    "\tworm fingerprint <file ...>\n"
 		    "\tworm verify [-q] [<fingerprint file>]\n");

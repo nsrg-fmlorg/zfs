@@ -372,6 +372,8 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    &dws->dws_required)) != 0 ||
 	    (error = dsl_worm_state_obj(os, ZFS_WORM_HOLD,
 	    &dws->dws_hold)) != 0 ||
+	    (error = dsl_worm_state_obj(os, ZFS_WORM_EVENT,
+	    &dws->dws_event)) != 0 ||
 	    (error = dsl_worm_state_obj(os, ZFS_WORM_APPENDS,
 	    &dws->dws_append)) != 0)
 		return (error);
@@ -379,6 +381,10 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	dws->dws_nholds = 0;
 	if (dws->dws_hold != 0 &&
 	    (error = zap_count(os, dws->dws_hold, &dws->dws_nholds)) != 0)
+		return (error);
+	dws->dws_nevents = 0;
+	if (dws->dws_event != 0 &&
+	    (error = zap_count(os, dws->dws_event, &dws->dws_nevents)) != 0)
 		return (error);
 	dws->dws_nappends = 0;
 	if (dws->dws_append != 0 &&
@@ -437,7 +443,8 @@ dsl_worm_state_retained(dsl_dataset_t *ds, const dsl_worm_state_t *dws)
 
 	return (dws->dws_cuntil > clock ||
 	    (dws->dws_mode != ZFS_WORM_OFF &&
-	    (dws->dws_until > clock || dws->dws_nholds != 0)));
+	    (dws->dws_until > clock || dws->dws_nholds != 0 ||
+	    dws->dws_nevents != 0)));
 }
 
 /*
@@ -608,7 +615,9 @@ dsl_worm_checkpoint_rewind_check(spa_t *spa)
  * at, but WORM_FILES can.
  *
  * Holds are not compared.  They follow the sender, as releasing one takes no
- * more than receiving a stream does.
+ * more than receiving a stream does.  The same goes for the event that a file
+ * is waiting for, except that the period that begins with it has to end no
+ * earlier than the minimum period after the commit.
  *
  * Files that can be appended to are an exception, as they do change.  Whatever
  * the stream writes to them is let through at first, except that a raw one must
@@ -699,9 +708,11 @@ dsl_worm_recv_open(dsl_dataset_t *ds, dsl_worm_recv_t *dwr)
 
 	/* This does not advance, which can only refuse more than needed. */
 	dwr->dwr_clock = dsl_worm_clock(base);
+	dwr->dwr_event = dws.dws_event;
 	dwr->dwr_append = dws.dws_append;
 	list_create(&dwr->dwr_touched, sizeof (dsl_worm_touched_t),
 	    offsetof(dsl_worm_touched_t, dwt_node));
+	dwr->dwr_min = dws.dws_retention_min;
 
 	return (dsl_worm_files_obj(dwr->dwr_os, &dwr->dwr_files));
 }
@@ -952,6 +963,30 @@ dsl_worm_recv_verify_appended(dsl_worm_recv_t *dwr, objset_t *os)
 }
 
 /*
+ * Until when a file has to be retained that is until expiry now.
+ */
+static int
+dsl_worm_recv_least(const dsl_worm_recv_t *dwr, const char *name,
+    uint64_t expiry, uint64_t *least)
+{
+	uint64_t since;
+	int error;
+
+	*least = expiry;
+	if (dwr->dwr_event == 0)
+		return (0);
+
+	error = zap_lookup(dwr->dwr_os, dwr->dwr_event, name, sizeof (since),
+	    1, &since);
+	if (error == 0) {
+		/* The minimum is at most ZFS_WORM_RETENTION_MAX. */
+		*least = MIN(since, INT64_MAX) + dwr->dwr_min * NANOSEC;
+	}
+
+	return (error == ENOENT ? 0 : error);
+}
+
+/*
  * Check that everything that was retained still is, and for no less time.
  */
 int
@@ -959,7 +994,7 @@ dsl_worm_recv_verify(dsl_worm_recv_t *dwr, objset_t *os)
 {
 	zap_cursor_t zc;
 	zap_attribute_t *za;
-	uint64_t files, expiry;
+	uint64_t files, expiry, least;
 	int error;
 
 	if (dwr->dwr_files == 0 && !dsl_dataset_feature_is_active(
@@ -989,10 +1024,13 @@ dsl_worm_recv_verify(dsl_worm_recv_t *dwr, objset_t *os)
 	    zap_cursor_advance(&zc)) {
 		if (za->za_first_integer <= dwr->dwr_clock)
 			continue;
+		error = dsl_worm_recv_least(dwr, za->za_name,
+		    za->za_first_integer, &least);
+		if (error != 0)
+			break;
 		error = zap_lookup(os, files, za->za_name, sizeof (expiry), 1,
 		    &expiry);
-		if (error == ENOENT ||
-		    (error == 0 && expiry < za->za_first_integer))
+		if (error == ENOENT || (error == 0 && expiry < least))
 			error = SET_ERROR(ZFS_ERR_WORM_RETAINED);
 		if (error != 0)
 			break;

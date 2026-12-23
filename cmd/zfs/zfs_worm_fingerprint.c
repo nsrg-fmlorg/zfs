@@ -293,7 +293,10 @@ fp_set_attributes(fp_t *fp, const struct stat *st, const zfs_worm_args_t *zwa)
 	    (uint64_t)zwa->zwa_commit_time);
 	fp_set(fp, FP_COMMIT_CLOCK, "%" PRIu64,
 	    (uint64_t)zwa->zwa_commit_clock);
-	fp_set(fp, FP_EXPIRY, "%" PRIu64, (uint64_t)zwa->zwa_expiry);
+	/* It can only become later, also if the retention has yet to begin. */
+	fp_set(fp, FP_EXPIRY, "%" PRIu64,
+	    (zwa->zwa_state & ZFS_WORM_STATE_WAITING) ? 0 :
+	    (uint64_t)zwa->zwa_expiry);
 	fp_set(fp, FP_OBJECT, "%" PRIu64, (uint64_t)zwa->zwa_object);
 	fp_set(fp, FP_DATASET, "%" PRIu64, (uint64_t)zwa->zwa_dataset);
 }
