@@ -1379,6 +1379,32 @@ zpl_worm_commit(struct file *filp, uint64_t period)
 	return (err);
 }
 
+/*
+ * The same for the thread that commits what is not changed any more.  A file
+ * that is open for writing may still be, and is left alone.  This also covers
+ * mappings, as those keep the file open.
+ */
+int
+zfs_worm_autocommit_file(znode_t *zp, const zfs_worm_note_t *zwn)
+{
+	struct inode *ip = ZTOI(zp);
+	int error;
+
+	if (!S_ISREG(ip->i_mode))
+		return (SET_ERROR(EINVAL));
+
+	/* This is deny_write_access(), which wants a file. */
+	if (!atomic_dec_unless_positive(&ip->i_writecount))
+		return (SET_ERROR(EBUSY));
+
+	error = -filemap_write_and_wait(ip->i_mapping);
+	if (error == 0)
+		error = zfs_worm_autocommit(zp, zwn);
+
+	atomic_inc(&ip->i_writecount);
+	return (error);
+}
+
 static int
 zpl_ioctl_worm(struct file *filp, void __user *arg)
 {

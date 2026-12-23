@@ -2741,6 +2741,7 @@ ZTS_SCRIPT_FILES = \
 	functional/write_dirs/write_dirs_002_pos.ksh \
 	functional/worm/cleanup.ksh \
 	functional/worm/setup.ksh \
+	functional/worm/worm_autocommit.ksh \
 	functional/worm/worm_checkpoint.ksh \
 	functional/worm/worm_clock.ksh \
 	functional/worm/worm_commit.ksh \

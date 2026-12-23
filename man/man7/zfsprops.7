@@ -2185,6 +2185,14 @@ The longest retention period with which a file can be committed.
 The default is
 .Sy 0 ,
 which means 100 years, the most that is supported.
+.It Sy wormautocommit Ns = Ns Ar seconds
+Commit files by themselves once they have not been changed for this long, with
+the default retention period.
+The default is
+.Sy 0 ,
+which turns this off.
+See
+.Xr zfs-worm 8 .
 .It Sy xattr Ns = Ns Sy on Ns | Ns Sy off Ns | Ns Sy dir Ns | Ns Sy sa
 Controls whether extended attributes are enabled for this file system.
 Two styles of extended attributes are supported: either directory-based

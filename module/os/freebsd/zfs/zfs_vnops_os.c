@@ -358,6 +358,33 @@ zfs_ioctl_worm_commit(vnode_t *vp, uint64_t period, cred_t *cr)
 	return (zfs_worm_commit(zp, period));
 }
 
+/*
+ * The same for the thread that commits what is not changed any more.  A file
+ * that is open for writing, or mapped, may still be, and is left alone.
+ */
+int
+zfs_worm_autocommit_file(znode_t *zp, const zfs_worm_note_t *zwn)
+{
+	vnode_t *vp = ZTOV(zp);
+	int error;
+
+	if (vp->v_type != VREG)
+		return (SET_ERROR(EINVAL));
+	if ((error = vn_lock(vp, LK_EXCLUSIVE)) != 0)
+		return (SET_ERROR(EBUSY));
+
+	if (vp->v_writecount > 0) {
+		error = SET_ERROR(EBUSY);
+	} else {
+		if (zn_has_cached_data(zp, 0, OFF_MAX))
+			zn_flush_cached_data(zp, B_TRUE);
+		error = zfs_worm_autocommit(zp, zwn);
+	}
+	VOP_UNLOCK(vp);
+
+	return (error);
+}
+
 static int
 zfs_ioctl_worm(vnode_t *vp, zfs_worm_args_t *args, cred_t *cr)
 {

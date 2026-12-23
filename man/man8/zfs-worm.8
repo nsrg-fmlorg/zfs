@@ -98,6 +98,31 @@ After a crash the clock may have lost up to
 .Sy zfs_worm_clock_flush_secs
 seconds, see
 .Xr zfs 4 .
+.Ss Automatic commits
+If the
+.Sy wormautocommit
+property is set, files are committed once they have not been changed for that
+long.
+This includes files that were there before the property was set, but not files
+that could not be committed by hand either.
+The period starts when the change is noticed, which is up to
+.Sy zfs_worm_autocommit_interval
+seconds after it was made, see
+.Xr zfs 4 .
+It is measured with the clock described above.
+Files are only committed while the file system is mounted, and not while they
+are open for writing.
+Nothing is committed unless there is a default or a minimum retention period.
+.Pp
+In
+.Sy compliance
+mode the period can only be made shorter.
+.Pp
+The property is part of what is sent.
+A file system that receives incremental streams should have
+.Sy readonly
+set, as files that are committed on the receiving side stand in the way of
+further streams.
 .Ss Directories
 As long as there are retained files in a file system, directories in it can only
 be renamed while they are empty, as the path of a file tells what it is.

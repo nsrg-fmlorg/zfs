@@ -315,6 +315,7 @@ get_special_prop(lua_State *state, dsl_dataset_t *ds, const char *dsname,
 	case ZFS_PROP_WORMRETENTION:
 	case ZFS_PROP_WORMRETENTIONMIN:
 	case ZFS_PROP_WORMRETENTIONMAX:
+	case ZFS_PROP_WORMAUTOCOMMIT:
 		error = dmu_objset_from_ds(ds, &os);
 		if (error == 0)
 			error = zfs_get_zplprop(os, zfs_prop, &numval);

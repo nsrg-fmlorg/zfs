@@ -750,6 +750,9 @@ zfs_prop_init(void)
 	zprop_register_number(ZFS_PROP_WORMRETENTIONMAX, "wormretentionmax", 0,
 	    PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
 	    "<seconds> | none", "WORMRETENTIONMAX", B_FALSE, sfeatures);
+	zprop_register_number(ZFS_PROP_WORMAUTOCOMMIT, "wormautocommit", 0,
+	    PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
+	    "<seconds>", "WORMAUTOCOMMIT", B_FALSE, sfeatures);
 
 	/* inherit number properties */
 	zprop_register_number(ZFS_PROP_RECORDSIZE, "recordsize",

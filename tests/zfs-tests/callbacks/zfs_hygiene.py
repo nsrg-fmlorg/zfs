@@ -149,7 +149,7 @@ NOT_INHERITED = {
                      'defaultprojectquota defaultuserobjquota '
                      'defaultgroupobjquota defaultprojectobjquota '
                      'wormretention wormretentionmin '
-                     'wormretentionmax').split(),
+                     'wormretentionmax wormautocommit').split(),
                     '0'),
     **dict.fromkeys(('filesystem_limit snapshot_limit keylocation context '
                      'fscontext defcontext rootcontext').split(), 'none')}

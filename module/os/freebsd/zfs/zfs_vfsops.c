@@ -58,6 +58,7 @@
 #include <sys/osd.h>
 #include <ufs/ufs/quota.h>
 #include <sys/zfs_quota.h>
+#include <sys/zfs_worm.h>
 
 #include "zfs_comutil.h"
 #include "zfs_crrd.h"
@@ -820,6 +821,8 @@ zfsvfs_init(zfsvfs_t *zfsvfs, objset_t *os)
 	zfsvfs->z_max_blksz = SPA_OLD_MAXBLOCKSIZE;
 	zfsvfs->z_show_ctldir = ZFS_SNAPDIR_VISIBLE;
 	zfsvfs->z_os = os;
+	zfsvfs->z_worm_scan_txg = 0;
+	zfsvfs->z_worm_scan_gen++;
 
 	error = zfs_get_zplprop(os, ZFS_PROP_VERSION, &zfsvfs->z_version);
 	if (error != 0)
@@ -1345,6 +1348,7 @@ zfs_domount(vfs_t *vfsp, char *osname)
 
 	if (!zfsvfs->z_issnap)
 		zfsctl_create(zfsvfs);
+	zfs_worm_auto_start(zfsvfs);
 out:
 	if (error) {
 		dmu_objset_disown(zfsvfs->z_os, B_TRUE, zfsvfs);
@@ -1786,6 +1790,9 @@ zfs_umount(vfs_t *vfsp, int fflag)
 			return (ret);
 	}
 
+	/* It may have a vnode of a file, which would be in the way. */
+	zfs_worm_auto_stop(zfsvfs);
+
 	if (fflag & MS_FORCE) {
 		/*
 		 * Mark file system as unmounted before calling
@@ -1801,8 +1808,11 @@ zfs_umount(vfs_t *vfsp, int fflag)
 	 * Flush all the files.
 	 */
 	ret = vflush(vfsp, 0, (fflag & MS_FORCE) ? FORCECLOSE : 0, td);
-	if (ret != 0)
+	if (ret != 0) {
+		if (!(fflag & MS_FORCE))
+			zfs_worm_auto_start(zfsvfs);
 		return (ret);
+	}
 	while (taskqueue_cancel(zfsvfs_taskq->tq_queue,
 	    &zfsvfs->z_unlinked_drain_task, NULL) != 0)
 		taskqueue_drain(zfsvfs_taskq->tq_queue,

@@ -2883,6 +2883,13 @@ Slow I/O counters can be seen with
 Throttle block allocations in the I/O pipeline.
 This allows for dynamic allocation distribution based on device performance.
 .
+.It Sy zfs_worm_autocommit_interval Ns = Ns Sy 60 Ns s Pq uint
+How often to look for files to commit in file systems with the
+.Sy wormautocommit
+property.
+For a file system that is already mounted, reducing this takes effect after the
+next mount.
+.
 .It Sy zfs_worm_clock_flush_secs Ns = Ns Sy 600 Ns s Po 10 min Pc Pq uint
 How often the clock that WORM retention is measured with is stored in the pool.
 After a crash the clock resumes from the last stored value, so this is the most

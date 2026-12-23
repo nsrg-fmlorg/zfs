@@ -451,6 +451,7 @@ ZFS_OBJS := \
 	zfs_sa.o \
 	zfs_vnops.o \
 	zfs_worm.o \
+	zfs_worm_auto.o \
 	zfs_znode.o \
 	zil.o \
 	zio.o \

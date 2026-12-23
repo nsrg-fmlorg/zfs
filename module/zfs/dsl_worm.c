@@ -330,6 +330,8 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    &dws->dws_retention_min)) != 0 ||
 	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMRETENTIONMAX,
 	    &dws->dws_retention_max)) != 0 ||
+	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMAUTOCOMMIT,
+	    &dws->dws_autocommit)) != 0 ||
 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_UNTIL,
 	    &dws->dws_until)) != 0 ||
 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_CUNTIL,
@@ -352,6 +354,7 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    ZFS_WORM_RETENTION_MAX);
 	dws->dws_retention_max = MIN(dws->dws_retention_max,
 	    ZFS_WORM_RETENTION_MAX);
+	dws->dws_autocommit = MIN(dws->dws_autocommit, ZFS_WORM_RETENTION_MAX);
 
 	return (0);
 }

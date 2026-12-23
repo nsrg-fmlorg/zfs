@@ -60,6 +60,8 @@
  *	WORM_SEQ	incremented by every commit.  If it is the same in two
  *			snapshots, both have the same files committed.
  *	WORM_REQUIRED	see DSL_WORM_REQUIRED_KNOWN
+ *	WORM_PENDING, WORM_SCAN
+ *			see zfs_worm_auto.c
  */
 
 /*
@@ -96,6 +98,9 @@ zfs_worm_prop_allowed(const dsl_worm_state_t *dws, zfs_prop_t prop,
 	case ZFS_PROP_WORMRETENTIONMAX:
 		return (val == 0 || (dws->dws_retention_max != 0 &&
 		    val >= dws->dws_retention_max));
+	case ZFS_PROP_WORMAUTOCOMMIT:
+		return (dws->dws_autocommit == 0 ||
+		    (val != 0 && val <= dws->dws_autocommit));
 	default:
 		return (B_FALSE);
 	}
@@ -488,6 +493,44 @@ zfs_worm_commit(znode_t *zp, uint64_t period)
 
 	if (error == 0)
 		txg_wait_synced(dmu_objset_pool(os), txg);
+
+	return (error);
+}
+
+/*
+ * Commit a file that has not been changed since the note was made, with the
+ * default period.  What this returns is only of interest to the thread that
+ * calls it.  It does not wait until the commit is on disk, as nobody was told
+ * that the file is committed: after a crash the note is still there.
+ */
+int
+zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	dsl_worm_state_t dws;
+	zfs_worm_note_t now;
+	uint64_t txg;
+	int error;
+
+	ZFS_TEARDOWN_ENTER_WRITE(zfsvfs, FTAG);
+	if (zfsvfs->z_unmounted)
+		error = SET_ERROR(EIO);
+	else if ((error = zfs_verify_zp(zp)) == 0 && zfs_worm_frozen(zp))
+		error = SET_ERROR(EEXIST);
+	if (error == 0)
+		error = dsl_worm_state_get(zfsvfs->z_os, &dws);
+	if (error == 0 && dws.dws_autocommit == 0)
+		error = SET_ERROR(EBUSY);
+	if (error == 0) {
+		now.zwn_size = zp->z_size;
+		error = sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs),
+		    now.zwn_ctime, sizeof (now.zwn_ctime));
+	}
+	if (error == 0 && !zfs_worm_note_same(&now, zwn))
+		error = SET_ERROR(ESTALE);
+	if (error == 0)
+		error = zfs_worm_commit_impl(zp, 0, &txg);
+	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
 
 	return (error);
 }

@@ -427,6 +427,7 @@ zfs_get_zplprop(objset_t *os, zfs_prop_t prop, uint64_t *value)
 		case ZFS_PROP_WORMRETENTION:
 		case ZFS_PROP_WORMRETENTIONMIN:
 		case ZFS_PROP_WORMRETENTIONMAX:
+		case ZFS_PROP_WORMAUTOCOMMIT:
 			*value = 0;
 			return (0);
 		default:

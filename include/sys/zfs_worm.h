@@ -49,6 +49,28 @@ void zfs_worm_forget(znode_t *zp, dmu_tx_t *tx);
 
 int zfs_worm_set_prop(zfsvfs_t *zfsvfs, zfs_prop_t prop, uint64_t val);
 
+/*
+ * What a file looked like, and since when that is so on the WORM clock of the
+ * dataset, in nanoseconds.  This is what is stored in WORM_PENDING.
+ */
+typedef struct zfs_worm_note {
+	uint64_t	zwn_clock;
+	uint64_t	zwn_ctime[2];
+	uint64_t	zwn_size;
+} zfs_worm_note_t;
+
+static inline boolean_t
+zfs_worm_note_same(const zfs_worm_note_t *a, const zfs_worm_note_t *b)
+{
+	return (a->zwn_ctime[0] == b->zwn_ctime[0] &&
+	    a->zwn_ctime[1] == b->zwn_ctime[1] && a->zwn_size == b->zwn_size);
+}
+
+void zfs_worm_auto_start(zfsvfs_t *zfsvfs);
+void zfs_worm_auto_stop(zfsvfs_t *zfsvfs);
+int zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn);
+int zfs_worm_autocommit_file(znode_t *zp, const zfs_worm_note_t *zwn);
+
 #ifdef	__cplusplus
 }
 #endif

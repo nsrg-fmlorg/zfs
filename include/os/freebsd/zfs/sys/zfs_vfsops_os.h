@@ -99,6 +99,10 @@ struct zfsvfs {
 #define	ZFS_OBJ_MTX_SZ	64
 	kmutex_t	z_hold_mtx[ZFS_OBJ_MTX_SZ];	/* znode hold locks */
 	struct task	z_unlinked_drain_task;
+	struct zfs_worm_auto *z_worm_auto;	/* see zfs_worm_auto.c */
+	hrtime_t	z_worm_auto_time;	/* when it last ran */
+	uint64_t	z_worm_scan_txg;	/* how far it has looked */
+	uint64_t	z_worm_scan_gen;	/* bumped by zfsvfs_init() */
 };
 
 #define	ZFS_TEARDOWN_INIT(zfsvfs)		\

@@ -1067,6 +1067,7 @@ zfs_valid_proplist(libzfs_handle_t *hdl, zfs_type_t type, nvlist_t *nvl,
 		case ZFS_PROP_WORMRETENTION:
 		case ZFS_PROP_WORMRETENTIONMIN:
 		case ZFS_PROP_WORMRETENTIONMAX:
+		case ZFS_PROP_WORMAUTOCOMMIT:
 			if (intval > ZFS_WORM_RETENTION_MAX) {
 				zfs_error_aux(hdl, "'%s' is too large",
 				    propname);
@@ -2192,6 +2193,7 @@ get_numeric_property(zfs_handle_t *zhp, zfs_prop_t prop, zprop_source_t *src,
 	case ZFS_PROP_WORMRETENTION:
 	case ZFS_PROP_WORMRETENTIONMIN:
 	case ZFS_PROP_WORMRETENTIONMAX:
+	case ZFS_PROP_WORMAUTOCOMMIT:
 		zcmd_alloc_dst_nvlist(zhp->zfs_hdl, &zc, 0);
 
 		(void) strlcpy(zc.zc_name, zhp->zfs_name, sizeof (zc.zc_name));
@@ -2860,6 +2862,7 @@ zfs_prop_get(zfs_handle_t *zhp, zfs_prop_t prop, char *propbuf, size_t proplen,
 	case ZFS_PROP_WORMRETENTION:
 	case ZFS_PROP_WORMRETENTIONMIN:
 	case ZFS_PROP_WORMRETENTIONMAX:
+	case ZFS_PROP_WORMAUTOCOMMIT:
 		/*
 		 * These properties are stored as numbers, but they are
 		 * identifiers or counters.

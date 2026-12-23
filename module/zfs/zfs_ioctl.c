@@ -2674,7 +2674,9 @@ zfs_ioc_objset_zplprops(zfs_cmd_t *zc)
 		    (err = nvl_add_zplprop(os, nv,
 		    ZFS_PROP_WORMRETENTIONMIN)) == 0 &&
 		    (err = nvl_add_zplprop(os, nv,
-		    ZFS_PROP_WORMRETENTIONMAX)) == 0)
+		    ZFS_PROP_WORMRETENTIONMAX)) == 0 &&
+		    (err = nvl_add_zplprop(os, nv,
+		    ZFS_PROP_WORMAUTOCOMMIT)) == 0)
 			err = put_nvlist(zc, nv);
 		nvlist_free(nv);
 	} else {
@@ -3087,6 +3089,7 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 	case ZFS_PROP_WORMRETENTION:
 	case ZFS_PROP_WORMRETENTIONMIN:
 	case ZFS_PROP_WORMRETENTIONMAX:
+	case ZFS_PROP_WORMAUTOCOMMIT:
 	{
 		zfsvfs_t *zfsvfs;
 
@@ -3097,6 +3100,8 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 		if ((err = zfsvfs_hold(dsname, FTAG, &zfsvfs, B_TRUE)) != 0)
 			break;
 		err = zfs_worm_set_prop(zfsvfs, prop, intval);
+		if (err == 0)
+			zfs_worm_auto_start(zfsvfs);
 		zfsvfs_rele(zfsvfs, FTAG);
 		break;
 	}
@@ -3753,7 +3758,8 @@ zfs_fill_wormprops(objset_t *os, nvlist_t *createprops, nvlist_t *zplprops)
 {
 	static const zfs_prop_t props[] = {
 		ZFS_PROP_WORM, ZFS_PROP_WORMRETENTION,
-		ZFS_PROP_WORMRETENTIONMIN, ZFS_PROP_WORMRETENTIONMAX
+		ZFS_PROP_WORMRETENTIONMIN, ZFS_PROP_WORMRETENTIONMAX,
+		ZFS_PROP_WORMAUTOCOMMIT
 	};
 	int error;
 

@@ -1275,9 +1275,9 @@ tests = ['write_dirs_001_pos', 'write_dirs_002_pos']
 tags = ['functional', 'write_dirs']
 
 [tests/functional/worm]
-tests = ['worm_checkpoint', 'worm_clock', 'worm_commit', 'worm_dataset',
-    'worm_modify', 'worm_open', 'worm_props', 'worm_recv', 'worm_rename',
-    'worm_replay', 'worm_send']
+tests = ['worm_autocommit', 'worm_checkpoint', 'worm_clock', 'worm_commit',
+    'worm_dataset', 'worm_modify', 'worm_open', 'worm_props', 'worm_recv',
+    'worm_rename', 'worm_replay', 'worm_send']
 tags = ['functional', 'worm']
 
 [tests/functional/xattr]
