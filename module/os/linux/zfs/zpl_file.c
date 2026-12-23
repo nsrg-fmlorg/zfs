@@ -1421,9 +1421,14 @@ zpl_ioctl_worm(struct file *filp, void __user *arg)
 
 	if (args.zwa_cmd == ZFS_WORM_CMD_COMMIT) {
 		err = zpl_worm_commit(filp, args.zwa_period);
-		if (err)
-			return (err);
+	} else if (args.zwa_cmd != ZFS_WORM_CMD_STATUS) {
+		cookie = spl_fstrans_mark();
+		err = -zfs_worm_admin(ITOZ(file_inode(filp)), args.zwa_cmd,
+		    CRED());
+		spl_fstrans_unmark(cookie);
 	}
+	if (err)
+		return (err);
 
 	cookie = spl_fstrans_mark();
 	err = -zfs_worm_status(ITOZ(file_inode(filp)), &args);

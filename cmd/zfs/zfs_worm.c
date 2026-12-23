@@ -58,6 +58,10 @@ worm_parse_period(const char *str, uint64_t *period)
 	uint64_t val, unit = 1;
 	char *end;
 
+	if (strcmp(str, "forever") == 0) {
+		*period = ZFS_WORM_FOREVER;
+		return (0);
+	}
 	if (!isdigit((unsigned char)str[0]))
 		return (-1);
 
@@ -100,6 +104,18 @@ worm_print_name(const char *name)
 static const char *
 worm_strerror(uint32_t cmd, int error)
 {
+	boolean_t hold = cmd == ZFS_WORM_CMD_HOLD ||
+	    cmd == ZFS_WORM_CMD_RELEASE;
+
+	if (error == ENOSPC && cmd != ZFS_WORM_CMD_STATUS)
+		return ("out of space, or the WORM log is full");
+	if (error == EINVAL && hold)
+		return ("the file is not committed");
+	if (error == EEXIST && hold)
+		return ("there already is a hold on the file");
+	if (error == ENOENT && hold)
+		return ("there is no hold on the file");
+
 	switch (error) {
 	case ENOTTY:
 		return ("not a file on ZFS, or WORM is not supported");
@@ -133,6 +149,13 @@ worm_strerror(uint32_t cmd, int error)
 	}
 }
 
+static const char *const worm_cmd_names[] = {
+	[ZFS_WORM_CMD_STATUS] = "get WORM status of",
+	[ZFS_WORM_CMD_COMMIT] = "commit",
+	[ZFS_WORM_CMD_HOLD] = "hold",
+	[ZFS_WORM_CMD_RELEASE] = "release",
+};
+
 /*
  * O_NONBLOCK is only there so that it does not hang on a FIFO.
  */
@@ -152,8 +175,7 @@ worm_ioctl(const char *path, zfs_worm_args_t *zwa)
 	if (ioctl(fd, ZFS_IOC_WORM, zwa) != 0) {
 		error = errno;
 		(void) fprintf(stderr, "cannot %s '%s': %s\n",
-		    zwa->zwa_cmd == ZFS_WORM_CMD_COMMIT ? "commit" :
-		    "get WORM status of", path,
+		    worm_cmd_names[zwa->zwa_cmd], path,
 		    worm_strerror(zwa->zwa_cmd, error));
 	}
 	(void) close(fd);
@@ -211,6 +233,8 @@ worm_state_name(uint64_t state)
 {
 	if ((state & ZFS_WORM_STATE_COMMITTED) == 0)
 		return ("-");
+	if (state & ZFS_WORM_STATE_HELD)
+		return ("held");
 
 	return ((state & ZFS_WORM_STATE_RETAINED) ? "retained" : "expired");
 }
@@ -294,6 +318,47 @@ worm_do_status(int argc, char **argv)
 	return (ret);
 }
 
+/*
+ * Run a command without options on every file.
+ */
+static int
+worm_do_simple(int argc, char **argv, uint32_t cmd)
+{
+	int ret = 0;
+
+	if (getopt(argc, argv, "") != -1) {
+		(void) fprintf(stderr, "invalid option '%c'\n", optopt);
+		return (ZFS_WORM_USAGE);
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc == 0) {
+		(void) fprintf(stderr, "missing file argument\n");
+		return (ZFS_WORM_USAGE);
+	}
+
+	for (int i = 0; i < argc; i++) {
+		zfs_worm_args_t zwa = { .zwa_cmd = cmd };
+
+		if (worm_ioctl(argv[i], &zwa) != 0)
+			ret = 1;
+	}
+
+	return (ret);
+}
+
+static int
+worm_do_hold(int argc, char **argv)
+{
+	return (worm_do_simple(argc, argv, ZFS_WORM_CMD_HOLD));
+}
+
+static int
+worm_do_release(int argc, char **argv)
+{
+	return (worm_do_simple(argc, argv, ZFS_WORM_CMD_RELEASE));
+}
+
 typedef struct worm_command {
 	const char	*wc_name;
 	int		(*wc_func)(int argc, char **argv);
@@ -302,7 +367,9 @@ typedef struct worm_command {
 static const worm_command_t worm_commands[] = {
 	{ "commit",	worm_do_commit },
 	{ "fingerprint", zfs_worm_do_fingerprint },
+	{ "hold",	worm_do_hold },
 	{ "log",	zfs_worm_do_log },
+	{ "release",	worm_do_release },
 	{ "status",	worm_do_status },
 	{ "verify",	zfs_worm_do_verify },
 };

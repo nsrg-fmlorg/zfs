@@ -1811,13 +1811,16 @@ typedef struct zfs_rewrite_args {
 
 typedef enum {
 	ZFS_WORM_CMD_STATUS = 0,
-	ZFS_WORM_CMD_COMMIT = 1		/* commit, or extend the retention */
+	ZFS_WORM_CMD_COMMIT = 1,	/* commit, or extend the retention */
+	ZFS_WORM_CMD_HOLD = 2,
+	ZFS_WORM_CMD_RELEASE = 3	/* the hold */
 } zfs_worm_cmd_t;
 
 typedef struct zfs_worm_args {
 	uint32_t	zwa_cmd;	/* zfs_worm_cmd_t */
 	uint32_t	zwa_flags;	/* none defined, must be zero */
-	uint64_t	zwa_period;	/* in seconds, 0 for the default */
+	/* in seconds, 0 for the default, or ZFS_WORM_FOREVER */
+	uint64_t	zwa_period;
 	/* output, for all commands */
 	uint64_t	zwa_mode;	/* zfs_worm_mode_t of the dataset */
 	uint64_t	zwa_state;	/* ZFS_WORM_STATE_* */
@@ -1834,8 +1837,9 @@ typedef struct zfs_worm_args {
 /* zwa_state */
 #define	ZFS_WORM_STATE_COMMITTED	0x1	/* cannot be changed */
 #define	ZFS_WORM_STATE_RETAINED		0x2	/* cannot be removed */
+#define	ZFS_WORM_STATE_HELD		0x4	/* the same, by a hold */
 
-/* zwa_expiry and zwa_remaining */
+/* zwa_period, zwa_expiry and zwa_remaining */
 #define	ZFS_WORM_FOREVER		UINT64_MAX
 
 #define	ZFS_IOC_WORM		_IOWR(0x83, 4, zfs_worm_args_t)

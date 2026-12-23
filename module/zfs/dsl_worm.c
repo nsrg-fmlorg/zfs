@@ -312,6 +312,33 @@ dsl_worm_state_lookup(objset_t *os, const char *name, uint64_t *val)
 }
 
 /*
+ * An object that is named in the master node, or zero if there is none yet.
+ * Check what it is, as it may come from a stream.
+ */
+static int
+dsl_worm_state_obj(objset_t *os, const char *name, uint64_t *obj)
+{
+	dmu_object_info_t doi;
+	int error;
+
+	error = dsl_worm_state_lookup(os, name, obj);
+	if (error != 0 || *obj == 0)
+		return (error);
+
+	error = dmu_object_info(os, *obj, &doi);
+	if (error == 0 && doi.doi_type != DMU_OTN_ZAP_METADATA)
+		error = SET_ERROR(EINVAL);
+
+	return (error);
+}
+
+int
+dsl_worm_files_obj(objset_t *os, uint64_t *files)
+{
+	return (dsl_worm_state_obj(os, ZFS_WORM_FILES, files));
+}
+
+/*
  * Read the WORM state of a filesystem.  It may come from a stream, so do not
  * take the values for granted: whatever is out of range is replaced by the
  * strictest value, and so is everything if there is something in use that this
@@ -339,7 +366,14 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_SEQ,
 	    &dws->dws_seq)) != 0 ||
 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_REQUIRED,
-	    &dws->dws_required)) != 0)
+	    &dws->dws_required)) != 0 ||
+	    (error = dsl_worm_state_obj(os, ZFS_WORM_HOLD,
+	    &dws->dws_hold)) != 0)
+		return (error);
+
+	dws->dws_nholds = 0;
+	if (dws->dws_hold != 0 &&
+	    (error = zap_count(os, dws->dws_hold, &dws->dws_nholds)) != 0)
 		return (error);
 
 	if (dsl_worm_state_unknown(dws)) {
@@ -387,13 +421,14 @@ dsl_worm_ds_state_get(dsl_dataset_t *ds, dsl_worm_state_t *dws)
  * filesystem do not stand in the way of the dataset any more once the mode has
  * been turned off, but what was committed under compliance always does.
  */
-static boolean_t
+boolean_t
 dsl_worm_state_retained(dsl_dataset_t *ds, const dsl_worm_state_t *dws)
 {
 	uint64_t clock = dsl_worm_clock(ds);
 
 	return (dws->dws_cuntil > clock ||
-	    (dws->dws_mode != ZFS_WORM_OFF && dws->dws_until > clock));
+	    (dws->dws_mode != ZFS_WORM_OFF &&
+	    (dws->dws_until > clock || dws->dws_nholds != 0)));
 }
 
 /*
@@ -524,27 +559,6 @@ dsl_worm_checkpoint_rewind_check(spa_t *spa)
 }
 
 /*
- * The object of WORM_FILES, or zero if there is none yet.  Check what it is,
- * as it may come from a stream.
- */
-int
-dsl_worm_files_obj(objset_t *os, uint64_t *files)
-{
-	dmu_object_info_t doi;
-	int error;
-
-	error = dsl_worm_state_lookup(os, ZFS_WORM_FILES, files);
-	if (error != 0 || *files == 0)
-		return (error);
-
-	error = dmu_object_info(os, *files, &doi);
-	if (error == 0 && doi.doi_type != DMU_OTN_ZAP_METADATA)
-		error = SET_ERROR(EINVAL);
-
-	return (error);
-}
-
-/*
  * Sending and receiving
  * ---------------------
  *
@@ -560,6 +574,9 @@ dsl_worm_files_obj(objset_t *os, uint64_t *files)
  * expired.  Which ones these are is told by the snapshot the stream is based
  * on, not by the stream.  When it is raw the files themselves cannot be looked
  * at, but WORM_FILES can.
+ *
+ * Holds are not compared.  They follow the sender, as releasing one takes no
+ * more than receiving a stream does.
  *
  * Attributes like the owner, which are in the same record as the expiry, are
  * not compared.

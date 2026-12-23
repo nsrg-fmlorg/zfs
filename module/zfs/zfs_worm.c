@@ -20,6 +20,7 @@
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_worm.h>
+#include <sys/policy.h>
 #include <sys/sa.h>
 #include <sys/stat.h>
 #include <sys/txg.h>
@@ -62,6 +63,8 @@
  *	WORM_SEQ	incremented by every commit.  If it is the same in two
  *			snapshots, both have the same files committed.
  *	WORM_REQUIRED	see DSL_WORM_REQUIRED_KNOWN
+ *	WORM_HOLD	a ZAP with the files that are held, by object number.
+ *			They cannot be removed even when they have expired.
  *	WORM_PENDING, WORM_SCAN
  *			see zfs_worm_auto.c
  */
@@ -163,6 +166,18 @@ zfs_worm_log_end(znode_t *zp, nvlist_t *nvl, int result, dmu_tx_t *tx)
 }
 
 /*
+ * Whether there is a hold on the file.  If that is not known there is.
+ */
+static boolean_t
+zfs_worm_held(znode_t *zp, const dsl_worm_state_t *dws)
+{
+	uint64_t since;
+
+	return (dws->dws_hold != 0 && zap_lookup_int_key(ZTOZSB(zp)->z_os,
+	    dws->dws_hold, zp->z_id, &since) != ENOENT);
+}
+
+/*
  * Whether it is too early to remove the file.  Like zfs_worm_frozen(), this
  * does not stand in the way of replaying the ZIL.
  */
@@ -176,7 +191,8 @@ zfs_worm_retained(znode_t *zp)
 		return (B_FALSE);
 
 	return (zfs_worm_expiry(zp) > dsl_worm_clock(dmu_objset_ds(os)) ||
-	    dsl_worm_state_get(os, &dws) != 0 || dsl_worm_state_unknown(&dws));
+	    dsl_worm_state_get(os, &dws) != 0 ||
+	    dsl_worm_state_unknown(&dws) || zfs_worm_held(zp, &dws));
 }
 
 static int
@@ -258,7 +274,8 @@ zfs_worm_check_rename_source(znode_t *zp)
 	error = dsl_worm_state_get(os, &dws);
 	if (error != 0)
 		return (error);
-	if (dws.dws_until > dsl_worm_clock(ds) && !zfs_dirempty(zp))
+	if ((dws.dws_until > dsl_worm_clock(ds) || dws.dws_nholds != 0) &&
+	    !zfs_dirempty(zp))
 		return (SET_ERROR(EPERM));
 
 	return (0);
@@ -502,6 +519,9 @@ zfs_worm_period(const dsl_worm_state_t *dws, uint64_t *period)
 			return (SET_ERROR(EINVAL));
 		return (0);
 	}
+	/* Without an end is only possible if there is no limit. */
+	if (*period == ZFS_WORM_FOREVER && dws->dws_retention_max == 0)
+		return (0);
 	if (*period < min || *period > max)
 		return (SET_ERROR(ERANGE));
 
@@ -560,7 +580,10 @@ zfs_worm_commit_impl(znode_t *zp, uint64_t period, const char *op,
 	 * This cannot wrap: the clock is at most INT64_MAX, and the period at
 	 * most ZFS_WORM_RETENTION_MAX.
 	 */
-	expiry = dsl_worm_clock(dmu_objset_ds(os)) + period * NANOSEC;
+	if (period == ZFS_WORM_FOREVER)
+		expiry = UINT64_MAX;
+	else
+		expiry = dsl_worm_clock(dmu_objset_ds(os)) + period * NANOSEC;
 	if (zfs_worm_frozen(zp) && expiry < zfs_worm_expiry(zp))
 		return (SET_ERROR(EPERM));
 
@@ -597,6 +620,119 @@ zfs_worm_commit(znode_t *zp, uint64_t period)
 		error = SET_ERROR(EIO);
 	else
 		error = zfs_worm_commit_impl(zp, period, "commit", &txg);
+	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
+
+	if (error == 0)
+		txg_wait_synced(dmu_objset_pool(os), txg);
+
+	return (error);
+}
+
+/*
+ * Put a hold on a file, or release it.  As with a commit, the sequence number
+ * goes up with a hold, so that no rollback can take it back.
+ */
+static int
+zfs_worm_hold_store(objset_t *os, uint64_t obj, boolean_t hold, dmu_tx_t *tx)
+{
+	dsl_worm_state_t dws;
+	uint64_t now = gethrestime_sec();
+	int error;
+
+	mutex_enter(&zfs_worm_state_lock);
+	error = dsl_worm_state_get(os, &dws);
+	if (error != 0)
+		goto out;
+
+	if (!hold) {
+		error = zap_remove_int(os, dws.dws_hold, obj, tx);
+		goto out;
+	}
+
+	if (dws.dws_hold == 0) {
+		dws.dws_hold = zap_create(os, DMU_OTN_ZAP_METADATA,
+		    DMU_OT_NONE, 0, tx);
+		error = zap_add(os, MASTER_NODE_OBJ, ZFS_WORM_HOLD,
+		    sizeof (dws.dws_hold), 1, &dws.dws_hold, tx);
+	}
+	dws.dws_required |= DSL_WORM_REQUIRED_HOLD;
+	if (error == 0) {
+		error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_REQUIRED,
+		    sizeof (dws.dws_required), 1, &dws.dws_required, tx);
+	}
+	dws.dws_seq++;
+	if (error == 0) {
+		error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_SEQ,
+		    sizeof (dws.dws_seq), 1, &dws.dws_seq, tx);
+	}
+	if (error == 0)
+		error = zap_add_int_key(os, dws.dws_hold, obj, now, tx);
+out:
+	mutex_exit(&zfs_worm_state_lock);
+	return (error);
+}
+
+static int
+zfs_worm_hold_impl(znode_t *zp, boolean_t hold, uint64_t *txg)
+{
+	objset_t *os = ZTOZSB(zp)->z_os;
+	dsl_worm_state_t dws;
+	nvlist_t *nvl;
+	dmu_tx_t *tx;
+	int error;
+
+	if (zfs_is_readonly(ZTOZSB(zp)))
+		return (SET_ERROR(EROFS));
+	if ((error = zfs_verify_zp(zp)) != 0 ||
+	    (error = dsl_worm_state_get(os, &dws)) != 0 ||
+	    (error = dsl_worm_log_check(dmu_objset_spa(os))) != 0)
+		return (error);
+	if (dsl_worm_state_unknown(&dws))
+		return (SET_ERROR(ENOTSUP));
+	if (!zfs_worm_frozen(zp) || (zp->z_pflags & ZFS_XATTR) != 0)
+		return (SET_ERROR(EINVAL));
+	if (zfs_worm_held(zp, &dws) == hold)
+		return (hold ? SET_ERROR(EEXIST) : SET_ERROR(ENOENT));
+
+	tx = dmu_tx_create(os);
+	dmu_tx_hold_zap(tx, MASTER_NODE_OBJ, B_TRUE, NULL);
+	dmu_tx_hold_zap(tx, dws.dws_hold != 0 ? dws.dws_hold : DMU_NEW_OBJECT,
+	    hold, NULL);
+	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (error != 0) {
+		dmu_tx_abort(tx);
+		return (error);
+	}
+
+	nvl = zfs_worm_log_begin(zp, hold ? "hold" : "release");
+	error = zfs_worm_hold_store(os, zp->z_id, hold, tx);
+	zfs_worm_log_end(zp, nvl, error, tx);
+	*txg = dmu_tx_get_txg(tx);
+	dmu_tx_commit(tx);
+
+	return (error);
+}
+
+/*
+ * Carry out one of the commands that take privilege, no matter who owns the
+ * file.
+ */
+int
+zfs_worm_admin(znode_t *zp, uint32_t cmd, cred_t *cr)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	objset_t *os = zfsvfs->z_os;
+	uint64_t txg = 0;
+	int error;
+
+	if ((error = secpolicy_zfs(cr)) != 0)
+		return (error);
+
+	ZFS_TEARDOWN_ENTER_WRITE(zfsvfs, FTAG);
+	if (zfsvfs->z_unmounted)
+		error = SET_ERROR(EIO);
+	else
+		error = zfs_worm_hold_impl(zp, cmd == ZFS_WORM_CMD_HOLD, &txg);
 	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
 
 	if (error == 0)
@@ -650,7 +786,7 @@ zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn)
 int
 zfs_worm_check_args(const zfs_worm_args_t *zwa)
 {
-	if (zwa->zwa_cmd > ZFS_WORM_CMD_COMMIT || zwa->zwa_flags != 0)
+	if (zwa->zwa_cmd > ZFS_WORM_CMD_RELEASE || zwa->zwa_flags != 0)
 		return (SET_ERROR(EINVAL));
 	for (int i = 0; i < ARRAY_SIZE(zwa->zwa_pad); i++) {
 		if (zwa->zwa_pad[i] != 0)
@@ -698,6 +834,10 @@ zfs_worm_status(znode_t *zp, zfs_worm_args_t *zwa)
 	zwa->zwa_state |= ZFS_WORM_STATE_COMMITTED;
 	zwa->zwa_expiry = expiry == UINT64_MAX ? ZFS_WORM_FOREVER :
 	    NSEC2SEC(expiry);
+	if (zfs_worm_held(zp, &dws)) {
+		zwa->zwa_state |= ZFS_WORM_STATE_HELD |
+		    ZFS_WORM_STATE_RETAINED;
+	}
 	if (expiry > clock) {
 		zwa->zwa_state |= ZFS_WORM_STATE_RETAINED;
 		zwa->zwa_remaining = expiry == UINT64_MAX ? ZFS_WORM_FOREVER :

@@ -49,6 +49,8 @@ typedef struct dsl_worm_state {
 	uint64_t	dws_cuntil;
 	uint64_t	dws_seq;		/* counts the commits */
 	uint64_t	dws_required;		/* DSL_WORM_REQUIRED_* */
+	uint64_t	dws_hold;		/* object of WORM_HOLD */
+	uint64_t	dws_nholds;
 } dsl_worm_state_t;
 
 /*
@@ -57,7 +59,9 @@ typedef struct dsl_worm_state {
  * implementation without it gets a bit here, and sets it in WORM_REQUIRED when
  * it is used.  Where there is an unknown bit, nothing is ever removed.
  */
-#define	DSL_WORM_REQUIRED_KNOWN	0ULL
+#define	DSL_WORM_REQUIRED_HOLD	(1ULL << 0)	/* WORM_HOLD */
+
+#define	DSL_WORM_REQUIRED_KNOWN	(DSL_WORM_REQUIRED_HOLD)
 
 static inline boolean_t
 dsl_worm_state_unknown(const dsl_worm_state_t *dws)
@@ -91,6 +95,8 @@ void dsl_worm_compliance_until(struct dsl_dataset *ds, uint64_t expiry,
     struct dmu_tx *tx);
 int dsl_worm_checkpoint_rewind_check(struct spa *spa);
 int dsl_worm_files_obj(objset_t *os, uint64_t *files);
+boolean_t dsl_worm_state_retained(struct dsl_dataset *ds,
+    const dsl_worm_state_t *dws);
 
 /*
  * The files of the snapshot that an incremental stream is received on top of.

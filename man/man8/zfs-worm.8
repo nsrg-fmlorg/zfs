@@ -38,6 +38,9 @@
 .Cm worm verify
 .Op Fl q
 .Op Ar fingerprint-file
+.Nm zfs
+.Cm worm hold Ns | Ns Cm release
+.Ar file Ns …
 .
 .Sh DESCRIPTION
 On a file system with the
@@ -72,6 +75,12 @@ It is in seconds, or in another unit if it ends in one of
 or
 .Sy y
 .Pq 365 days .
+With
+.Sy forever
+the files can never be removed, which is only possible if
+.Sy wormretentionmax
+is
+.Sy 0 .
 By default the
 .Sy wormretention
 property is used.
@@ -147,6 +156,16 @@ read, or if a fingerprint was changed.
 .It Fl q
 Only print what is not allowed.
 .El
+.It Xo
+.Nm zfs
+.Cm worm hold Ns | Ns Cm release
+.Ar file Ns …
+.Xc
+Put a hold on committed files, or release it.
+As long as there is a hold on a file it cannot be removed, even when its
+retention period has passed.
+The period itself is not affected.
+Only privileged users can do either.
 .El
 .
 .Sh NOTES
@@ -210,6 +229,7 @@ Receiving an incremental stream fails if it would change or remove files that
 are still retained on the receiving side, even if they have expired where it was
 sent from.
 It can be received when they have expired on both sides.
+Holds are the same as on the sending side.
 .Ss The log
 A pool with WORM file systems has a log of what was done to them:
 .Bl -tag -compact -offset 4n -width "autocommit"
@@ -217,6 +237,8 @@ A pool with WORM file systems has a log of what was done to them:
 A file was committed, or its retention was extended.
 .It Sy remove
 A committed file was removed after it had expired.
+.It Sy hold , release
+A hold was put on a file or released.
 .It Sy create
 A file system was created with the
 .Sy worm
@@ -269,7 +291,7 @@ which loses the commits of the last seconds, or since the given transaction
 group.
 Rewinding to a checkpoint is refused if files are retained in
 .Sy compliance
-mode.
+mode, but not for the sake of holds.
 .It
 Making the files of an encrypted file system unreadable by losing its key.
 .It

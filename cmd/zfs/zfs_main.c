@@ -421,6 +421,8 @@ get_usage(zfs_help_t idx)
 	case HELP_WORM:
 		return ("\tworm commit [-r <period>] <file ...>\n"
 		    "\tworm status [-p] <file ...>\n"
+		    "\tworm hold <file ...>\n"
+		    "\tworm release <file ...>\n"
 		    "\tworm log [-c | -j] <pool>\n"
 		    "\tworm fingerprint <file ...>\n"
 		    "\tworm verify [-q] [<fingerprint file>]\n");
