@@ -55,6 +55,7 @@ typeset zfs_props=("type" used available creation volsize referenced \
     sharenfs checksum compression atime devices exec readonly setuid \
     snapdir aclinherit canmount primarycache secondarycache version \
     usedbychildren usedbydataset usedbyrefreservation usedbysnapshots \
+    usedbysnapreservation \
     filesystem_limit snapshot_limit filesystem_count snapshot_count)
 if is_freebsd; then
 	typeset zfs_props_os=(jailed aclmode)

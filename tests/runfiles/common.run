@@ -1179,6 +1179,11 @@ tags = ['functional', 'slog']
 tests = ['snapdir_mount_unmount', 'snapdir_mount_parallel']
 tags = ['functional', 'snapdir']
 
+[tests/functional/snapreserv]
+tests = ['snapreserv_001_pos', 'snapreserv_002_pos', 'snapreserv_003_pos',
+    'snapreserv_004_pos', 'snapreserv_005_neg', 'snapreserv_006_pos']
+tags = ['functional', 'snapreserv']
+
 [tests/functional/snapshot]
 tests = ['clone_001_pos', 'rollback_001_pos', 'rollback_002_pos',
     'rollback_003_pos', 'snapshot_001_pos', 'snapshot_002_pos',

@@ -453,6 +453,7 @@ ZTS_DATA_FILES = \
 	functional/slog/slog.kshlib \
 	functional/snapdir/snapdir.cfg \
 	functional/snapdir/snapdir.kshlib \
+	functional/snapreserv/snapreserv.kshlib \
 	functional/snapshot/snapshot.cfg \
 	functional/snapused/snapused.kshlib \
 	functional/sparse/sparse.cfg \
@@ -2590,6 +2591,14 @@ ZTS_SCRIPT_FILES = \
 	functional/snapdir/snapdir_stat_btime.ksh \
 	functional/snapdir/snapdir_stat_no_mount.ksh \
 	functional/snapdir/snapdir_statfs_fsid.ksh \
+	functional/snapreserv/cleanup.ksh \
+	functional/snapreserv/setup.ksh \
+	functional/snapreserv/snapreserv_001_pos.ksh \
+	functional/snapreserv/snapreserv_002_pos.ksh \
+	functional/snapreserv/snapreserv_003_pos.ksh \
+	functional/snapreserv/snapreserv_004_pos.ksh \
+	functional/snapreserv/snapreserv_005_neg.ksh \
+	functional/snapreserv/snapreserv_006_pos.ksh \
 	functional/snapshot/cleanup.ksh \
 	functional/snapshot/clone_001_pos.ksh \
 	functional/snapshot/rollback_001_pos.ksh \

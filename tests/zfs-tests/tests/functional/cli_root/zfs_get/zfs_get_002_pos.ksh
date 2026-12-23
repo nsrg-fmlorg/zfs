@@ -42,7 +42,8 @@ typeset zfs_props=("type" used available creation volsize referenced \
     compressratio mounted origin recordsize quota reservation mountpoint \
     sharenfs checksum compression atime devices exec readonly setuid \
     snapdir aclinherit canmount primarycache secondarycache version \
-    usedbychildren usedbydataset usedbyrefreservation usedbysnapshots)
+    usedbychildren usedbydataset usedbyrefreservation usedbysnapshots \
+    usedbysnapreservation)
 if is_freebsd; then
 	typeset zfs_props_os=(jailed aclmode)
 else

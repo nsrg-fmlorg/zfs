@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki. All rights reserved.
+#
+
+SRPOOL=snapreserv
+SRFILE=$TEST_BASE_DIR/snapreserv.img
+MB=1048576
+
+function snapreserv_setup # [zpool create options]
+{
+	log_must truncate -s 1g $SRFILE
+	log_must zpool create -f -O compression=off -O atime=off "$@" \
+	    $SRPOOL $SRFILE
+}
+
+function snapreserv_cleanup
+{
+	poolexists $SRPOOL && destroy_pool $SRPOOL
+	rm -f $SRFILE $TEST_BASE_DIR/snapreserv.stream*
+}
+
+# Write count MB of data at offset MB in file, without truncating it.
+function put # file count [offset]
+{
+	dd if=/dev/urandom of=$1 bs=1M count=$2 seek=${3:-0} conv=notrunc \
+	    status=none 2>/dev/null
+}
+
+# Overwrite one MB at a time.  Requests close to the limit are allowed to fail
+# while earlier ones are still being synced, so try again.
+function overwrite # file count
+{
+	typeset -i i try
+
+	for ((i = 0; i < $2; i++)); do
+		for ((try = 0; try < 5; try++)); do
+			put $1 1 $i && break
+			sync_pool $SRPOOL true >/dev/null
+		done
+		((try == 5)) && return 1
+	done
+	sync_pool $SRPOOL true >/dev/null
+	return 0
+}
+
+# Append to a file until nothing fits any more, then use up what is left with
+# small files.
+function fill # file
+{
+	typeset -i before after=-1 i
+
+	while :; do
+		before=$after
+		dd if=/dev/urandom bs=1M count=2048 status=none \
+		    >>$1 2>/dev/null
+		sync_pool $SRPOOL true >/dev/null
+		after=$(stat_size $1)
+		((after == before)) && break
+	done
+	for ((i = 0; i < 32; i++)); do
+		dd if=/dev/urandom of=$1.$i bs=4k count=1 status=none \
+		    2>/dev/null
+		sync_pool $SRPOOL true >/dev/null
+	done
+	return 0
+}
+
+# The space used has to add up, and the charge for the reservation has to be
+# exactly what the snapshots do not use of it, for every dataset in the pool.
+function check_accounting
+{
+	typeset ds v
+	typeset -i used snap data child refres unused reserv want
+
+	sync_pool $SRPOOL true
+	for ds in $(zfs list -H -o name -r -t filesystem,volume $SRPOOL); do
+		used=$(get_prop used $ds)
+		snap=$(get_prop usedbysnapshots $ds)
+		data=$(get_prop usedbydataset $ds)
+		child=$(get_prop usedbychildren $ds)
+		refres=$(get_prop usedbyrefreservation $ds)
+		unused=$(get_prop usedbysnapreservation $ds)
+		reserv=$(get_prop snapreservation $ds)
+
+		((want = reserv > snap ? reserv - snap : 0))
+		((unused == want)) || log_fail \
+		    "$ds: usedbysnapreservation is $unused, expected $want"
+		((used == snap + data + child + refres + unused)) || \
+		    log_fail "$ds: used $used does not add up"
+	done
+}
+
+# Read everything back, and have zdb count the feature users and the space.
+function check_pool
+{
+	check_accounting
+	log_must zpool export $SRPOOL
+	log_must zdb -e -d -p $TEST_BASE_DIR $SRPOOL
+	log_must zpool import -d $TEST_BASE_DIR $SRPOOL
+	check_accounting
+	log_must zpool scrub -w $SRPOOL
+	log_must check_pool_status $SRPOOL "errors" "No known data errors"
+}
