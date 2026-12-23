@@ -466,6 +466,7 @@ ZTS_DATA_FILES = \
 	functional/userquota/userquota.cfg \
 	functional/userquota/userquota_common.kshlib \
 	functional/vdev_zaps/vdev_zaps.kshlib \
+	functional/worm/worm.kshlib \
 	functional/xattr/xattr.cfg \
 	functional/xattr/xattr_common.kshlib \
 	functional/zap/zap_common.kshlib \
@@ -2738,6 +2739,19 @@ ZTS_SCRIPT_FILES = \
 	functional/write_dirs/setup.ksh \
 	functional/write_dirs/write_dirs_001_pos.ksh \
 	functional/write_dirs/write_dirs_002_pos.ksh \
+	functional/worm/cleanup.ksh \
+	functional/worm/setup.ksh \
+	functional/worm/worm_checkpoint.ksh \
+	functional/worm/worm_clock.ksh \
+	functional/worm/worm_commit.ksh \
+	functional/worm/worm_dataset.ksh \
+	functional/worm/worm_modify.ksh \
+	functional/worm/worm_open.ksh \
+	functional/worm/worm_props.ksh \
+	functional/worm/worm_recv.ksh \
+	functional/worm/worm_rename.ksh \
+	functional/worm/worm_replay.ksh \
+	functional/worm/worm_send.ksh \
 	functional/xattr/cleanup.ksh \
 	functional/xattr/setup.ksh \
 	functional/xattr/xattr_001_pos.ksh \

@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026, Showta Ishizaki <zakinko@snowrabbit.org>
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+WORMFS=$TESTPOOL/worm
+WORMDIR=/$TESTPOOL/worm
+
+function worm_create # [dataset [zfs create options]]
+{
+	typeset fs=${1:-$WORMFS}
+
+	[[ $# -gt 0 ]] && shift
+	log_must zfs create -o worm=enterprise "$@" -o mountpoint=/$fs $fs
+	log_must chmod 755 /$fs
+}
+
+#
+# Destroy file systems even if there are retained files in them.  That does
+# not work for the compliance mode, for which the pool has to go.
+#
+function worm_destroy # dataset ...
+{
+	typeset ds fs
+
+	for ds in "$@"; do
+		datasetexists $ds || continue
+		for fs in $(zfs list -Hro name -t filesystem $ds); do
+			zfs set worm=off $fs
+		done
+		destroy_dataset $ds -Rf
+	done
+}
+
+#
+# Pools on files, for tests that need more than one, or have to export them.
+#
+function worm_pool_create # pool [zpool create options]
+{
+	typeset pool=$1
+
+	shift
+	log_must truncate -s 512m $TEST_BASE_DIR/$pool.vdev
+	log_must zpool create -f "$@" $pool $TEST_BASE_DIR/$pool.vdev
+}
+
+function worm_pool_destroy # pool ...
+{
+	typeset pool
+
+	for pool in "$@"; do
+		poolexists $pool && destroy_pool $pool
+		rm -f "${TEST_BASE_DIR:?}"/"${pool:?}".vdev
+	done
+}
+
+# Do not write through the page cache of a previous file.
+function worm_mkfile # path
+{
+	log_must dd if=/dev/urandom of=$1 bs=128k count=2 2>/dev/null
+}
+
+function worm_mkcommitted # path period
+{
+	worm_mkfile $1
+	log_must zfs worm commit -r $2 $1
+}
+
+function worm_state # path
+{
+	zfs worm status -p $1 | awk '{print $1}'
+}
+
+function worm_remaining # path
+{
+	zfs worm status -p $1 | awk '{print $2}'
+}
+
+function worm_expiry # path
+{
+	zfs worm status -p $1 | awk '{print $3}'
+}
+
+function worm_clock # dataset
+{
+	zfs get -Hpo value wormclock $1
+}
+
+function worm_wait_expired # path
+{
+	typeset i
+
+	for i in {1..90}; do
+		[[ $(worm_state $1) == "expired" ]] && return
+		sleep 1
+	done
+	log_fail "$1 has not expired"
+}
+
+#
+# Everything about a file that must not change, except for the access time.
+#
+function worm_print # path
+{
+	xxh128digest $1
+	if is_linux; then
+		stat -c '%i %h %u %g %a %s %y %z' $1
+	else
+		stat -f '%i %l %u %g %p %z %Fm %Fc' $1
+	fi
+}
+
+function worm_verify # path expected-print
+{
+	typeset now="$(worm_print $1)"
+
+	[[ "$now" == "$2" ]] || log_fail "$1 has changed: '$2', now '$now'"
+}
