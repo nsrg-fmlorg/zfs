@@ -2256,7 +2256,13 @@ ZTS_SCRIPT_FILES = \
 	functional/iolimit/filesystem_op_multiple.ksh \
 	functional/iolimit/filesystem_op_single.ksh \
 	functional/iolimit/inheritance.ksh \
+	functional/iolimit/iolimit_data.ksh \
+	functional/iolimit/iolimit_mmap.ksh \
+	functional/iolimit/iolimit_paths.ksh \
 	functional/iolimit/iolimit_random.ksh \
+	functional/iolimit/iolimit_received.ksh \
+	functional/iolimit/iolimit_recv_txg.ksh \
+	functional/iolimit/iolimit_release.ksh \
 	functional/iolimit/setup.ksh \
 	functional/iolimit/volume_bw_combined.ksh \
 	functional/iolimit/volume_bw_hierarchical_horizontal.ksh \
@@ -2267,6 +2273,7 @@ ZTS_SCRIPT_FILES = \
 	functional/iolimit/volume_bw_recv.ksh \
 	functional/iolimit/volume_bw_send.ksh \
 	functional/iolimit/volume_bw_single.ksh \
+	functional/iolimit/volume_isolation.ksh \
 	functional/redacted_send/cleanup.ksh \
 	functional/redacted_send/redacted_compressed.ksh \
 	functional/redacted_send/redacted_contents.ksh \

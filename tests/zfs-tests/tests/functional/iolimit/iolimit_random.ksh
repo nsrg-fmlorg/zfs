@@ -36,7 +36,7 @@
 
 IOLIMIT_DIR="${STF_SUITE}/tests/functional/iolimit"
 
-IOLIMIT_TEST=$(random_get $(ls -1 $IOLIMIT_DIR/*.ksh | grep -Ev '/(cleanup|setup)\.ksh$'))
+IOLIMIT_TEST=$(random_get $(ls -1 $IOLIMIT_DIR/*.ksh | grep -Ev '/(cleanup|setup|iolimit_random)\.ksh$'))
 
 log_note "Random test chosen: ${IOLIMIT_TEST}"
 

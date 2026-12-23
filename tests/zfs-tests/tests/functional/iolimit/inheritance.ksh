@@ -45,7 +45,6 @@ log_must iolimit_bw 1 5 1 "$TESTDIR/mother/file" "/dev/null"
 log_must truncate -s 1G "$TESTDIR/father/file"
 log_must iolimit_bw 1 5 1 "$TESTDIR/father/file" "/dev/null"
 
-if false; then
 # Parent configuration exists before child creation.
 log_must zfs set iolimit_bw_read=1M "$TESTPOOL/$TESTFS/mother"
 log_must iolimit_bw 1 5 5 "$TESTDIR/mother/file" "/dev/null"
@@ -169,7 +168,6 @@ log_must destroy_dataset "$TESTPOOL/$TESTFS/mother/child/grandchild"
 log_must destroy_dataset "$TESTPOOL/$TESTFS/mother/child"
 log_must zfs set iolimit_bw_read=none "$TESTPOOL/$TESTFS/mother"
 log_must zfs set iolimit_bw_read=none "$TESTPOOL/$TESTFS/father"
-fi
 
 # Revert the order of datasets when all datasets have limits.
 log_must create_dataset "$TESTPOOL/$TESTFS/mother/child"

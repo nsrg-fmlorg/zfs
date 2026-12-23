@@ -116,6 +116,7 @@ function iolimit_bw_read
 			return $result
 		fi
 	done
+	return $result
 }
 
 function iolimit_bw_write
@@ -138,6 +139,7 @@ function iolimit_bw_write
 			return $result
 		fi
 	done
+	return $result
 }
 
 function iolimit_bw
@@ -160,6 +162,7 @@ function iolimit_bw
 			return $result
 		fi
 	done
+	return $result
 }
 
 function iolimit_filesystem_bw_read_single
@@ -265,6 +268,7 @@ function iolimit_filesystem_op_single
 			return $result
 		fi
 	done
+	return $result
 }
 
 function iolimit_filesystem_op_read_multiple
@@ -285,6 +289,7 @@ function iolimit_filesystem_op_read_multiple
 			return $result
 		fi
 	done
+	return $result
 }
 
 function iolimit_filesystem_op_write_multiple_create
@@ -316,6 +321,7 @@ function iolimit_filesystem_op_write_multiple_create
 			return $result
 		fi
 	done
+	return $result
 }
 
 function iolimit_filesystem_op_write_multiple_remove
@@ -340,4 +346,5 @@ function iolimit_filesystem_op_write_multiple_remove
 			return $result
 		fi
 	done
+	return $result
 }
