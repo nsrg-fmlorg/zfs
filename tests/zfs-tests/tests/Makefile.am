@@ -131,6 +131,7 @@ ZTS_DATA_FILES = \
 	functional/alloc_class/alloc_class.kshlib \
 	functional/anyraid/anyraid_common.kshlib \
 	functional/anyraid/default.cfg \
+	functional/approval/approval.kshlib \
 	functional/atime/atime.cfg \
 	functional/atime/atime_common.kshlib \
 	functional/bclone/bclone.cfg \
@@ -588,6 +589,16 @@ ZTS_SCRIPT_FILES = \
 	functional/append/threadsappend_001_pos.ksh \
 	functional/append/cleanup.ksh \
 	functional/append/setup.ksh \
+	functional/approval/approval_basic.ksh \
+	functional/approval/approval_create.ksh \
+	functional/approval/approval_expire.ksh \
+	functional/approval/approval_ops.ksh \
+	functional/approval/approval_persist.ksh \
+	functional/approval/approval_policy.ksh \
+	functional/approval/approval_refuse.ksh \
+	functional/approval/approval_swap.ksh \
+	functional/approval/cleanup.ksh \
+	functional/approval/setup.ksh \
 	functional/arc/arcstats_runtime_tuning.ksh \
 	functional/arc/cleanup.ksh \
 	functional/arc/dbufstats_001_pos.ksh \

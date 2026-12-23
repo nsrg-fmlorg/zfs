@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026, Showta Ishizaki. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+export APPR_DIR=$TEST_BASE_DIR/approval
+export APPR_POOL=approvalpool
+export APPR_VDEV=$APPR_DIR/vdev
+export PROT=$APPR_POOL/prot		# approval=on is set here
+export OPEN=$APPR_POOL/open		# and not here
+
+#
+# With a policy in force the pools can't be destroyed any more, but nothing
+# keeps anyone from exporting them and removing their files.
+#
+function appr_cleanup
+{
+	typeset pool
+
+	for pool in $APPR_POOL $APPR_POOL.copy; do
+		poolexists $pool && log_must zpool export -f $pool
+	done
+	rm -rf $APPR_DIR
+}
+
+#
+# A pool with a protected and an unprotected tree, and keys a, b, c and d.
+# There is no policy yet.
+#
+function appr_setup
+{
+	typeset k
+
+	log_must mkdir -p $APPR_DIR
+	log_must truncate -s 512M $APPR_VDEV
+	for k in a b c d; do
+		log_must ssh-keygen -q -t ed25519 -N "" -C $k -f $APPR_DIR/$k
+	done
+	log_must zpool create -O atime=off -m $APPR_DIR/mnt $APPR_POOL \
+	    $APPR_VDEV
+	log_must zfs create -o approval=on $PROT
+	log_must zfs create $OPEN
+}
+
+#
+# Run "zpool approval request|policy" with these arguments, and leave the number
+# of the request in ID.
+#
+function appr_ask # request|policy args ...
+{
+	typeset out
+
+	out=$(zpool approval "$@" 2>&1) ||
+	    log_fail "zpool approval $*: $out"
+	ID=$(echo "$out" | awk '$1 == "request" { print $2; exit }')
+	[[ -n $ID ]] || log_fail "no request number in: $out"
+	log_note "zpool approval $*: request $ID"
+}
+
+function appr_sign_text # id key
+{
+	rm -f $APPR_DIR/text $APPR_DIR/text.sig
+	zpool approval show $APPR_POOL $1 > $APPR_DIR/text || return 1
+	ssh-keygen -q -Y sign -n zfs-approval -f $APPR_DIR/$2 $APPR_DIR/text
+}
+
+function appr_sign # id key ...
+{
+	typeset id=$1 k
+
+	shift
+	for k in "$@"; do
+		log_must appr_sign_text $id $k
+		log_must zpool approval approve $APPR_POOL $id \
+		    $APPR_DIR/text.sig
+	done
+}
+
+#
+# Two of the keys a, b and c.
+#
+function appr_enroll
+{
+	appr_ask policy -n 2 $APPR_POOL $APPR_DIR/{a,b,c}.pub
+	appr_sign $ID a b c
+}
+
+#
+# Ask for something and have it approved.
+#
+function appr_grant # [-r] op name ...
+{
+	typeset r
+
+	if [[ $1 == -r ]]; then
+		r=-r
+		shift
+	fi
+	appr_ask request $r $APPR_POOL "$@"
+	appr_sign $ID a b
+}
+
+#
+# The command has to fail, and because of the missing approval.
+#
+function appr_refused
+{
+	log_mustnot_expect "needs an approval" "$@"
+}
+
+function appr_status # id
+{
+	zpool approval status $APPR_POOL | awk -v id="$1:" \
+	    '$1 == "request" && $2 == id { sub(",", "", $3); print $3 }'
+}
+
+function appr_feature
+{
+	get_pool_prop feature@approval $APPR_POOL
+}
+
+function appr_exists # dataset or snapshot ...
+{
+	typeset ds
+
+	for ds in "$@"; do
+		log_must zfs list -H -o name $ds
+	done
+}
+
+function appr_gone
+{
+	typeset ds
+
+	for ds in "$@"; do
+		log_mustnot zfs list -H -o name $ds
+	done
+}
