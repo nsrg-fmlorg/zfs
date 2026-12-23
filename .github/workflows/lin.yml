@@ -1,0 +1,77 @@
+name: smb-order-linux
+on:
+  push:
+    branches: [smb-order-common-linux-ci]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [commits, live, unit, acls1, acls2, acls3, on1, on2, on3, man]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eux
+          git clone -q --filter=blob:none https://gitlab.com/samba-team/samba.git s
+          cd s; git checkout -q d90569e95e19be34c7e4b8b7d18b7cd0025ac330
+          sudo bootstrap/generated-dists/ubuntu2404/bootstrap.sh > ../boot.log 2>&1 || { tail -30 ../boot.log; exit 1; }
+          git config user.name ci; git config user.email ci@localhost
+          W=${{ matrix.what }}
+          if [ $W = commits ]; then
+            ./configure.developer > ../conf.log 2>&1
+            T=test_nfs4_acls,vfs_gpfs,vfs_nfs4acl_xattr
+            waf="python3 buildtools/bin/waf"
+            chk() {
+              rm -f bin/default/source3/modules/nfs4_acls.*.o
+              PYTHONHASHSEED=1 WAF_MAKE=1 $waf build -v --targets=$T > ../v-$1.log 2>&1
+              for f in nfs4_acls.c vfs_gpfs.c vfs_nfs4acl_xattr.c; do python3 ../af/warn.py ../v-$1.log $f -Wextra -Wshadow -Wconversion -Wsign-compare; done > ../w-$1.log
+              python3 ../af/warn.py ../v-$1.log vfs_aixacl2.c -include $PWD/../af/aix.h > ../a-$1.log
+            }
+            for i in 0 1 2 3 4 5; do
+              [ $i = 0 ] || git am -q ../af/000$i-*.patch
+              PYTHONHASHSEED=1 WAF_MAKE=1 $waf build --targets=$T -j$(nproc) > ../b$i.log 2>&1 || { tail -40 ../b$i.log; exit 1; }
+              echo "commit $i builds"; ls bin/modules/vfs/gpfs.so
+              [ $i != 0 ] || chk base
+            done
+            chk tip; diff ../w-base.log ../w-tip.log || true; echo AIX; cat ../a-base.log; diff ../a-base.log ../a-tip.log || true
+            exit 0
+          fi
+          git am -q ../af/*.patch
+          if [ $W = man ]; then
+            sed 's|@abs_top_builddir@|'$PWD/docs-xml'|g; s|@[A-Za-z_]*@|x|g' docs-xml/build/catalog.xml.in > ../catalog.xml
+            mkdir -p ../o
+            for m in vfs_zfsacl vfs_gpfs vfs_nfs4acl_xattr; do
+              XML_CATALOG_FILES="file:///etc/xml/catalog file://$PWD/../catalog.xml" xsltproc --nonet --xinclude --stringparam noreference 0 -o ../o/$m.8 docs-xml/xslt/man.xsl docs-xml/manpages/$m.8.xml > ../man-$m.log 2>&1 || true
+              man -l ../o/$m.8 | grep -c 'nfs4:restore_order'
+            done
+            man -l ../o/vfs_zfsacl.8 | grep -A32 nfs4:restore_order
+            exit 0
+          fi
+          case $W in on*) perl -pi -e 's/^(\[nfs4acl_\w+\])$/$1\n\tnfs4:restore_order = yes/' selftest/target/Samba3.pm; git diff --stat; grep -c 'restore_order = yes' selftest/target/Samba3.pm;; esac
+          ./configure.developer > ../conf.log 2>&1 || { tail -30 ../conf.log; exit 1; }
+          make -j$(nproc) > ../build.log 2>&1 || { grep -A8 'error' ../build.log | head -60; exit 1; }
+          echo "build ok"
+          if [ $W = live ]; then cp ../af/live.py af-live.py; sudo sh ../af/live.sh 2>&1 | tee ../live.log; exit ${PIPESTATUS[0]}; fi
+          rc=0
+          case $W in
+          unit) L="samba3.test_nfs4_acl samba.tests.source samba.tests.docs"; sudo apt-get -qq install -y codespell > /dev/null; codespell ../af/*.patch && echo codespell ok ;;
+          acls1|on1) L="samba3.raw.acls.nfs4acl_xattr-simple-40 samba3.raw.acls.nfs4acl_xattr-special-40 samba3.raw.acls.nfs4acl_xattr-simple-41" ;;
+          acls2|on2) L="samba3.raw.acls.nfs4acl_xattr-xdr-40 samba3.raw.acls.nfs4acl_xattr-xdr-41" ;;
+          acls3|on3) L="samba3.raw.acls.nfs4acl_xattr-nfs-40 samba3.raw.acls.nfs4acl_xattr-nfs-41" ;;
+          esac
+          n=0
+          for t in $L; do
+            n=$((n+1)); make test TESTS=$t > ../test-$n.log 2>&1 || rc=1
+            r=$(grep -a 'ALL OK\|^FAILED\|ERROR: ' ../test-$n.log | tail -1); echo "RESULT $t: $r $(grep -ac '^ok\|^success' ../test-$n.log)"
+          done
+          exit $rc
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lin-${{ matrix.what }}
+          path: '*.log'

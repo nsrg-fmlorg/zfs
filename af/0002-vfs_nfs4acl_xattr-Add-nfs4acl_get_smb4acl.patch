@@ -1,0 +1,74 @@
+From 2e0ba8973eeee393da60c4501ba210f280ec25b3 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 11:24:09 +0000
+Subject: [PATCH 2/5] vfs_nfs4acl_xattr: Add nfs4acl_get_smb4acl()
+
+A later commit reads the current ACL when it sets a new one. Put the two
+steps of reading it in one function.
+
+No change in behaviour.
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=5653
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ source3/modules/vfs_nfs4acl_xattr.c | 27 +++++++++++++++++++--------
+ 1 file changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/source3/modules/vfs_nfs4acl_xattr.c b/source3/modules/vfs_nfs4acl_xattr.c
+index 78cd212..cfea6a6 100644
+--- a/source3/modules/vfs_nfs4acl_xattr.c
++++ b/source3/modules/vfs_nfs4acl_xattr.c
+@@ -203,6 +203,24 @@ static NTSTATUS nfs4acl_blob_to_smb4(struct vfs_handle_struct *handle,
+ 	return status;
+ }
+ 
++static NTSTATUS nfs4acl_get_smb4acl(struct vfs_handle_struct *handle,
++				    struct files_struct *fsp,
++				    TALLOC_CTX *mem_ctx,
++				    struct SMB4ACL_T **smb4acl)
++{
++	DATA_BLOB blob;
++	NTSTATUS status;
++
++	status = nfs4acl_get_blob(handle, fsp, mem_ctx, &blob);
++	if (!NT_STATUS_IS_OK(status)) {
++		return status;
++	}
++
++	status = nfs4acl_blob_to_smb4(handle, &blob, mem_ctx, smb4acl);
++	data_blob_free(&blob);
++	return status;
++}
++
+ static NTSTATUS nfs4acl_xattr_fget_nt_acl(struct vfs_handle_struct *handle,
+ 				   struct files_struct *fsp,
+ 				   uint32_t security_info,
+@@ -211,10 +229,9 @@ static NTSTATUS nfs4acl_xattr_fget_nt_acl(struct vfs_handle_struct *handle,
+ {
+ 	struct SMB4ACL_T *smb4acl = NULL;
+ 	TALLOC_CTX *frame = talloc_stackframe();
+-	DATA_BLOB blob;
+ 	NTSTATUS status;
+ 
+-	status = nfs4acl_get_blob(handle, fsp, frame, &blob);
++	status = nfs4acl_get_smb4acl(handle, fsp, frame, &smb4acl);
+ 	if (NT_STATUS_EQUAL(status, NT_STATUS_NOT_FOUND)) {
+ 		TALLOC_FREE(frame);
+ 		return nfs4acl_xattr_default_sd(
+@@ -225,12 +242,6 @@ static NTSTATUS nfs4acl_xattr_fget_nt_acl(struct vfs_handle_struct *handle,
+ 		return status;
+ 	}
+ 
+-	status = nfs4acl_blob_to_smb4(handle, &blob, frame, &smb4acl);
+-	if (!NT_STATUS_IS_OK(status)) {
+-		TALLOC_FREE(frame);
+-		return status;
+-	}
+-
+ 	status = smb_fget_nt_acl_nfs4(fsp, NULL, security_info, mem_ctx,
+ 				      sd, smb4acl);
+ 	TALLOC_FREE(frame);
+-- 
+2.55.0
+

@@ -1,0 +1,164 @@
+From 16f4b8d9176ef6c056250da906204ac734fa9ee1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 11:24:09 +0000
+Subject: [PATCH 1/5] vfs_zfsacl: Add zfsacl_get_smb4acl()
+
+A later commit reads the current ACL when it sets a new one. Put the two
+steps of reading it in one function, and allocate the ACL on the memory
+context that the caller passes instead of on talloc_tos().
+
+No change in behaviour.
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=5653
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ source3/modules/vfs_zfsacl.c | 98 +++++++++++++++++++-----------------
+ 1 file changed, 53 insertions(+), 45 deletions(-)
+
+diff --git a/source3/modules/vfs_zfsacl.c b/source3/modules/vfs_zfsacl.c
+index 695abf1..0a4625d 100644
+--- a/source3/modules/vfs_zfsacl.c
++++ b/source3/modules/vfs_zfsacl.c
+@@ -78,8 +78,6 @@ static NTSTATUS zfs_get_nt_acl_common(struct connection_struct *conn,
+ 	}
+ 	is_dir = S_ISDIR(psbuf->st_ex_mode);
+ 
+-	mem_ctx = talloc_tos();
+-
+ 	/* create SMB4ACL data */
+ 	if((pacl = smb_create_smb4acl(mem_ctx)) == NULL) {
+ 		return NT_STATUS_NO_MEMORY;
+@@ -256,28 +254,6 @@ static bool zfs_process_smbacl(vfs_handle_struct *handle, files_struct *fsp,
+ 	return True;
+ }
+ 
+-/* zfs_set_nt_acl()
+- * set the local file's acls obtaining it in NT form
+- * using the NFSv4 format conversion
+- */
+-static NTSTATUS zfs_set_nt_acl(vfs_handle_struct *handle, files_struct *fsp,
+-			   uint32_t security_info_sent,
+-			   const struct security_descriptor *psd)
+-{
+-	struct zfsacl_config_data *config = NULL;
+-
+-	SMB_VFS_HANDLE_GET_DATA(handle, config,
+-				struct zfsacl_config_data,
+-				return NT_STATUS_INTERNAL_ERROR);
+-
+-	return smb_set_nt_acl_nfs4(handle,
+-				fsp,
+-				&config->nfs4_params,
+-				security_info_sent,
+-				psd,
+-				zfs_process_smbacl);
+-}
+-
+ static int fget_zfsacl(TALLOC_CTX *mem_ctx,
+ 		       struct files_struct *fsp,
+ 		       ace_t **outbuf)
+@@ -320,28 +296,72 @@ static int fget_zfsacl(TALLOC_CTX *mem_ctx,
+ 	return naces;
+ }
+ 
+-static NTSTATUS zfsacl_fget_nt_acl(struct vfs_handle_struct *handle,
++static NTSTATUS zfsacl_get_smb4acl(struct vfs_handle_struct *handle,
+ 				   struct files_struct *fsp,
+-				   uint32_t security_info,
+ 				   TALLOC_CTX *mem_ctx,
+-				   struct security_descriptor **ppdesc)
++				   struct SMB4ACL_T **ppacl)
+ {
+-	TALLOC_CTX *frame = NULL;
+-	struct SMB4ACL_T *pacl;
+-	NTSTATUS status;
+ 	struct zfsacl_config_data *config = NULL;
+ 	ace_t *acebuf = NULL;
++	NTSTATUS status;
+ 	int naces;
+ 
+ 	SMB_VFS_HANDLE_GET_DATA(handle, config,
+ 				struct zfsacl_config_data,
+ 				return NT_STATUS_INTERNAL_ERROR);
+ 
++	naces = fget_zfsacl(mem_ctx, fsp, &acebuf);
++	if (naces == -1) {
++		return map_nt_error_from_unix(errno);
++	}
++
++	status = zfs_get_nt_acl_common(handle->conn,
++				       mem_ctx,
++				       fsp->fsp_name,
++				       acebuf,
++				       naces,
++				       ppacl,
++				       config);
++	TALLOC_FREE(acebuf);
++	return status;
++}
++
++/* zfs_set_nt_acl()
++ * set the local file's acls obtaining it in NT form
++ * using the NFSv4 format conversion
++ */
++static NTSTATUS zfs_set_nt_acl(vfs_handle_struct *handle, files_struct *fsp,
++			   uint32_t security_info_sent,
++			   const struct security_descriptor *psd)
++{
++	struct zfsacl_config_data *config = NULL;
++
++	SMB_VFS_HANDLE_GET_DATA(handle, config,
++				struct zfsacl_config_data,
++				return NT_STATUS_INTERNAL_ERROR);
++
++	return smb_set_nt_acl_nfs4(handle,
++				fsp,
++				&config->nfs4_params,
++				security_info_sent,
++				psd,
++				zfs_process_smbacl);
++}
++
++static NTSTATUS zfsacl_fget_nt_acl(struct vfs_handle_struct *handle,
++				   struct files_struct *fsp,
++				   uint32_t security_info,
++				   TALLOC_CTX *mem_ctx,
++				   struct security_descriptor **ppdesc)
++{
++	TALLOC_CTX *frame = NULL;
++	struct SMB4ACL_T *pacl;
++	NTSTATUS status;
++
+ 	frame = talloc_stackframe();
+ 
+-	naces = fget_zfsacl(talloc_tos(), fsp, &acebuf);
+-	if (naces == -1) {
+-		status = map_nt_error_from_unix(errno);
++	status = zfsacl_get_smb4acl(handle, fsp, frame, &pacl);
++	if (!NT_STATUS_IS_OK(status)) {
+ 		TALLOC_FREE(frame);
+ 		if (!NT_STATUS_EQUAL(status, NT_STATUS_NOT_SUPPORTED)) {
+ 			return status;
+@@ -359,18 +379,6 @@ static NTSTATUS zfsacl_fget_nt_acl(struct vfs_handle_struct *handle,
+ 		return NT_STATUS_OK;
+ 	}
+ 
+-	status = zfs_get_nt_acl_common(handle->conn,
+-				       frame,
+-				       fsp->fsp_name,
+-				       acebuf,
+-				       naces,
+-				       &pacl,
+-				       config);
+-	if (!NT_STATUS_IS_OK(status)) {
+-		TALLOC_FREE(frame);
+-		return status;
+-	}
+-
+ 	status = smb_fget_nt_acl_nfs4(fsp, NULL, security_info, mem_ctx,
+ 				      ppdesc, pacl);
+ 	TALLOC_FREE(frame);
+-- 
+2.55.0
+

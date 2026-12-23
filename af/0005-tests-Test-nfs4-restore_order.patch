@@ -1,0 +1,402 @@
+From faeae52bd5833d381f8d60909fdff8b9f20a2798 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 11:24:09 +0000
+Subject: [PATCH 5/5] tests: Test "nfs4:restore_order"
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=5653
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ source3/modules/test_nfs4_acls.c | 369 +++++++++++++++++++++++++++++++
+ 1 file changed, 369 insertions(+)
+
+diff --git a/source3/modules/test_nfs4_acls.c b/source3/modules/test_nfs4_acls.c
+index 15b179a..2b638a9 100644
+--- a/source3/modules/test_nfs4_acls.c
++++ b/source3/modules/test_nfs4_acls.c
+@@ -1854,6 +1854,363 @@ static void test_nfs4_to_dacl_remove_duplicate(void **state)
+ 	TALLOC_FREE(frame);
+ }
+ 
++#define ORDER_R SMB_ACE4_READ_DATA
++#define ORDER_W SMB_ACE4_WRITE_DATA
++#define ORDER_X SMB_ACE4_EXECUTE
++
++#define ORDER_ALLOW SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE
++#define ORDER_DENY SMB_ACE4_ACCESS_DENIED_ACE_TYPE
++
++#define ORDER_ACE(_type, _who, _flags, _mask) \
++	{ \
++		.flags = SMB_ACE4_ID_SPECIAL, .who.special_id = (_who), \
++		.aceType = (_type), .aceFlags = (_flags), .aceMask = (_mask), \
++	}
++#define ORDER_OWNER(_type, _flags, _mask) \
++	ORDER_ACE(_type, SMB_ACE4_WHO_OWNER, _flags, _mask)
++#define ORDER_GROUP(_type, _flags, _mask) \
++	ORDER_ACE(_type, \
++		  SMB_ACE4_WHO_GROUP, \
++		  (_flags) | SMB_ACE4_IDENTIFIER_GROUP, \
++		  _mask)
++#define ORDER_EVERYONE(_type, _flags, _mask) \
++	ORDER_ACE(_type, SMB_ACE4_WHO_EVERYONE, _flags, _mask)
++#define ORDER_USER(_type, _uid, _mask) \
++	{ \
++		.who.uid = (_uid), .aceType = (_type), .aceMask = (_mask), \
++	}
++
++#define ORDER_NAMED_GROUP(_type, _gid, _mask) \
++	{ \
++		.who.gid = (_gid), .aceType = (_type), \
++		.aceFlags = SMB_ACE4_IDENTIFIER_GROUP, .aceMask = (_mask), \
++	}
++
++static struct SMB4ACL_T *order_acl(TALLOC_CTX *mem_ctx,
++				   const SMB_ACE4PROP_T *aces,
++				   size_t num)
++{
++	struct SMB4ACL_T *acl = NULL;
++	size_t i;
++
++	acl = smb_create_smb4acl(mem_ctx);
++	assert_non_null(acl);
++	for (i = 0; i < num; i++) {
++		SMB_ACE4PROP_T ace = aces[i];
++
++		assert_non_null(smb_add_ace4(acl, &ace));
++	}
++
++	return acl;
++}
++
++/* A file of test_sids[owner] and gid 1001 with the ACL "cur" gets "sent" */
++static void check_restore_order(void **state,
++				bool is_directory,
++				size_t owner,
++				uid_t new_uid,
++				const SMB_ACE4PROP_T *cur,
++				size_t num_cur,
++				const SMB_ACE4PROP_T *sent,
++				size_t num_sent,
++				const SMB_ACE4PROP_T *want,
++				size_t num_want)
++{
++	struct dom_sid *sids = *state;
++	TALLOC_CTX *frame = talloc_stackframe();
++	const struct smbacl4_vfs_params params = {
++		.mode = e_simple,
++		.do_chown = true,
++		.acedup = e_merge,
++		.map_full_control = true,
++		.restore_order = true,
++	};
++	struct smbacl4_order order = {
++		.params = &params,
++		.is_directory = is_directory,
++		.sid_owner = sids[owner],
++		.sid_group = sids[1],
++		.uid = new_uid,
++		.gid = 1001,
++	};
++	struct SMB4ACL_T *acl = NULL;
++	struct SMB4ACE_T *ace = NULL;
++	size_t i;
++
++	acl = order_acl(frame, sent, num_sent);
++	smbacl4_set_controlflags(acl, SEC_DESC_DACL_PROTECTED);
++	acl = smbacl4_restore_order(frame,
++				    &order,
++				    order_acl(frame, cur, num_cur),
++				    acl);
++	assert_non_null(acl);
++	assert_int_equal(smbacl4_get_controlflags(acl),
++			 SEC_DESC_DACL_PROTECTED);
++	assert_int_equal(smb_get_naces(acl), num_want);
++
++	ace = smb_first_ace4(acl);
++	for (i = 0; i < num_want; i++) {
++		SMB_ACE4PROP_T *prop = smb_get_ace4(ace);
++
++		assert_int_equal(prop->aceType, want[i].aceType);
++		assert_int_equal(prop->flags, want[i].flags);
++		assert_int_equal(prop->aceFlags, want[i].aceFlags);
++		assert_int_equal(prop->aceMask, want[i].aceMask);
++		assert_int_equal(prop->who.id, want[i].who.id);
++		ace = smb_next_ace4(ace);
++	}
++
++	TALLOC_FREE(frame);
++}
++
++#define CHECK_RESTORE_ORDER(_dir, _owner, _uid, _cur, _sent, _want) \
++	check_restore_order(state, \
++			    (_dir), \
++			    (_owner), \
++			    (_uid), \
++			    (_cur), \
++			    ARRAY_SIZE(_cur), \
++			    (_sent), \
++			    ARRAY_SIZE(_sent), \
++			    (_want), \
++			    ARRAY_SIZE(_want))
++
++/* The ACL that ZFS has for the mode 0604 */
++static const SMB_ACE4PROP_T order_mode_0604[] = {
++	ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R),
++	ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++	ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++	ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++};
++
++static void test_restore_order_unchanged(void **state)
++{
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(
++		false, 0, 1000, order_mode_0604, sent, order_mode_0604);
++}
++
++static void test_restore_order_add_deny(void **state)
++{
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_USER(ORDER_DENY, 1005, ORDER_R),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T want[] = {
++		ORDER_USER(ORDER_DENY, 1005, ORDER_R),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1000, order_mode_0604, sent, want);
++}
++
++static void test_restore_order_remove_allow(void **state)
++{
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	/* The owner is not to be able to read any more */
++	CHECK_RESTORE_ORDER(false, 0, 1000, order_mode_0604, sent, sent);
++}
++
++static void test_restore_order_not_sorted(void **state)
++{
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1000, order_mode_0604, sent, sent);
++}
++
++static void test_restore_order_chown(void **state)
++{
++	/* The client also gives the file to uid 1006 */
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_USER(ORDER_ALLOW, 1000, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T want[] = {
++		ORDER_USER(ORDER_ALLOW, 1000, ORDER_R),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_USER(ORDER_ALLOW, 1000, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1006, order_mode_0604, sent, want);
++}
++
++static void test_restore_order_named_owner(void **state)
++{
++	/* The DENY that goes back to its place is for uid 1000 again */
++	const SMB_ACE4PROP_T cur[] = {
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++		ORDER_USER(ORDER_DENY, 1000, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++	};
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_OWNER(ORDER_DENY, 0, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1000, cur, sent, cur);
++}
++
++/* A file that inherited all but the last two */
++static const SMB_ACE4PROP_T order_inherited[] = {
++	ORDER_OWNER(ORDER_ALLOW, SMB_ACE4_INHERITED_ACE, ORDER_W | ORDER_X),
++	ORDER_GROUP(ORDER_DENY, SMB_ACE4_INHERITED_ACE, ORDER_W | ORDER_X),
++	ORDER_OWNER(ORDER_ALLOW,
++		    SMB_ACE4_INHERITED_ACE,
++		    ORDER_R | ORDER_W | ORDER_X),
++	ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++	ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++};
++
++static void test_restore_order_inherited_converted(void **state)
++{
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_W | ORDER_X),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W | ORDER_X),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T want[] = {
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_W | ORDER_X),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_W | ORDER_X),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W | ORDER_X),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1000, order_inherited, sent, want);
++}
++
++static void test_restore_order_inherited_removed(void **state)
++{
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1000, order_inherited, sent, sent);
++}
++
++static void test_restore_order_idmap_type_both(void **state)
++{
++	/* The owner is uid 1005, which is a group as well */
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_NAMED_GROUP(ORDER_ALLOW, 1005, ORDER_R | ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T want[] = {
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_NAMED_GROUP(ORDER_ALLOW, 1005, ORDER_R | ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	/* The ACL must not grow each time a client writes it back */
++	CHECK_RESTORE_ORDER(false, 6, 1005, order_mode_0604, sent, want);
++	CHECK_RESTORE_ORDER(false, 6, 1005, want, sent, want);
++}
++
++#define ORDER_FD (SMB_ACE4_FILE_INHERIT_ACE | SMB_ACE4_DIRECTORY_INHERIT_ACE)
++#define ORDER_FDI (ORDER_FD | SMB_ACE4_INHERIT_ONLY_ACE)
++
++/* smbacl4_win2nfs4() does not set SMB_ACE4_IDENTIFIER_GROUP on this one */
++#define ORDER_CREATOR_GROUP(_type, _mask) \
++	ORDER_ACE(_type, SMB_ACE4_WHO_GROUP, ORDER_FDI, _mask)
++
++static void test_restore_order_directory(void **state)
++{
++	const SMB_ACE4PROP_T cur[] = {
++		ORDER_OWNER(ORDER_ALLOW, ORDER_FD, ORDER_W),
++		ORDER_GROUP(ORDER_DENY, ORDER_FD, ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, ORDER_FD, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, ORDER_FD, ORDER_R),
++	};
++	/* The client sees the first three as two ACEs each */
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_W),
++		ORDER_CREATOR_GROUP(ORDER_DENY, ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, ORDER_FDI, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, ORDER_FD, ORDER_R),
++	};
++	const SMB_ACE4PROP_T want[] = {
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, ORDER_FDI, ORDER_W),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_W),
++		ORDER_CREATOR_GROUP(ORDER_DENY, ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, 0, ORDER_R | ORDER_W),
++		ORDER_OWNER(ORDER_ALLOW, ORDER_FDI, ORDER_R | ORDER_W),
++		ORDER_EVERYONE(ORDER_ALLOW, ORDER_FD, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(true, 0, 1000, cur, sent, want);
++	CHECK_RESTORE_ORDER(true, 0, 1000, want, sent, want);
++}
++
++static void test_restore_order_group_flag(void **state)
++{
++	/* Some file systems do not set SMB_ACE4_IDENTIFIER_GROUP on group@ */
++	const SMB_ACE4PROP_T cur[] = {
++		ORDER_ACE(ORDER_ALLOW, SMB_ACE4_WHO_GROUP, 0, ORDER_R),
++		ORDER_EVERYONE(ORDER_DENY, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_EVERYONE(ORDER_DENY, 0, ORDER_R),
++		ORDER_GROUP(ORDER_ALLOW, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T want[] = {
++		ORDER_GROUP(ORDER_ALLOW, 0, ORDER_R),
++		ORDER_EVERYONE(ORDER_DENY, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1000, cur, sent, want);
++}
++
++static void test_restore_order_user_type_both(void **state)
++{
++	/* Clients see uid 1005 as a group, and send it back as gid 1005 */
++	const SMB_ACE4PROP_T cur[] = {
++		ORDER_USER(ORDER_ALLOW, 1005, ORDER_R),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T sent[] = {
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_NAMED_GROUP(ORDER_ALLOW, 1005, ORDER_R),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++	const SMB_ACE4PROP_T want[] = {
++		ORDER_USER(ORDER_ALLOW, 1005, ORDER_R),
++		ORDER_GROUP(ORDER_DENY, 0, ORDER_R),
++		ORDER_NAMED_GROUP(ORDER_ALLOW, 1005, ORDER_R),
++		ORDER_EVERYONE(ORDER_ALLOW, 0, ORDER_R),
++	};
++
++	CHECK_RESTORE_ORDER(false, 0, 1000, cur, sent, want);
++	CHECK_RESTORE_ORDER(false, 0, 1000, want, sent, want);
++}
++
+ int main(int argc, char **argv)
+ {
+ 	const struct CMUnitTest tests[] = {
+@@ -1878,6 +2235,18 @@ int main(int argc, char **argv)
+ 		cmocka_unit_test(test_nfs4_to_dacl_idmap_type_both),
+ 		cmocka_unit_test(test_dacl_to_nfs4_idmap_type_both),
+ 		cmocka_unit_test(test_nfs4_to_dacl_remove_duplicate),
++		cmocka_unit_test(test_restore_order_unchanged),
++		cmocka_unit_test(test_restore_order_add_deny),
++		cmocka_unit_test(test_restore_order_remove_allow),
++		cmocka_unit_test(test_restore_order_not_sorted),
++		cmocka_unit_test(test_restore_order_chown),
++		cmocka_unit_test(test_restore_order_named_owner),
++		cmocka_unit_test(test_restore_order_inherited_converted),
++		cmocka_unit_test(test_restore_order_inherited_removed),
++		cmocka_unit_test(test_restore_order_idmap_type_both),
++		cmocka_unit_test(test_restore_order_directory),
++		cmocka_unit_test(test_restore_order_group_flag),
++		cmocka_unit_test(test_restore_order_user_type_both),
+ 	};
+ 
+ 	cmocka_set_message_output(CM_OUTPUT_SUBUNIT);
+-- 
+2.55.0
+
