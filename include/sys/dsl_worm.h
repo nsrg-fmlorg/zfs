@@ -39,6 +39,14 @@ typedef struct dsl_worm_state {
 	uint64_t	dws_retention;		/* default, in seconds */
 	uint64_t	dws_retention_min;	/* in seconds */
 	uint64_t	dws_retention_max;	/* in seconds, 0 is no limit */
+	/*
+	 * When the last file expires, on the clock of the dataset in
+	 * nanoseconds.  The second one only covers what was committed while
+	 * the mode was compliance.
+	 */
+	uint64_t	dws_until;
+	uint64_t	dws_cuntil;
+	uint64_t	dws_seq;		/* counts the commits */
 } dsl_worm_state_t;
 
 /*

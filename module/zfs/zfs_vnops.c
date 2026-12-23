@@ -53,6 +53,7 @@
 #include <sys/zfs_vnops.h>
 #include <sys/zfs_quota.h>
 #include <sys/zfs_vfsops.h>
+#include <sys/zfs_worm.h>
 #include <sys/zfs_znode.h>
 
 /*
@@ -672,7 +673,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	 * Intentionally allow ZFS_READONLY through here.
 	 * See zfs_zaccess_common()
 	 */
-	if ((zp->z_pflags & ZFS_IMMUTABLE) ||
+	if ((zp->z_pflags & ZFS_IMMUTABLE) || zfs_worm_frozen(zp) ||
 	    ((zp->z_pflags & ZFS_APPENDONLY) && !(ioflag & O_APPEND) &&
 	    (zfs_uio_offset(uio) < zp->z_size))) {
 		zfs_exit(zfsvfs, FTAG);
@@ -1205,6 +1206,15 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 	if (zfs_is_readonly(zfsvfs)) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EROFS));
+	}
+
+	/*
+	 * A logical rewrite looks like a change of the file to an incremental
+	 * send, and the receiving side does not accept that of a WORM file.
+	 */
+	if (zfs_worm_frozen(zp) && !(flags & ZFS_REWRITE_PHYSICAL)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EPERM));
 	}
 
 	if (off >= zp->z_size) {
@@ -2170,7 +2180,7 @@ zfs_clone_range(znode_t *inzp, uint64_t *inoffp, znode_t *outzp,
 	 * then return EPERM, matching zfs_write().  Intentionally allow
 	 * ZFS_READONLY through here.  See zfs_zaccess_common().
 	 */
-	if ((outzp->z_pflags & ZFS_IMMUTABLE) != 0 ||
+	if ((outzp->z_pflags & ZFS_IMMUTABLE) != 0 || zfs_worm_frozen(outzp) ||
 	    ((outzp->z_pflags & ZFS_APPENDONLY) != 0 &&
 	    outoff < outzp->z_size)) {
 		error = SET_ERROR(EPERM);
@@ -2849,7 +2859,7 @@ zfs_dedupe_range(znode_t *inzp, uint64_t inoff, znode_t *outzp, uint64_t outoff,
 	 * destination's blocks and replaces them with shared ones, so honor
 	 * immutable here the way every other data-writing path does.
 	 */
-	if ((outzp->z_pflags & ZFS_IMMUTABLE) != 0) {
+	if ((outzp->z_pflags & ZFS_IMMUTABLE) != 0 || zfs_worm_frozen(outzp)) {
 		error = SET_ERROR(EPERM);
 		goto out;
 	}

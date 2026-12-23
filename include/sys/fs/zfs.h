@@ -1807,6 +1807,33 @@ typedef struct zfs_rewrite_args {
 
 #define	ZFS_IOC_REWRITE		_IOW(0x83, 3, zfs_rewrite_args_t)
 
+typedef enum {
+	ZFS_WORM_CMD_STATUS = 0,
+	ZFS_WORM_CMD_COMMIT = 1		/* commit, or extend the retention */
+} zfs_worm_cmd_t;
+
+typedef struct zfs_worm_args {
+	uint32_t	zwa_cmd;	/* zfs_worm_cmd_t */
+	uint32_t	zwa_flags;	/* none defined, must be zero */
+	uint64_t	zwa_period;	/* in seconds, 0 for the default */
+	/* output, for all commands */
+	uint64_t	zwa_mode;	/* zfs_worm_mode_t of the dataset */
+	uint64_t	zwa_state;	/* ZFS_WORM_STATE_* */
+	uint64_t	zwa_clock;	/* WORM clock of the dataset, seconds */
+	uint64_t	zwa_expiry;	/* on that clock, in seconds */
+	uint64_t	zwa_remaining;	/* in seconds */
+	uint64_t	zwa_pad[9];	/* must be zero */
+} zfs_worm_args_t;
+
+/* zwa_state */
+#define	ZFS_WORM_STATE_COMMITTED	0x1	/* cannot be changed */
+#define	ZFS_WORM_STATE_RETAINED		0x2	/* cannot be removed */
+
+/* zwa_expiry and zwa_remaining */
+#define	ZFS_WORM_FOREVER		UINT64_MAX
+
+#define	ZFS_IOC_WORM		_IOWR(0x83, 4, zfs_worm_args_t)
+
 /*
  * ZFS-specific error codes used for returning descriptive errors
  * to the userland through zfs ioctls.

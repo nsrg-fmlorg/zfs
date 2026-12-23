@@ -296,6 +296,20 @@ dsl_worm_prop_valid(zfs_prop_t prop, uint64_t val)
 	return (val <= ZFS_WORM_RETENTION_MAX);
 }
 
+static int
+dsl_worm_state_lookup(objset_t *os, const char *name, uint64_t *val)
+{
+	int error;
+
+	error = zap_lookup(os, MASTER_NODE_OBJ, name, sizeof (*val), 1, val);
+	if (error == ENOENT) {
+		*val = 0;
+		error = 0;
+	}
+
+	return (error);
+}
+
 /*
  * Read the WORM state of a filesystem.  It may come from a stream, so do not
  * take the values for granted: whatever is out of range is replaced by the
@@ -313,7 +327,13 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
 	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMRETENTIONMIN,
 	    &dws->dws_retention_min)) != 0 ||
 	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMRETENTIONMAX,
-	    &dws->dws_retention_max)) != 0)
+	    &dws->dws_retention_max)) != 0 ||
+	    (error = dsl_worm_state_lookup(os, ZFS_WORM_UNTIL,
+	    &dws->dws_until)) != 0 ||
+	    (error = dsl_worm_state_lookup(os, ZFS_WORM_CUNTIL,
+	    &dws->dws_cuntil)) != 0 ||
+	    (error = dsl_worm_state_lookup(os, ZFS_WORM_SEQ,
+	    &dws->dws_seq)) != 0)
 		return (error);
 
 	dws->dws_mode = MIN(dws->dws_mode, ZFS_WORM_COMPLIANCE);

@@ -57,6 +57,13 @@ extern "C" {
  */
 #define	ZFS_PROJID		0x0000800000000000ull
 
+/*
+ * The file is committed as WORM, or is an extended attribute of such a file.
+ * It cannot be changed any more, and it cannot be removed before the time in
+ * its ZPL_RETAIN attribute.  Only set by zfs_worm_commit(), and never cleared.
+ */
+#define	ZFS_WORM		0x0001000000000000ull
+
 #define	ZFS_ATTR_SET(zp, attr, value, pflags, tx) \
 { \
 	if (value) \
@@ -103,6 +110,7 @@ extern "C" {
 #define	SA_ZPL_PAD(z)		z->z_attr_table[ZPL_PAD]
 #define	SA_ZPL_PROJID(z)	z->z_attr_table[ZPL_PROJID]
 #define	SA_ZPL_SEQ(z)		z->z_attr_table[ZPL_SEQ]
+#define	SA_ZPL_RETAIN(z)	z->z_attr_table[ZPL_RETAIN]
 
 /*
  * may_grow for a dmu_tx_hold_sa() that may persist z_seq: the SA layout
@@ -154,6 +162,10 @@ extern "C" {
 #define	ZFS_FUID_TABLES		"FUID"
 #define	ZFS_SHARES_DIR		"SHARES"
 #define	ZFS_SA_ATTRS		"SA_ATTRS"
+#define	ZFS_WORM_FILES		"WORM_FILES"
+#define	ZFS_WORM_UNTIL		"WORM_UNTIL"
+#define	ZFS_WORM_CUNTIL		"WORM_CUNTIL"
+#define	ZFS_WORM_SEQ		"WORM_SEQ"
 
 /*
  * Convert mode bits (zp_mode) to BSD-style DT_* values for storing in

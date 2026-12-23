@@ -17,12 +17,55 @@
 #include <sys/dmu.h>
 #include <sys/dmu_objset.h>
 #include <sys/dmu_tx.h>
+#include <sys/dsl_dataset.h>
+#include <sys/dsl_pool.h>
 #include <sys/dsl_worm.h>
+#include <sys/sa.h>
+#include <sys/stat.h>
+#include <sys/txg.h>
 #include <sys/zap.h>
+#include <sys/zfeature.h>
+#include <sys/zfs_dir.h>
 #include <sys/zfs_vfsops.h>
+#include <sys/zfs_vnops.h>
 #include <sys/zfs_worm.h>
 #include <sys/zfs_znode.h>
 #include <zfs_prop.h>
+
+/*
+ * WORM files
+ * ----------
+ *
+ * Committing a file sets ZFS_WORM in its pflags, and ZPL_RETAIN to the time at
+ * which it expires, on the WORM clock of the dataset (see dsl_worm.c).  From
+ * then on nothing about the file can be changed, not even after it expired:
+ * all it can be is removed.  Its extended attributes are part of it, so if
+ * they are files, the attribute directory and everything in it get the same.
+ *
+ * Neither ZFS_IMMUTABLE nor the immutable flag of the VFS is used for this,
+ * as with those the VFS would not let the file be removed after it expired.
+ *
+ * The commit holds the teardown lock as writer.  All other operations hold it
+ * as readers for as long as they run, so they are either done or have not yet
+ * looked at the flag, and each of them needs to check only once.  What is
+ * mapped does not go through that lock, and is up to the platform code.
+ *
+ * The master node of the filesystem has, in addition to the properties:
+ *
+ *	WORM_FILES	a ZAP with the time at which each of the files expires,
+ *			by object number.  Its type is not encrypted, so that
+ *			a raw receive can tell which files it must not change.
+ *	WORM_UNTIL	the highest of them that there ever was
+ *	WORM_CUNTIL	the same, of what was committed in compliance mode
+ *	WORM_SEQ	incremented by every commit.  If it is the same in two
+ *			snapshots, both have the same files committed.
+ */
+
+/*
+ * How many objects can be committed at once, that is, the file plus its
+ * extended attributes.  They all have to fit in one transaction.
+ */
+#define	ZFS_WORM_MAX_OBJS	1024
 
 /*
  * Serializes changes of the WORM state in the master node.  The teardown lock
@@ -55,6 +98,468 @@ zfs_worm_prop_allowed(const dsl_worm_state_t *dws, zfs_prop_t prop,
 	default:
 		return (B_FALSE);
 	}
+}
+
+/*
+ * The value of ZPL_RETAIN in nanoseconds.  Anything that is not a valid time
+ * is taken as one that never comes, as the clock is at most INT64_MAX.
+ */
+static uint64_t
+zfs_worm_decode(const uint64_t retain[2])
+{
+	if (retain[1] >= NANOSEC || retain[0] >= INT64_MAX / NANOSEC)
+		return (UINT64_MAX);
+
+	return (retain[0] * NANOSEC + retain[1]);
+}
+
+static uint64_t
+zfs_worm_expiry(znode_t *zp)
+{
+	uint64_t retain[2];
+
+	if (sa_lookup(zp->z_sa_hdl, SA_ZPL_RETAIN(ZTOZSB(zp)), retain,
+	    sizeof (retain)) != 0)
+		return (UINT64_MAX);
+
+	return (zfs_worm_decode(retain));
+}
+
+/*
+ * Whether it is too early to remove the file.  Like zfs_worm_frozen(), this
+ * does not stand in the way of replaying the ZIL.
+ */
+boolean_t
+zfs_worm_retained(znode_t *zp)
+{
+	dsl_dataset_t *ds = dmu_objset_ds(ZTOZSB(zp)->z_os);
+
+	return (zfs_worm_frozen(zp) &&
+	    zfs_worm_expiry(zp) > dsl_worm_clock(ds));
+}
+
+/*
+ * A committed file cannot be renamed, as its name is part of the record.  For
+ * the same reason, no directory with something in it can be renamed while
+ * there are retained files in the filesystem.
+ */
+static int
+zfs_worm_check_rename_source(znode_t *zp)
+{
+	objset_t *os = ZTOZSB(zp)->z_os;
+	dsl_dataset_t *ds = dmu_objset_ds(os);
+	dsl_worm_state_t dws;
+	int error;
+
+	if (zfs_worm_frozen(zp))
+		return (SET_ERROR(EPERM));
+
+	if (!S_ISDIR(zp->z_mode) || ZTOZSB(zp)->z_replay ||
+	    !dsl_dataset_feature_is_active(ds, SPA_FEATURE_WORM))
+		return (0);
+
+	error = dsl_worm_state_get(os, &dws);
+	if (error != 0)
+		return (error);
+	if (dws.dws_until > dsl_worm_clock(ds) && !zfs_dirempty(zp))
+		return (SET_ERROR(EPERM));
+
+	return (0);
+}
+
+/*
+ * Check whether szp can be renamed.  If there is a tzp it is replaced, or, for
+ * an exchange, renamed to where szp was.
+ */
+int
+zfs_worm_check_rename(znode_t *szp, znode_t *tzp, boolean_t exchange)
+{
+	int error;
+
+	error = zfs_worm_check_rename_source(szp);
+	if (error == 0 && tzp != NULL) {
+		if (exchange)
+			error = zfs_worm_check_rename_source(tzp);
+		else if (zfs_worm_retained(tzp))
+			error = SET_ERROR(EPERM);
+	}
+
+	return (error);
+}
+
+typedef struct zfs_worm_objs {
+	znode_t	**zwo_zp;
+	uint_t	zwo_count;
+} zfs_worm_objs_t;
+
+static void
+zfs_worm_objs_rele(zfs_worm_objs_t *zwo)
+{
+	/* the first one is held by the caller */
+	for (uint_t i = 1; i < zwo->zwo_count; i++)
+		zfs_zrele_async(zwo->zwo_zp[i]);
+	vmem_free(zwo->zwo_zp, ZFS_WORM_MAX_OBJS * sizeof (znode_t *));
+}
+
+static int
+zfs_worm_objs_add(zfs_worm_objs_t *zwo, zfsvfs_t *zfsvfs, uint64_t obj)
+{
+	int error;
+
+	if (zwo->zwo_count == ZFS_WORM_MAX_OBJS)
+		return (SET_ERROR(E2BIG));
+
+	error = zfs_zget(zfsvfs, obj, &zwo->zwo_zp[zwo->zwo_count]);
+	if (error == 0)
+		zwo->zwo_count++;
+
+	return (error);
+}
+
+/*
+ * Collect the file and its extended attributes.
+ */
+static int
+zfs_worm_objs_get(znode_t *zp, zfs_worm_objs_t *zwo)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	uint64_t xattr;
+	zap_cursor_t zc;
+	zap_attribute_t *za;
+	int error;
+
+	zwo->zwo_zp = vmem_alloc(ZFS_WORM_MAX_OBJS * sizeof (znode_t *),
+	    KM_SLEEP);
+	zwo->zwo_zp[0] = zp;
+	zwo->zwo_count = 1;
+
+	error = sa_lookup(zp->z_sa_hdl, SA_ZPL_XATTR(zfsvfs), &xattr,
+	    sizeof (xattr));
+	if (error == ENOENT || (error == 0 && xattr == 0))
+		return (0);
+	if (error == 0)
+		error = zfs_worm_objs_add(zwo, zfsvfs, xattr);
+	if (error != 0)
+		goto out;
+
+	za = zap_attribute_long_alloc();
+	for (zap_cursor_init(&zc, zfsvfs->z_os, xattr);
+	    (error = zap_cursor_retrieve(&zc, za)) == 0;
+	    zap_cursor_advance(&zc)) {
+		error = zfs_worm_objs_add(zwo, zfsvfs,
+		    ZFS_DIRENT_OBJ(za->za_first_integer));
+		if (error != 0)
+			break;
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
+	if (error == ENOENT)
+		error = 0;
+out:
+	if (error != 0)
+		zfs_worm_objs_rele(zwo);
+
+	return (error);
+}
+
+static int
+zfs_worm_mark(znode_t *zp, uint64_t files, uint64_t expiry, dmu_tx_t *tx)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	uint64_t retain[2] = { expiry / NANOSEC, expiry % NANOSEC };
+	uint64_t pflags = zp->z_pflags | ZFS_WORM;
+	sa_bulk_attr_t bulk[2];
+	int count = 0;
+	int error;
+
+	error = zap_update_int_key(zfsvfs->z_os, files, zp->z_id, expiry, tx);
+	if (error != 0)
+		return (error);
+
+	mutex_enter(&zp->z_lock);
+	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_RETAIN(zfsvfs), NULL, retain,
+	    sizeof (retain));
+	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL, &pflags,
+	    sizeof (pflags));
+	error = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
+	if (error == 0)
+		zp->z_pflags = pflags;
+	mutex_exit(&zp->z_lock);
+
+	return (error);
+}
+
+/*
+ * Account for a commit in the master node.  This is done before any of the
+ * files is marked: should that fail, the dataset is protected for longer than
+ * necessary, instead of a file being less protected than it says.
+ */
+static int
+zfs_worm_account(objset_t *os, uint64_t expiry, uint64_t *files, dmu_tx_t *tx)
+{
+	dsl_worm_state_t dws;
+	uint64_t until, seq;
+	int error;
+
+	mutex_enter(&zfs_worm_state_lock);
+	error = dsl_worm_state_get(os, &dws);
+	if (error != 0)
+		goto out;
+
+	if (*files == 0) {
+		*files = zap_create(os, DMU_OTN_ZAP_METADATA, DMU_OT_NONE, 0,
+		    tx);
+		error = zap_add(os, MASTER_NODE_OBJ, ZFS_WORM_FILES,
+		    sizeof (*files), 1, files, tx);
+		if (error != 0)
+			goto out;
+	}
+
+	seq = dws.dws_seq + 1;
+	error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_SEQ, sizeof (seq), 1,
+	    &seq, tx);
+	if (error != 0)
+		goto out;
+
+	until = MAX(dws.dws_until, expiry);
+	error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_UNTIL,
+	    sizeof (until), 1, &until, tx);
+	if (error != 0 || dws.dws_mode != ZFS_WORM_COMPLIANCE)
+		goto out;
+
+	until = MAX(dws.dws_cuntil, expiry);
+	error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_CUNTIL,
+	    sizeof (until), 1, &until, tx);
+out:
+	mutex_exit(&zfs_worm_state_lock);
+	return (error);
+}
+
+/*
+ * The object of WORM_FILES, or zero if there is none yet.
+ */
+static int
+zfs_worm_files_obj(objset_t *os, uint64_t *files)
+{
+	int error;
+
+	error = zap_lookup(os, MASTER_NODE_OBJ, ZFS_WORM_FILES,
+	    sizeof (*files), 1, files);
+	if (error == ENOENT) {
+		*files = 0;
+		error = 0;
+	}
+
+	return (error);
+}
+
+static int
+zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, uint64_t *txg)
+{
+	objset_t *os = ZTOZSB(zwo->zwo_zp[0])->z_os;
+	uint64_t files;
+	dmu_tx_t *tx;
+	int error;
+
+	error = zfs_worm_files_obj(os, &files);
+	if (error != 0)
+		return (error);
+
+	tx = dmu_tx_create(os);
+	dmu_tx_hold_zap(tx, MASTER_NODE_OBJ, B_TRUE, NULL);
+	dmu_tx_hold_zap(tx, files != 0 ? files : DMU_NEW_OBJECT, B_TRUE, NULL);
+	for (uint_t i = 0; i < zwo->zwo_count; i++)
+		dmu_tx_hold_sa(tx, zwo->zwo_zp[i]->z_sa_hdl, B_TRUE);
+	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (error != 0) {
+		dmu_tx_abort(tx);
+		return (error);
+	}
+
+	error = zfs_worm_account(os, expiry, &files, tx);
+
+	/* The file itself comes last, as it is the one that is looked at. */
+	for (uint_t i = zwo->zwo_count; error == 0 && i-- > 0; )
+		error = zfs_worm_mark(zwo->zwo_zp[i], files, expiry, tx);
+
+	*txg = dmu_tx_get_txg(tx);
+	dmu_tx_commit(tx);
+
+	return (error);
+}
+
+/*
+ * The period to use for a commit: the one that was asked for, if it is within
+ * the limits of the dataset, or else the default, made to fit them.
+ */
+static int
+zfs_worm_period(const dsl_worm_state_t *dws, uint64_t *period)
+{
+	uint64_t min = dws->dws_retention_min;
+	uint64_t max = dws->dws_retention_max;
+
+	if (max == 0)
+		max = ZFS_WORM_RETENTION_MAX;
+
+	if (*period == 0) {
+		*period = MAX(MIN(dws->dws_retention, max), min);
+		if (*period == 0)
+			return (SET_ERROR(EINVAL));
+		return (0);
+	}
+	if (*period < min || *period > max)
+		return (SET_ERROR(ERANGE));
+
+	return (0);
+}
+
+/*
+ * Whether the file is of a kind that can be committed.  With more than one
+ * link, removing the others would be a change of the file.
+ */
+static int
+zfs_worm_check_commit(znode_t *zp)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+
+	if (zfs_is_readonly(zfsvfs))
+		return (SET_ERROR(EROFS));
+	if (!zp->z_is_sa || !dsl_dataset_feature_is_active(
+	    dmu_objset_ds(zfsvfs->z_os), SPA_FEATURE_WORM))
+		return (SET_ERROR(ENOTSUP));
+	if (!S_ISREG(zp->z_mode) || (zp->z_pflags & ZFS_XATTR))
+		return (SET_ERROR(EINVAL));
+	if (zp->z_unlinked)
+		return (SET_ERROR(ENOENT));
+	if (ZTONLNK(zp) != 1)
+		return (SET_ERROR(EMLINK));
+
+	return (0);
+}
+
+static int
+zfs_worm_commit_impl(znode_t *zp, uint64_t period, uint64_t *txg)
+{
+	objset_t *os = ZTOZSB(zp)->z_os;
+	dsl_worm_state_t dws;
+	zfs_worm_objs_t zwo;
+	uint64_t expiry;
+	int error;
+
+	if ((error = zfs_verify_zp(zp)) != 0 ||
+	    (error = zfs_worm_check_commit(zp)) != 0 ||
+	    (error = dsl_worm_state_get(os, &dws)) != 0)
+		return (error);
+	if (dws.dws_mode == ZFS_WORM_OFF)
+		return (SET_ERROR(ENOTSUP));
+	if ((error = zfs_worm_period(&dws, &period)) != 0)
+		return (error);
+
+	/*
+	 * This cannot wrap: the clock is at most INT64_MAX, and the period at
+	 * most ZFS_WORM_RETENTION_MAX.
+	 */
+	expiry = dsl_worm_clock(dmu_objset_ds(os)) + period * NANOSEC;
+	if (zfs_worm_frozen(zp) && expiry < zfs_worm_expiry(zp))
+		return (SET_ERROR(EPERM));
+
+	if ((error = zfs_worm_objs_get(zp, &zwo)) != 0)
+		return (error);
+	error = zfs_worm_commit_objs(&zwo, expiry, txg);
+	zfs_worm_objs_rele(&zwo);
+
+	return (error);
+}
+
+/*
+ * Commit a file, or extend the retention of one that already is.  The caller
+ * has checked the permission, written back what was changed through mappings,
+ * and seen to it that no more is changed that way.
+ *
+ * This returns once it is on disk.  It does not go through the ZIL, which also
+ * means that anything that was logged before is on disk by then.
+ */
+int
+zfs_worm_commit(znode_t *zp, uint64_t period)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	objset_t *os = zfsvfs->z_os;
+	uint64_t txg = 0;
+	int error;
+
+	ZFS_TEARDOWN_ENTER_WRITE(zfsvfs, FTAG);
+	if (zfsvfs->z_unmounted)
+		error = SET_ERROR(EIO);
+	else
+		error = zfs_worm_commit_impl(zp, period, &txg);
+	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
+
+	if (error == 0)
+		txg_wait_synced(dmu_objset_pool(os), txg);
+
+	return (error);
+}
+
+int
+zfs_worm_status(znode_t *zp, zfs_worm_args_t *zwa)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	dsl_worm_state_t dws;
+	uint64_t clock, expiry;
+	int error;
+
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	error = dsl_worm_state_get(zfsvfs->z_os, &dws);
+	if (error != 0)
+		goto out;
+
+	clock = dsl_worm_clock(dmu_objset_ds(zfsvfs->z_os));
+	zwa->zwa_mode = dws.dws_mode;
+	zwa->zwa_clock = NSEC2SEC(clock);
+	zwa->zwa_state = 0;
+	zwa->zwa_expiry = 0;
+	zwa->zwa_remaining = 0;
+	if (!zfs_worm_frozen(zp))
+		goto out;
+
+	expiry = zfs_worm_expiry(zp);
+	zwa->zwa_state |= ZFS_WORM_STATE_COMMITTED;
+	zwa->zwa_expiry = expiry == UINT64_MAX ? ZFS_WORM_FOREVER :
+	    NSEC2SEC(expiry);
+	if (expiry > clock) {
+		zwa->zwa_state |= ZFS_WORM_STATE_RETAINED;
+		zwa->zwa_remaining = expiry == UINT64_MAX ? ZFS_WORM_FOREVER :
+		    NSEC2SEC(expiry - clock + NANOSEC - 1);
+	}
+out:
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
+
+/*
+ * Take a file that is about to be freed out of WORM_FILES.  Not doing that
+ * would do no harm, but its object number can be used again.
+ */
+void
+zfs_worm_forget_hold(znode_t *zp, dmu_tx_t *tx)
+{
+	uint64_t files;
+
+	if ((zp->z_pflags & ZFS_WORM) != 0 &&
+	    zfs_worm_files_obj(ZTOZSB(zp)->z_os, &files) == 0 && files != 0)
+		dmu_tx_hold_zap(tx, files, B_FALSE, NULL);
+}
+
+void
+zfs_worm_forget(znode_t *zp, dmu_tx_t *tx)
+{
+	objset_t *os = ZTOZSB(zp)->z_os;
+	uint64_t files;
+
+	if ((zp->z_pflags & ZFS_WORM) != 0 &&
+	    zfs_worm_files_obj(os, &files) == 0 && files != 0)
+		(void) zap_remove_int(os, files, zp->z_id, tx);
 }
 
 int
