@@ -21,6 +21,7 @@ UNIT_TESTS = \
 	%D%/test_btree \
 	%D%/test_fletcher \
 	%D%/test_sha2 \
+	%D%/test_ed25519 \
 	%D%/test_cityhash \
 	%D%/test_nvpair \
 	%D%/test_backtrace \
@@ -114,6 +115,20 @@ nodist_%C%_test_sha2_SOURCES = \
 	%D%/test_sha2.c
 
 %C%_test_sha2_LDADD = \
+	libicp.la \
+	libspl.la \
+	libunit.la
+
+
+%C%_test_ed25519_CFLAGS = $(AM_CFLAGS)
+
+nodist_%C%_test_ed25519_SOURCES = \
+	module/zfs/zfs_impl.c
+
+%C%_test_ed25519_SOURCES = \
+	%D%/test_ed25519.c
+
+%C%_test_ed25519_LDADD = \
 	libicp.la \
 	libspl.la \
 	libunit.la

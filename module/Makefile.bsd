@@ -13,6 +13,7 @@ KMOD=	openzfs
 	${SRCDIR}/lua \
 	${SRCDIR}/nvpair \
 	${SRCDIR}/icp/algs/blake3 \
+	${SRCDIR}/icp/algs/ed25519 \
 	${SRCDIR}/icp/algs/edonr \
 	${SRCDIR}/icp/algs/sha2 \
 	${SRCDIR}/icp/asm-aarch64/blake3 \
@@ -98,6 +99,9 @@ SRCS+=	avl.c
 SRCS+=	blake3.c \
 	blake3_generic.c \
 	blake3_impl.c
+
+#icp/algs/ed25519
+SRCS+=	ed25519_verify.c
 
 .if ${MACHINE_ARCH} == "aarch64"
 #icp/asm-aarch64/blake3

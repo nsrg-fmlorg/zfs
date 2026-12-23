@@ -1,0 +1,9 @@
+ed25519_verify.c is taken from src/monocypher.c of Monocypher 4.0.3
+(https://github.com/LoupVaillant/Monocypher, commit
+ab2b16dd619ad5f6979a4fbe69cfa324a6fcc35f), dual-licensed BSD-2-Clause
+or CC0-1.0.
+
+It holds what crypto_ed25519_check() needs and nothing else.  The code is
+kept in the order and the form it has upstream, comments included, so that a
+later version can be compared with it.  What differs is listed at the top of
+the file.

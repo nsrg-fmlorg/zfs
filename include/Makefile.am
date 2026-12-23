@@ -64,6 +64,7 @@ COMMON_H = \
 	sys/dsl_synctask.h \
 	sys/dsl_userhold.h \
 	sys/edonr.h \
+	sys/ed25519.h \
 	sys/efi_partition.h \
 	sys/frame.h \
 	sys/hkdf.h \

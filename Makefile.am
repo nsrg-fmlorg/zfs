@@ -152,6 +152,7 @@ cstyle:
 		! -path './include/sys/lua/*' \
 		! -path './module/lua/l*.[ch]' \
 		! -path './module/zfs/lz4.c' \
+		! -path './module/icp/algs/ed25519/ed25519_verify.c' \
 		! -path './tests/unit/munit.[ch]' \
 		$(cstyle_line)
 

@@ -251,6 +251,11 @@ my %override_file_license_tags = (
 		tests/zfs-tests/cmd/renameat2.c
 	)],
 
+	# Verification of Ed25519 signatures, from Monocypher.
+	'BSD-2-Clause OR CC0-1.0' => [qw(
+		module/icp/algs/ed25519/ed25519_verify.c
+	)],
+
 	# Legacy inclusions of BSD-2-Clause files in Linux SPL.
 	'BSD-2-Clause' => [qw(
 		include/os/linux/spl/sys/debug.h

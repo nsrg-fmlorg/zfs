@@ -119,6 +119,7 @@ ICP_OBJS := \
 	algs/blake3/blake3.o \
 	algs/blake3/blake3_generic.o \
 	algs/blake3/blake3_impl.o \
+	algs/ed25519/ed25519_verify.o \
 	algs/edonr/edonr.o \
 	algs/modes/ccm.o \
 	algs/modes/gcm.o \
