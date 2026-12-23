@@ -1,0 +1,78 @@
+name: approval
+on:
+  push:
+    branches: [approval-ci]
+concurrency:
+  group: approval-ci
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          .github/workflows/scripts/debian-user-deps.sh \
+            acl attr bc fio ksh libacl1-dev libaio-dev libattr1-dev \
+            libcurl4-openssl-dev libdevmapper-dev libelf-dev libffi-dev \
+            libmount-dev libpam0g-dev libselinux-dev libudev-dev lsscsi \
+            linux-headers-$(uname -r) pamtester parted python3-dev \
+            python3-setuptools python3-packaging quota strace sysstat \
+            xfslibs-dev xxhash mandoc parallel openssh-client nfs-kernel-server shellcheck devscripts python3-flake8 flake8 >/dev/null
+          mkdir -p /home/runner/old && cd /home/runner/old
+          apt-get download zfsutils-linux libzfs4linux libzpool5linux \
+            libnvpair3linux libuutil3linux
+          for f in *.deb; do dpkg -x $f root; done
+          uname -r; df -h / /mnt
+      - name: Build
+        run: |
+          ./autogen.sh >/dev/null 2>&1
+          ./configure --enable-debug --enable-debuginfo >configure.log || { tail -50 config.log; exit 1; }
+          make -k -j$(nproc) >make.log 2>&1 || { grep -n -B2 -A12 'error:\|Error ' make.log | head -300; exit 1; }
+          grep -n -A8 'warning:' make.log | head -60 || true
+      - name: Unit tests
+        run: make unit
+      - name: Load
+        id: load
+        run: |
+          sudo ./scripts/zfs-helpers.sh -i >/dev/null
+          sudo ./scripts/zfs.sh
+          cat /sys/module/zfs/version
+          sudo mkdir -p /mnt/zts && sudo chmod 1777 /mnt/zts /mnt
+      - name: Old commands
+        run: sudo bash .github/approval/old.sh
+      - name: Approval tests
+        if: ${{ !cancelled() && steps.load.outcome == 'success' }}
+        run: sh .github/approval/run.sh approval
+      - name: Regression tests
+        if: ${{ !cancelled() && steps.load.outcome == 'success' }}
+        run: sh .github/approval/run.sh libzfs,zfs_destroy,zpool_destroy
+      - name: Style
+        if: ${{ !cancelled() && steps.load.outcome == 'success' }}
+        run: make -k codecheck mancheck
+      - name: Kernel log
+        if: always()
+        run: sudo dmesg | grep -v audit | tail -150
+
+  commits:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 6
+      - name: Build each commit
+        run: |
+          sudo apt-get update -qq
+          .github/workflows/scripts/debian-user-deps.sh ksh libaio-dev \
+            libattr1-dev libelf-dev libffi-dev libudev-dev python3-dev \
+            linux-headers-$(uname -r) >/dev/null
+          for c in HEAD~4 HEAD~3 HEAD~2; do
+            git clean -qfdx; git checkout -q $(git rev-parse origin/approval-ci~${c#HEAD~})
+            git log --oneline -1
+            (./autogen.sh && ./configure --enable-debug) >conf.log 2>&1 || { tail -40 conf.log; exit 1; }
+            make -j$(nproc) >make.log 2>&1 || { grep -n -A12 'error:\|Error ' make.log | head -80; exit 1; }
+          done
+          echo every commit builds
