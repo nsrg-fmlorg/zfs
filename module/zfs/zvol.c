@@ -1206,6 +1206,8 @@ zvol_setup_zv(zvol_state_t *zv)
 	if (error)
 		return (error);
 
+	dataset_kstats_attach(&zv->zv_kstat, os);
+
 	/* Not by zv_name, which may not follow a rename yet. */
 	dsl_pool_config_enter(dp, FTAG);
 	error = dsl_prop_get_int_ds(dmu_objset_ds(os), "readonly", &ro);

@@ -1300,6 +1300,7 @@ zfs_remove_(vnode_t *dvp, vnode_t *vp, const char *name, cred_t *cr)
 	/* XXX check changes to linux vnops */
 	txtype = TX_REMOVE;
 	zfs_log_remove(zilog, tx, txtype, dzp, name, obj, unlinked);
+	dataset_kstats_update_removes_kstat(&zfsvfs->z_kstat);
 
 	dmu_tx_commit(tx);
 out:
@@ -3639,6 +3640,11 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 			if (error == 0) {
 				zfs_log_rename(zilog, tx, TX_RENAME, sdzp,
 				    snm, tdzp, tnm, szp);
+				if ((*svpp)->v_type == VREG)
+					dataset_kstats_update_rename_kstats(
+					    &zfsvfs->z_kstat, snm, tnm,
+					    tzp != NULL, szp->z_sa_hdl,
+					    szp->z_size);
 			} else {
 				/*
 				 * At this point, we have successfully created

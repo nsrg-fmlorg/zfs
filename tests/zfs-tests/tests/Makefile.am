@@ -129,6 +129,7 @@ ZTS_DATA_FILES = \
 	functional/acl/acl_common.kshlib \
 	functional/alloc_class/alloc_class.cfg \
 	functional/alloc_class/alloc_class.kshlib \
+	functional/anomaly/anomaly.kshlib \
 	functional/anyraid/anyraid_common.kshlib \
 	functional/anyraid/default.cfg \
 	functional/atime/atime.cfg \
@@ -563,6 +564,9 @@ ZTS_SCRIPT_FILES = \
 	functional/alloc_class/alloc_class_020_pos.ksh \
 	functional/alloc_class/cleanup.ksh \
 	functional/alloc_class/setup.ksh \
+	functional/anomaly/anomaly_kstats.ksh \
+	functional/anomaly/cleanup.ksh \
+	functional/anomaly/setup.ksh \
 	functional/anyraid/anyraid_checkpoint.ksh \
 	functional/anyraid/anyraid_clean_mirror_001_pos.ksh \
 	functional/anyraid/anyraid_clean_mirror_002_pos.ksh \

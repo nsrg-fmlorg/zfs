@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 Showta Ishizaki. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+export ANOMALY_FS=$TESTPOOL/anomaly
+export ANOMALY_DIR=$TEST_BASE_DIR/anomalyd
+
+#
+# Make files of text, which compresses: make_text <directory> <count> <KiB>
+#
+function make_text
+{
+	typeset dir=$1
+	typeset -i count=$2 kb=$3 i
+
+	mkdir -p $dir
+	for ((i = 0; i < count; i++)); do
+		seq $((i * 1000)) 999999 | head -c $((kb * 1024)) \
+		    >$dir/doc$i.txt
+	done
+}
+
+#
+# Stand in for encryption: replace files by random data of the same size.
+#
+function scramble_inplace # files
+{
+	typeset f
+
+	for f in "$@"; do
+		dd if=/dev/urandom of=$f bs=$(stat_size $f) count=1 \
+		    iflag=fullblock conv=notrunc status=none || return 1
+	done
+}
+
+function scramble_copy # files
+{
+	typeset f
+
+	for f in "$@"; do
+		head -c $(stat_size $f) /dev/urandom >$f.locked || return 1
+		rm $f || return 1
+	done
+}
+
+function anomalyd_start # options
+{
+	mkdir -p $ANOMALY_DIR
+	[[ -x $ANOMALY_DIR/notify ]] || {
+		printf '#!/bin/sh\necho "$1|$2|$3|$4" >>%s\n' \
+		    $ANOMALY_DIR/notified >$ANOMALY_DIR/notify
+		chmod 755 $ANOMALY_DIR/notify
+	}
+	zfs_anomalyd -F -v -i 1 -s $ANOMALY_DIR/state \
+	    -n $ANOMALY_DIR/notify "$@" >>$ANOMALY_DIR/log 2>&1 &
+	echo $! >$ANOMALY_DIR/pid
+	sleep 3
+	kill -0 $(<$ANOMALY_DIR/pid)
+}
+
+function anomalyd_stop
+{
+	[[ -f $ANOMALY_DIR/pid ]] || return 0
+	typeset pid=$(<$ANOMALY_DIR/pid)
+
+	rm $ANOMALY_DIR/pid
+	kill $pid
+	wait $pid
+}
+
+function anomalyd_cleanup
+{
+	[[ -f $ANOMALY_DIR/log ]] && tail -5 $ANOMALY_DIR/log
+	anomalyd_stop
+	typeset snap
+	for snap in $(zfs list -H -o name -t snapshot -r $ANOMALY_FS \
+	    2>/dev/null); do
+		zfs release org.openzfs:anomaly $snap 2>/dev/null
+	done
+	datasetexists $ANOMALY_FS && destroy_dataset $ANOMALY_FS -r
+	rm -rf $ANOMALY_DIR
+}
+
+function notified # pattern
+{
+	grep -qE "$1" $ANOMALY_DIR/notified 2>/dev/null
+}
+
+function wait_notified # pattern
+{
+	typeset -i i
+
+	for ((i = 0; i < 30; i++)); do
+		notified "$1" && return 0
+		sleep 1
+	done
+	return 1
+}
+
+# Count the snapshots taken by the daemon: count_snaps <suspect|alarm>
+function count_snaps
+{
+	zfs list -H -o name -t snapshot -d 1 $ANOMALY_FS |
+	    grep -cE "@anomaly-$1-"
+}

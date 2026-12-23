@@ -196,6 +196,12 @@ struct objset {
 	void *os_user_ptr;
 	sa_os_t *os_sa;
 
+	/*
+	 * Counts the blocks written and freed, if this is in use by a file
+	 * system or volume.  Set once and kept until the objset is evicted.
+	 */
+	struct dataset_block_stats *os_block_stats;
+
 	/* kernel thread to upgrade this dataset */
 	kmutex_t os_upgrade_lock;
 	taskqid_t os_upgrade_id;

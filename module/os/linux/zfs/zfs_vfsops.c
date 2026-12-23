@@ -816,6 +816,7 @@ zfsvfs_setup(zfsvfs_t *zfsvfs, boolean_t mounting)
 			readonly_changed_cb(zfsvfs, B_TRUE);
 	} else {
 		ASSERT3P(zfsvfs->z_kstat.dk_kstats, !=, NULL);
+		dataset_kstats_attach(&zfsvfs->z_kstat, zfsvfs->z_os);
 		zfsvfs->z_log = zil_open(zfsvfs->z_os, zfs_get_data,
 		    &zfsvfs->z_kstat.dk_zil_sums);
 	}

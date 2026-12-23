@@ -1219,6 +1219,7 @@ top:
 	if (flags & FIGNORECASE)
 		txtype |= TX_CI;
 	zfs_log_remove(zilog, tx, txtype, dzp, name, obj, unlinked);
+	dataset_kstats_update_removes_kstat(&zfsvfs->z_kstat);
 
 	dmu_tx_commit(tx);
 out:
@@ -3339,6 +3340,10 @@ top:
 		ASSERT0(rflags & ~RENAME_NOREPLACE);
 		zfs_log_rename(zilog, tx, (flags & FIGNORECASE ? TX_CI : 0),
 		    sdzp, sdl->dl_name, tdzp, tdl->dl_name, szp);
+		if (S_ISREG(ZTOI(szp)->i_mode))
+			dataset_kstats_update_rename_kstats(&zfsvfs->z_kstat,
+			    sdl->dl_name, tdl->dl_name, tzp != NULL,
+			    szp->z_sa_hdl, szp->z_size);
 		break;
 	}
 

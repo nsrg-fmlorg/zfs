@@ -31,6 +31,7 @@
 
 #include <sys/cred.h>
 #include <sys/zfs_context.h>
+#include <sys/dataset_kstats.h>
 #include <sys/dmu_objset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_dataset.h>
@@ -1143,6 +1144,9 @@ dmu_objset_evict_done(objset_t *os)
 	 */
 	rw_enter(&os_lock, RW_READER);
 	rw_exit(&os_lock);
+
+	if (os->os_block_stats != NULL)
+		dataset_block_stats_rele(os->os_block_stats, os);
 
 	kmem_free(os->os_obj_next_percpu,
 	    os->os_obj_next_percpu_len * sizeof (os->os_obj_next_percpu[0]));

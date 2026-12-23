@@ -25,6 +25,7 @@
 #include <sys/dmu.h>
 #include <sys/dmu_send.h>
 #include <sys/dmu_impl.h>
+#include <sys/dataset_kstats.h>
 #include <sys/dbuf.h>
 #include <sys/dmu_objset.h>
 #include <sys/dsl_dataset.h>
@@ -5294,6 +5295,10 @@ dbuf_write_done(zio_t *zio, arc_buf_t *buf, void *vdb)
 		if (db->db_level == 0 && db->db_blkid != DMU_BONUS_BLKID &&
 		    db->db_data_pending->dt.dl.dr_brtwrite)
 			brt_clone_born(os->os_spa, bp);
+		else if (db->db_level == 0)
+			dataset_block_stats_born(os, bp, bp_orig,
+			    (zio->io_flags & ZIO_FLAG_RAW_ENCRYPT) ? NULL :
+			    zio->io_abd);
 	}
 
 	mutex_enter(&db->db_mtx);

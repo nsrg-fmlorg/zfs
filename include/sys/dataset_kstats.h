@@ -21,6 +21,7 @@
 #include <sys/wmsum.h>
 #include <sys/dmu.h>
 #include <sys/kstat.h>
+#include <sys/sa.h>
 #include <sys/zil.h>
 
 typedef struct dataset_sum_stats_t {
@@ -30,7 +31,32 @@ typedef struct dataset_sum_stats_t {
 	wmsum_t dss_nread;
 	wmsum_t dss_nunlinks;
 	wmsum_t dss_nunlinked;
+	wmsum_t dss_renames;
+	wmsum_t dss_renames_ext;
+	wmsum_t dss_renames_ext_bytes;
+	wmsum_t dss_removes;
 } dataset_sum_stats_t;
+
+/*
+ * What the blocks written to and freed from a dataset look like.  Only level 0
+ * blocks of file contents and volumes are counted, in logical bytes, when they
+ * sync.  This belongs to the kstats, but blocks can sync after the file system
+ * is gone, so the objset holds a reference as well.
+ */
+typedef struct dataset_block_stats {
+	zfs_refcount_t dbs_refcount;
+	/* written, and the part of it that looks like random data */
+	wmsum_t dbs_written;
+	wmsum_t dbs_random;
+	/* written over an existing block, and random data so written */
+	wmsum_t dbs_overwritten;
+	wmsum_t dbs_ow_random;
+	/* random data written over a block that did compress */
+	wmsum_t dbs_ow_random_comp;
+	/* freed without being overwritten, and the part that did compress */
+	wmsum_t dbs_freed;
+	wmsum_t dbs_freed_comp;
+} dataset_block_stats_t;
 
 typedef struct dataset_kstat_values {
 	kstat_named_t dkv_ds_name;
@@ -48,6 +74,22 @@ typedef struct dataset_kstat_values {
 	 * entry is removed from the unlinked set
 	 */
 	kstat_named_t dkv_nunlinked;
+	kstat_named_t dkv_blk_written;
+	kstat_named_t dkv_blk_random;
+	kstat_named_t dkv_blk_overwritten;
+	kstat_named_t dkv_blk_ow_random;
+	kstat_named_t dkv_blk_ow_random_comp;
+	kstat_named_t dkv_blk_freed;
+	kstat_named_t dkv_blk_freed_comp;
+	/*
+	 * Regular files renamed, and those that got another extension and do
+	 * not look compressible, and the size of those; see
+	 * dataset_kstats_update_rename_kstats().
+	 */
+	kstat_named_t dkv_renames;
+	kstat_named_t dkv_renames_ext;
+	kstat_named_t dkv_renames_ext_bytes;
+	kstat_named_t dkv_removes;
 	/*
 	 * Per dataset zil kstats
 	 */
@@ -57,11 +99,13 @@ typedef struct dataset_kstat_values {
 typedef struct dataset_kstats {
 	dataset_sum_stats_t dk_sums;
 	zil_sums_t dk_zil_sums;
+	dataset_block_stats_t *dk_block_stats;
 	kstat_t *dk_kstats;
 } dataset_kstats_t;
 
 int dataset_kstats_create(dataset_kstats_t *, objset_t *);
 void dataset_kstats_destroy(dataset_kstats_t *);
+void dataset_kstats_attach(dataset_kstats_t *, objset_t *);
 void dataset_kstats_rename(dataset_kstats_t *dk, const char *);
 
 void dataset_kstats_update_write_kstats(dataset_kstats_t *, int64_t);
@@ -69,5 +113,14 @@ void dataset_kstats_update_read_kstats(dataset_kstats_t *, int64_t);
 
 void dataset_kstats_update_nunlinks_kstat(dataset_kstats_t *, int64_t);
 void dataset_kstats_update_nunlinked_kstat(dataset_kstats_t *, int64_t);
+
+void dataset_kstats_update_rename_kstats(dataset_kstats_t *, const char *,
+    const char *, boolean_t, sa_handle_t *, uint64_t);
+void dataset_kstats_update_removes_kstat(dataset_kstats_t *);
+
+void dataset_block_stats_rele(dataset_block_stats_t *, const void *);
+void dataset_block_stats_born(objset_t *, const blkptr_t *, const blkptr_t *,
+    abd_t *);
+void dataset_block_stats_freed(objset_t *, const blkptr_t *);
 
 #endif /* _SYS_DATASET_KSTATS_H */
