@@ -140,6 +140,7 @@ typedef enum drr_headertype {
 #define	DMU_BACKUP_FEATURE_LONGNAME		(1 << 28)
 #define	DMU_BACKUP_FEATURE_LARGE_MICROZAP	(1 << 29)
 #define	DMU_BACKUP_FEATURE_TINYZAP		(1 << 30)
+#define	DMU_BACKUP_FEATURE_WORM			(1ULL << 32)
 
 /*
  * Mask of all supported backup features
@@ -152,7 +153,8 @@ typedef enum drr_headertype {
     DMU_BACKUP_FEATURE_REDACTED | DMU_BACKUP_FEATURE_SWITCH_TO_LARGE_BLOCKS | \
     DMU_BACKUP_FEATURE_ZSTD | DMU_BACKUP_FEATURE_LONGNAME | \
     DMU_BACKUP_FEATURE_LARGE_MICROZAP | \
-    DMU_BACKUP_FEATURE_TINYZAP)
+    DMU_BACKUP_FEATURE_TINYZAP | \
+    DMU_BACKUP_FEATURE_WORM)
 
 /* Are all features in the given flag word currently supported? */
 #define	DMU_STREAM_SUPPORTED(x)	(!((x) & ~DMU_BACKUP_FEATURE_MASK))

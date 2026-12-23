@@ -39,6 +39,7 @@
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
+#include <sys/dsl_worm.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_synctask.h>
 #include <sys/zfs_ioctl.h>
@@ -162,6 +163,9 @@ struct receive_writer_arg {
 	uint64_t defer_first_bytes_read;
 	uint64_t defer_max_free_txg;
 	boolean_t defer_replaying;
+
+	/* What must not be changed by an incremental receive. */
+	dsl_worm_recv_t worm;
 };
 
 static int receive_process_record(struct receive_writer_arg *rwa,
@@ -565,6 +569,11 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 		if (!drba->drba_cookie->drc_force)
 			return (SET_ERROR(EEXIST));
 
+		/* This is checked again at the end. */
+		error = dsl_worm_replace_check(ds);
+		if (error != 0)
+			return (error);
+
 		/*
 		 * We don't support using zfs recv -F to blow away
 		 * encrypted filesystems. This would require the
@@ -665,6 +674,13 @@ recv_begin_check_feature_flags_impl(uint64_t featureflags, spa_t *spa)
 	 */
 	if ((featureflags & DMU_BACKUP_FEATURE_TINYZAP) &&
 	    !spa_feature_is_enabled(spa, SPA_FEATURE_TINYZAP))
+		return (SET_ERROR(ENOTSUP));
+
+	/*
+	 * Without WORM, there would be nothing to protect the files.
+	 */
+	if ((featureflags & DMU_BACKUP_FEATURE_WORM) &&
+	    !spa_feature_is_enabled(spa, SPA_FEATURE_WORM))
 		return (SET_ERROR(ENOTSUP));
 
 	return (0);
@@ -1078,6 +1094,17 @@ dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 		newds->ds_feature[SPA_FEATURE_LONGNAME] = (void *)B_TRUE;
 	}
 
+	/*
+	 * Activate worm feature if received.  The clock of the dataset is set
+	 * at the end.
+	 */
+	if (featureflags & DMU_BACKUP_FEATURE_WORM &&
+	    !dsl_dataset_feature_is_active(newds, SPA_FEATURE_WORM)) {
+		dsl_dataset_activate_feature(newds->ds_object,
+		    SPA_FEATURE_WORM, (void *)B_TRUE, tx);
+		newds->ds_feature[SPA_FEATURE_WORM] = (void *)B_TRUE;
+	}
+
 	if (featureflags & DMU_BACKUP_FEATURE_LARGE_MICROZAP &&
 	    !dsl_dataset_feature_is_active(newds, SPA_FEATURE_LARGE_MICROZAP)) {
 		/*
@@ -1436,6 +1463,11 @@ dmu_recv_begin(const char *tofs, const char *tosnap,
 		}
 	}
 
+	if (drc->drc_featureflags & DMU_BACKUP_FEATURE_WORM) {
+		err = dsl_worm_recv_info(drc->drc_begin_nvl,
+		    &drc->drc_worm_clock);
+	}
+
 	if (drc->drc_drrb->drr_flags & DRR_FLAG_SPILL_BLOCK)
 		drc->drc_spill = B_TRUE;
 
@@ -1443,7 +1475,9 @@ dmu_recv_begin(const char *tofs, const char *tosnap,
 	drba.drba_cookie = drc;
 	drba.drba_cred = drc->drc_cred;
 
-	if (drc->drc_featureflags & DMU_BACKUP_FEATURE_RESUMING) {
+	if (err != 0) {
+		/* the stream is not usable, clean up below */
+	} else if (drc->drc_featureflags & DMU_BACKUP_FEATURE_RESUMING) {
 		err = dsl_sync_task(tofs,
 		    dmu_recv_resume_begin_check, dmu_recv_resume_begin_sync,
 		    &drba, 5, ZFS_SPACE_CHECK_NORMAL);
@@ -2864,6 +2898,9 @@ receive_defer_free_object(struct receive_writer_arg *rwa, uint64_t object)
 	dmu_tx_t *tx;
 	int err;
 
+	if (dsl_worm_recv_retained(&rwa->worm, object))
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
 	err = dmu_free_long_range(os, object, 0, DMU_OBJECT_END);
 	if (err != 0)
 		return (err);
@@ -3507,6 +3544,17 @@ skip:
 			do_free_range = B_TRUE;
 	}
 
+	/*
+	 * The record is resent when the retention was extended, but neither
+	 * the contents nor the kind of object can be a different one.
+	 */
+	if ((do_free_range || drro->drr_type != doi->doi_type ||
+	    drro->drr_bonustype != doi->doi_bonus_type ||
+	    (rwa->raw && drro->drr_maxblkid + 1 <
+	    doi->doi_max_offset / doi->doi_data_block_size)) &&
+	    dsl_worm_recv_retained(&rwa->worm, drro->drr_object))
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
 	if (do_free_range) {
 		err = dmu_free_long_range(rwa->os, drro->drr_object,
 		    0, DMU_OBJECT_END);
@@ -3552,6 +3600,8 @@ skip:
 		uint8_t old_slots = doi->doi_dnodesize >> DNODE_SHIFT;
 
 		err = receive_defer_free_object(rwa, drro->drr_object);
+		if (err == ZFS_ERR_WORM_RETAINED)
+			return (err);
 		if (err != 0)
 			return (SET_ERROR(EINVAL));
 
@@ -4229,6 +4279,9 @@ receive_process_write_record(struct receive_writer_arg *rwa,
 		return (SET_ERROR(EINVAL));
 	}
 
+	if (dsl_worm_recv_retained(&rwa->worm, drrw->drr_object))
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
 	struct receive_record_arg *first_rrd = list_head(&rwa->write_batch);
 	struct drr_write *first_drrw = NULL;
 	if (first_rrd != NULL)
@@ -4270,6 +4323,9 @@ receive_write_embedded(struct receive_writer_arg *rwa,
 	    rwa->raw, rwa->featureflags, NULL, 0);
 	if (err != 0)
 		return (err);
+
+	if (dsl_worm_recv_retained(&rwa->worm, drrwe->drr_object))
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 
 	if (drrwe->drr_object > rwa->max_object)
 		rwa->max_object = drrwe->drr_object;
@@ -4460,14 +4516,21 @@ receive_spill(struct receive_writer_arg *rwa, struct drr_spill *drrs,
 noinline static int
 receive_free(struct receive_writer_arg *rwa, struct drr_free *drrf)
 {
+	dmu_object_info_t doi;
+
 	/* Re-validate; stream errors are reported only by the reader. */
 	int err = recv_check_drr_free(drrf, NULL, 0);
 
 	if (err != 0)
 		return (err);
 
-	if (dmu_object_info(rwa->os, drrf->drr_object, NULL) != 0)
+	if (dmu_object_info(rwa->os, drrf->drr_object, &doi) != 0)
 		return (SET_ERROR(EINVAL));
+
+	/* What is past the end is always freed along with the object. */
+	if (drrf->drr_offset < doi.doi_max_offset &&
+	    dsl_worm_recv_retained(&rwa->worm, drrf->drr_object))
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 
 	if (drrf->drr_object > rwa->max_object)
 		rwa->max_object = drrf->drr_object;
@@ -5416,6 +5479,7 @@ int
 dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 {
 	int err = 0;
+	dsl_worm_recv_t worm = { 0 };
 	struct receive_writer_arg *rwa = kmem_zalloc(sizeof (*rwa), KM_SLEEP);
 
 	if (dsl_dataset_has_resume_receive_state(drc->drc_ds)) {
@@ -5495,7 +5559,11 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	 */
 	dsl_pool_config_enter(drc->drc_ds->ds_dir->dd_pool, FTAG);
 	drc->drc_max_blksz = dsl_dataset_max_blksz(drc->drc_ds);
+	if (!drc->drc_newfs && !drc->drc_heal && drc->drc_fromsnapobj != 0)
+		err = dsl_worm_recv_open(drc->drc_ds, &worm);
 	dsl_pool_config_exit(drc->drc_ds->ds_dir->dd_pool, FTAG);
+	if (err != 0)
+		goto out;
 
 	if (drc->drc_featureflags & DMU_BACKUP_FEATURE_RESUMING) {
 		err = resume_check(drc, drc->drc_begin_nvl,
@@ -5536,6 +5604,7 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	rwa->spill = drc->drc_spill;
 	rwa->featureflags = drc->drc_featureflags;
 	rwa->full = (drc->drc_drr_begin->drr_u.drr_begin.drr_fromguid == 0);
+	rwa->worm = worm;
 	if (drc->drc_heal) {
 		rwa->heal_pio = zio_root(drc->drc_os->os_spa, NULL, NULL,
 		    ZIO_FLAG_GODFATHER);
@@ -5638,6 +5707,8 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	avl_destroy(&rwa->defer_ranges);
 	if (err == 0)
 		err = rwa->err;
+	if (err == 0)
+		err = dsl_worm_recv_verify(&worm, drc->drc_os);
 	if (err == 0 && drc->drc_raw && !drc->drc_heal)
 		err = receive_reset_accounting(rwa->os);
 
@@ -5727,6 +5798,13 @@ dmu_recv_end_check(void *arg, dmu_tx_t *tx)
 				return (error);
 			}
 		}
+
+		error = dsl_worm_recv_end_check(origin_head, drc->drc_ds);
+		if (error != 0) {
+			dsl_dataset_rele(origin_head, FTAG);
+			return (error);
+		}
+
 		if (drc->drc_keynvl != NULL) {
 			error = dsl_crypto_recv_raw_key_check(drc->drc_ds,
 			    drc->drc_keynvl, tx);
@@ -5809,6 +5887,11 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 		VERIFY3P(drc->drc_ds->ds_prev, ==,
 		    origin_head->ds_prev);
 
+		if (drc->drc_featureflags & DMU_BACKUP_FEATURE_WORM) {
+			dsl_worm_recv_end_sync(origin_head, drc->drc_ds,
+			    drc->drc_worm_clock, tx);
+		}
+
 		dsl_dataset_clone_swap_sync_impl(drc->drc_ds,
 		    origin_head, tx);
 		/*
@@ -5841,6 +5924,9 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 			VERIFY3P(origin_head->ds_owner, ==, drc->drc_owner);
 	} else {
 		dsl_dataset_t *ds = drc->drc_ds;
+
+		if (drc->drc_featureflags & DMU_BACKUP_FEATURE_WORM)
+			dsl_worm_recv_end_sync(ds, ds, drc->drc_worm_clock, tx);
 
 		dsl_dataset_snapshot_sync_impl(ds, drc->drc_tosnap,
 		    drc->drc_drrb->drr_creation_time, tx);

@@ -89,6 +89,31 @@ int dsl_worm_rollback_check(struct dsl_dataset *ds);
 void dsl_worm_compliance_until(struct dsl_dataset *ds, uint64_t expiry,
     struct dmu_tx *tx);
 int dsl_worm_checkpoint_rewind_check(struct spa *spa);
+int dsl_worm_files_obj(objset_t *os, uint64_t *files);
+
+/*
+ * The files of the snapshot that an incremental stream is received on top of.
+ * It is all zeroes when there is nothing to protect.
+ */
+typedef struct dsl_worm_recv {
+	objset_t	*dwr_os;
+	uint64_t	dwr_files;	/* its WORM_FILES */
+	uint64_t	dwr_clock;
+	uint64_t	dwr_last_obj;	/* the last answer, or zero */
+	boolean_t	dwr_last_retained;
+} dsl_worm_recv_t;
+
+int dsl_worm_send_info(struct dsl_dataset *ds, uint64_t *clock,
+    uint64_t *required);
+int dsl_worm_recv_info(nvlist_t *nvl, uint64_t *clock);
+int dsl_worm_replace_check(struct dsl_dataset *ds);
+int dsl_worm_recv_open(struct dsl_dataset *ds, dsl_worm_recv_t *dwr);
+boolean_t dsl_worm_recv_retained(dsl_worm_recv_t *dwr, uint64_t object);
+int dsl_worm_recv_verify(const dsl_worm_recv_t *dwr, objset_t *os);
+int dsl_worm_recv_end_check(struct dsl_dataset *head,
+    struct dsl_dataset *newds);
+void dsl_worm_recv_end_sync(struct dsl_dataset *ds, struct dsl_dataset *newds,
+    uint64_t clock, struct dmu_tx *tx);
 
 #ifdef	__cplusplus
 }

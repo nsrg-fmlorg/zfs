@@ -342,24 +342,6 @@ out:
 	return (error);
 }
 
-/*
- * The object of WORM_FILES, or zero if there is none yet.
- */
-static int
-zfs_worm_files_obj(objset_t *os, uint64_t *files)
-{
-	int error;
-
-	error = zap_lookup(os, MASTER_NODE_OBJ, ZFS_WORM_FILES,
-	    sizeof (*files), 1, files);
-	if (error == ENOENT) {
-		*files = 0;
-		error = 0;
-	}
-
-	return (error);
-}
-
 static int
 zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, uint64_t *txg)
 {
@@ -368,7 +350,7 @@ zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, uint64_t *txg)
 	dmu_tx_t *tx;
 	int error;
 
-	error = zfs_worm_files_obj(os, &files);
+	error = dsl_worm_files_obj(os, &files);
 	if (error != 0)
 		return (error);
 
@@ -574,7 +556,7 @@ zfs_worm_forget_hold(znode_t *zp, dmu_tx_t *tx)
 	uint64_t files;
 
 	if ((zp->z_pflags & ZFS_WORM) != 0 &&
-	    zfs_worm_files_obj(ZTOZSB(zp)->z_os, &files) == 0 && files != 0)
+	    dsl_worm_files_obj(ZTOZSB(zp)->z_os, &files) == 0 && files != 0)
 		dmu_tx_hold_zap(tx, files, B_FALSE, NULL);
 }
 
@@ -585,7 +567,7 @@ zfs_worm_forget(znode_t *zp, dmu_tx_t *tx)
 	uint64_t files;
 
 	if ((zp->z_pflags & ZFS_WORM) != 0 &&
-	    zfs_worm_files_obj(os, &files) == 0 && files != 0)
+	    dsl_worm_files_obj(os, &files) == 0 && files != 0)
 		(void) zap_remove_int(os, files, zp->z_id, tx);
 }
 

@@ -30,6 +30,8 @@
 #define	BEGINNV_REDACT_FROM_SNAPS	"redact_from_snaps"
 #define	BEGINNV_RESUME_OBJECT		"resume_object"
 #define	BEGINNV_RESUME_OFFSET		"resume_offset"
+#define	BEGINNV_WORM_CLOCK		"worm_clock"
+#define	BEGINNV_WORM_REQUIRED		"worm_required"
 
 struct vnode;
 struct dsl_dataset;

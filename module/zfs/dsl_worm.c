@@ -16,6 +16,7 @@
 
 #include <sys/dmu.h>
 #include <sys/dmu_objset.h>
+#include <sys/dmu_send.h>
 #include <sys/dmu_tx.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
@@ -517,6 +518,252 @@ dsl_worm_checkpoint_rewind_check(spa_t *spa)
 		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
 
 	return (0);
+}
+
+/*
+ * The object of WORM_FILES, or zero if there is none yet.  Check what it is,
+ * as it may come from a stream.
+ */
+int
+dsl_worm_files_obj(objset_t *os, uint64_t *files)
+{
+	dmu_object_info_t doi;
+	int error;
+
+	error = dsl_worm_state_lookup(os, ZFS_WORM_FILES, files);
+	if (error != 0 || *files == 0)
+		return (error);
+
+	error = dmu_object_info(os, *files, &doi);
+	if (error == 0 && doi.doi_type != DMU_OTN_ZAP_METADATA)
+		error = SET_ERROR(EINVAL);
+
+	return (error);
+}
+
+/*
+ * Sending and receiving
+ * ---------------------
+ *
+ * The files in a stream say when they expire on the clock of the sender.  That
+ * is not changed, or incremental streams would not match any more.  What the
+ * receiver does is to have the clock of its dataset show no more than the
+ * clock of the sender did when the stream was made.  From there it advances
+ * with the clock of the receiving pool, so whatever time is left stays left,
+ * over any number of pools.
+ *
+ * An incremental stream must not change or remove the files that are retained
+ * on the receiving side, no matter whether the sender thinks that they have
+ * expired.  Which ones these are is told by the snapshot the stream is based
+ * on, not by the stream.  When it is raw the files themselves cannot be looked
+ * at, but WORM_FILES can.
+ *
+ * Attributes like the owner, which are in the same record as the expiry, are
+ * not compared.
+ */
+int
+dsl_worm_send_info(dsl_dataset_t *ds, uint64_t *clock, uint64_t *required)
+{
+	dsl_worm_state_t dws;
+	int error;
+
+	error = dsl_worm_ds_state_get(ds, &dws);
+	if (error != 0)
+		return (error);
+
+	*clock = dsl_worm_clock(ds);
+	*required = dws.dws_required;
+
+	return (0);
+}
+
+/*
+ * Check what the stream says about itself.
+ */
+int
+dsl_worm_recv_info(nvlist_t *nvl, uint64_t *clock)
+{
+	uint64_t required;
+
+	if (nvl == NULL ||
+	    nvlist_lookup_uint64(nvl, BEGINNV_WORM_CLOCK, clock) != 0 ||
+	    nvlist_lookup_uint64(nvl, BEGINNV_WORM_REQUIRED, &required) != 0 ||
+	    *clock > INT64_MAX)
+		return (SET_ERROR(EINVAL));
+	if ((required & ~DSL_WORM_REQUIRED_KNOWN) != 0)
+		return (SET_ERROR(ENOTSUP));
+
+	return (0);
+}
+
+/*
+ * Check whether a filesystem can be replaced by something unrelated.
+ */
+int
+dsl_worm_replace_check(dsl_dataset_t *ds)
+{
+	dsl_worm_state_t dws;
+	int error;
+
+	error = dsl_worm_ds_state_get(ds, &dws);
+	if (error == 0 && (dws.dws_mode == ZFS_WORM_COMPLIANCE ||
+	    dsl_worm_state_retained(ds, &dws)))
+		error = SET_ERROR(ZFS_ERR_WORM_RETAINED);
+
+	return (error);
+}
+
+/*
+ * Prepare for receiving into ds, a new clone of what is to be protected.  Its
+ * origin is held along with it.
+ */
+int
+dsl_worm_recv_open(dsl_dataset_t *ds, dsl_worm_recv_t *dwr)
+{
+	dsl_dataset_t *base = ds->ds_prev;
+	dsl_worm_state_t dws;
+	int error;
+
+	if (!dsl_dataset_feature_is_active(base, SPA_FEATURE_WORM))
+		return (0);
+
+	if ((error = dsl_worm_ds_state_get(base, &dws)) != 0 ||
+	    (error = dmu_objset_from_ds(base, &dwr->dwr_os)) != 0)
+		return (error);
+	if (dsl_worm_state_unknown(&dws))
+		return (SET_ERROR(ENOTSUP));
+
+	/* This does not advance, which can only refuse more than needed. */
+	dwr->dwr_clock = dsl_worm_clock(base);
+
+	return (dsl_worm_files_obj(dwr->dwr_os, &dwr->dwr_files));
+}
+
+boolean_t
+dsl_worm_recv_retained(dsl_worm_recv_t *dwr, uint64_t object)
+{
+	uint64_t expiry;
+	int error;
+
+	if (dwr->dwr_files == 0)
+		return (B_FALSE);
+
+	if (object == 0 || object != dwr->dwr_last_obj) {
+		error = zap_lookup_int_key(dwr->dwr_os, dwr->dwr_files, object,
+		    &expiry);
+		dwr->dwr_last_obj = object;
+		dwr->dwr_last_retained = error != ENOENT &&
+		    (error != 0 || expiry > dwr->dwr_clock);
+	}
+
+	return (dwr->dwr_last_retained);
+}
+
+/*
+ * Check that everything that was retained still is, and for no less time.
+ */
+int
+dsl_worm_recv_verify(const dsl_worm_recv_t *dwr, objset_t *os)
+{
+	zap_cursor_t zc;
+	zap_attribute_t *za;
+	uint64_t files, expiry;
+	int error;
+
+	if (dwr->dwr_files == 0 && !dsl_dataset_feature_is_active(
+	    dmu_objset_ds(os), SPA_FEATURE_WORM))
+		return (0);
+
+	/*
+	 * What was written by dmu_lightweight_write_by_dnode() cannot be read
+	 * before it is synced.  Until then it looks as if the stream had
+	 * changed nothing.
+	 */
+	txg_wait_synced(dmu_objset_pool(os), 0);
+	if (dwr->dwr_files == 0)
+		return (0);
+
+	error = dsl_worm_files_obj(os, &files);
+	if (error != 0)
+		return (error);
+	if (files == 0)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
+	za = zap_attribute_alloc();
+	for (zap_cursor_init(&zc, dwr->dwr_os, dwr->dwr_files);
+	    (error = zap_cursor_retrieve(&zc, za)) == 0;
+	    zap_cursor_advance(&zc)) {
+		if (za->za_first_integer <= dwr->dwr_clock)
+			continue;
+		error = zap_lookup(os, files, za->za_name, sizeof (expiry), 1,
+		    &expiry);
+		if (error == ENOENT ||
+		    (error == 0 && expiry < za->za_first_integer))
+			error = SET_ERROR(ZFS_ERR_WORM_RETAINED);
+		if (error != 0)
+			break;
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
+
+	return (error == ENOENT ? 0 : error);
+}
+
+/*
+ * Check whether what was received can take the place of the head.
+ */
+int
+dsl_worm_recv_end_check(dsl_dataset_t *head, dsl_dataset_t *newds)
+{
+	dsl_worm_state_t dws, bdws, ndws;
+	int error;
+
+	if (!dsl_dataset_feature_is_active(head, SPA_FEATURE_WORM))
+		return (0);
+	if (newds->ds_prev == NULL)
+		return (dsl_worm_replace_check(head));
+
+	if ((error = dsl_worm_ds_state_get(head, &dws)) != 0 ||
+	    (error = dsl_worm_ds_state_get(newds->ds_prev, &bdws)) != 0 ||
+	    (error = dsl_worm_ds_state_get(newds, &ndws)) != 0)
+		return (error);
+
+	if (dws.dws_mode == ZFS_WORM_COMPLIANCE &&
+	    ndws.dws_mode != ZFS_WORM_COMPLIANCE)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+	if (!dsl_worm_state_retained(head, &dws))
+		return (0);
+
+	/*
+	 * Nothing was committed on this side since the common snapshot, and
+	 * what the stream says must not be less than what is known.
+	 */
+	if (dws.dws_seq != bdws.dws_seq || ndws.dws_seq < dws.dws_seq ||
+	    ndws.dws_until < dws.dws_until || ndws.dws_cuntil < dws.dws_cuntil)
+		return (SET_ERROR(ZFS_ERR_WORM_RETAINED));
+
+	return (0);
+}
+
+/*
+ * Set the clock of ds, which is about to become what newds is.
+ */
+void
+dsl_worm_recv_end_sync(dsl_dataset_t *ds, dsl_dataset_t *newds,
+    uint64_t clock, dmu_tx_t *tx)
+{
+	spa_t *spa = ds->ds_dir->dd_pool->dp_spa;
+	dsl_worm_state_t dws;
+	int64_t delta;
+
+	/* Both are at most INT64_MAX. */
+	delta = (int64_t)spa_worm_clock(spa) - (int64_t)clock;
+	dsl_worm_delta_raise(ds->ds_dir, delta, tx);
+
+	if (dsl_worm_ds_state_get(newds, &dws) != 0)
+		dws.dws_cuntil = UINT64_MAX;
+	if (dws.dws_cuntil != 0)
+		dsl_worm_compliance_until(ds, dws.dws_cuntil, tx);
 }
 
 ZFS_MODULE_PARAM(zfs, zfs_, worm_clock_flush_secs, UINT, ZMOD_RW,

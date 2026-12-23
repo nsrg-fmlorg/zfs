@@ -33,6 +33,7 @@
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
+#include <sys/dsl_worm.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_synctask.h>
 #include <sys/spa_impl.h>
@@ -2070,6 +2071,10 @@ setup_featureflags(struct dmu_send_params *dspp, objset_t *os,
 		*featureflags |= DMU_BACKUP_FEATURE_LONGNAME;
 	}
 
+	if (dsl_dataset_feature_is_active(to_ds, SPA_FEATURE_WORM)) {
+		*featureflags |= DMU_BACKUP_FEATURE_WORM;
+	}
+
 	if (dsl_dataset_feature_is_active(to_ds, SPA_FEATURE_LARGE_MICROZAP)) {
 		/*
 		 * We must never split a large microzap block, so we can only
@@ -2475,6 +2480,7 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	struct send_range *range;
 	redaction_list_t *from_rl = NULL;
 	redaction_list_t *redact_rl = NULL;
+	uint64_t worm_clock = 0, worm_required = 0;
 	boolean_t resuming = (dspp->resumeobj != 0 || dspp->resumeoff != 0);
 	boolean_t book_resuming = resuming;
 
@@ -2504,6 +2510,18 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	if ((err = setup_featureflags(dspp, os, &featureflags)) != 0) {
 		dsl_pool_rele(dp, tag);
 		return (err);
+	}
+
+	/*
+	 * The files say when they expire on the clock of this dataset, so the
+	 * receiver has to be told what the time is on it.
+	 */
+	if (featureflags & DMU_BACKUP_FEATURE_WORM) {
+		err = dsl_worm_send_info(to_ds, &worm_clock, &worm_required);
+		if (err != 0) {
+			dsl_pool_rele(dp, tag);
+			return (err);
+		}
 	}
 
 	/*
@@ -2635,6 +2653,11 @@ dmu_send_impl(struct dmu_send_params *dspp)
 
 		fnvlist_add_nvlist(nvl, "crypt_keydata", keynvl);
 		fnvlist_free(keynvl);
+	}
+
+	if (featureflags & DMU_BACKUP_FEATURE_WORM) {
+		fnvlist_add_uint64(nvl, BEGINNV_WORM_CLOCK, worm_clock);
+		fnvlist_add_uint64(nvl, BEGINNV_WORM_REQUIRED, worm_required);
 	}
 
 	if (!nvlist_empty(nvl)) {
