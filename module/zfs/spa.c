@@ -75,6 +75,7 @@
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
 #include <sys/dsl_synctask.h>
+#include <sys/dsl_worm.h>
 #include <sys/fs/zfs.h>
 #include <sys/arc.h>
 #include <sys/callb.h>
@@ -1816,6 +1817,7 @@ spa_activate(spa_t *spa, spa_mode_t mode)
 	spa->spa_final_txg = UINT64_MAX;
 	spa->spa_mode = mode;
 	spa->spa_read_spacemaps = spa_mode_readable_spacemaps;
+	spa_worm_clock_start(spa);
 
 	spa->spa_normal_class = metaslab_class_create(spa, "normal",
 	    msp, B_FALSE);
@@ -2271,6 +2273,7 @@ spa_unload_sync_time_logger(spa_t *spa)
 
 	txg = dmu_tx_get_txg(tx);
 	spa_sync_time_logger(spa, txg, B_TRUE);
+	spa_worm_clock_flush(spa, txg, B_TRUE);
 
 	dmu_tx_commit(tx);
 
@@ -5519,6 +5522,9 @@ spa_ld_get_props(spa_t *spa)
 
 	/* Load time log */
 	spa_load_txg_log_time(spa);
+
+	/* Load the WORM clock */
+	spa_worm_clock_load(spa);
 
 	/*
 	 * Load the persistent error log.  If we have an older pool, this will
@@ -11518,6 +11524,7 @@ spa_sync(spa_t *spa, uint64_t txg)
 	brt_pending_apply(spa, txg);
 
 	spa_sync_time_logger(spa, txg, B_FALSE);
+	spa_worm_clock_flush(spa, txg, B_FALSE);
 
 	/*
 	 * Lock out configuration changes.

@@ -63,6 +63,7 @@ COMMON_H = \
 	sys/dsl_scan.h \
 	sys/dsl_synctask.h \
 	sys/dsl_userhold.h \
+	sys/dsl_worm.h \
 	sys/edonr.h \
 	sys/efi_partition.h \
 	sys/frame.h \

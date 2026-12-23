@@ -2883,6 +2883,12 @@ Slow I/O counters can be seen with
 Throttle block allocations in the I/O pipeline.
 This allows for dynamic allocation distribution based on device performance.
 .
+.It Sy zfs_worm_clock_flush_secs Ns = Ns Sy 600 Ns s Po 10 min Pc Pq uint
+How often the clock that WORM retention is measured with is stored in the pool.
+After a crash the clock resumes from the last stored value, so this is the most
+by which a crash can lengthen a retention period.
+The clock is also stored when the pool is exported.
+.
 .It Sy zfs_xattr_compat Ns = Ns 0 Ns | Ns 1 Pq int
 Control the naming scheme used when setting new xattrs in the user namespace.
 If

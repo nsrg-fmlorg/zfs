@@ -372,6 +372,10 @@ struct spa {
 	uint64_t	spa_last_noted_txg_time;
 	uint64_t	spa_last_flush_txg_time;
 
+	uint64_t	spa_worm_clock_base;	/* WORM clock when loaded */
+	hrtime_t	spa_worm_clock_hrtime;	/* when it was loaded */
+	uint64_t	spa_worm_clock_synced;	/* last value stored */
+
 	space_map_t	*spa_syncing_log_sm;	/* current log space map */
 	avl_tree_t	spa_sm_logs_by_txg;
 	kmutex_t	spa_flushed_ms_lock;	/* for metaslabs_by_flushed */
