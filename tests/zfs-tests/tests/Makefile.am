@@ -325,6 +325,7 @@ ZTS_DATA_FILES = \
 	functional/events/events_common.kshlib \
 	functional/failmode/failmode.kshlib \
 	functional/fault/fault.cfg \
+	functional/fault/wear_skew.kshlib \
 	functional/gang_blocks/gang_blocks.kshlib \
 	functional/getfsuuid/getfsuuid.kshlib \
 	functional/grow/grow.cfg \
@@ -1921,6 +1922,8 @@ ZTS_SCRIPT_FILES = \
 	functional/fault/suspend_txg_sync_idle.ksh \
 	functional/fault/suspend_zil_keep_first.ksh \
 	functional/fault/suspend_draid_fgroups.ksh \
+	functional/fault/wear_skew_neg.ksh \
+	functional/fault/wear_skew_replace.ksh \
 	functional/fault/write_reexecute_no_errlog.ksh \
 	functional/fault/setup.ksh \
 	functional/fault/zpool_status_-s.ksh \

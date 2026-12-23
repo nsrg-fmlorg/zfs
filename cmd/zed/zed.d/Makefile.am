@@ -15,7 +15,9 @@ dist_zedexec_SCRIPTS = \
 	%D%/pool_import-sync-led.sh \
 	%D%/resilver_finish-notify.sh \
 	%D%/resilver_finish-start-scrub.sh \
+	%D%/resilver_finish-wear_skew.sh \
 	%D%/scrub_finish-notify.sh \
+	%D%/scrub_finish-wear_skew.sh \
 	%D%/statechange-sync-led.sh \
 	%D%/statechange-notify.sh \
 	%D%/statechange-sync-slot_off.sh \
@@ -36,7 +38,9 @@ zedconfdefaults = \
 	pool_import-sync-led.sh \
 	resilver_finish-notify.sh \
 	resilver_finish-start-scrub.sh \
+	resilver_finish-wear_skew.sh \
 	scrub_finish-notify.sh \
+	scrub_finish-wear_skew.sh \
 	statechange-sync-led.sh \
 	statechange-notify.sh \
 	statechange-sync-slot_off.sh \

@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+. $STF_SUITE/tests/functional/fault/fault.cfg
+
+WEARDIR=$TEST_BASE_DIR/wear
+WEARLOG="Finished \"scrub_finish-wear_skew.sh\""
+RETIRE_PROP=org.openzfs:wear_retire
+
+#
+# Provide a script "wear" for zpool status -c, which prints the content of a
+# file instead of asking the disk, and tell the ZED to use it.
+#
+function wear_setup # replace
+{
+	log_must mkdir -p $WEARDIR/scripts
+	cat > $WEARDIR/scripts/wear <<-EOF
+	#!/bin/sh
+	echo "wear=\$(cat $WEARDIR/\${VDEV_PATH##*/} 2>/dev/null)"
+	EOF
+	log_must chmod 755 $WEARDIR/scripts/wear
+	zed_rc_set ZPOOL_SCRIPTS_PATH $WEARDIR/scripts
+	echo "export ZPOOL_SCRIPTS_PATH" >> $ZEDLET_DIR/zed.rc
+	zed_rc_set ZED_WEAR_SKEW_REPLACE $1
+}
+
+function wear_cleanup # zedrc_backup
+{
+	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 0
+	log_must zed_rc_restore $1
+	destroy_pool $TESTPOOL
+	rm -rf $VDEV_FILES $SPARE_FILE $SPARE_FILE.2 $WEARDIR
+}
+
+function set_wear # wear file...
+{
+	typeset wear=$1 file
+
+	shift
+	for file in "$@"; do
+		echo "$wear" > $WEARDIR/${file##*/}
+	done
+}
+
+#
+# Count the finished runs after a scrub.  The runs after a resilver are left
+# out: the one which detaches a disk is still busy when the disk is gone, and
+# would be taken for the run after the next scrub.
+#
+function wear_runs
+{
+	grep -c "$WEARLOG" $ZED_LOG
+}
+
+# Wait until the zedlet has finished once more than the given count.
+function wait_wear_run # count
+{
+	typeset -i i
+
+	for ((i = 0; i < 60; i++)); do
+		(($(wear_runs) > $1)) && return 0
+		sleep 1
+	done
+	return 1
+}
+
+# Wait until no run of the zedlet is left.  It holds the pool for short times,
+# during which an export fails.
+function wait_wear_idle
+{
+	typeset -i i
+
+	for ((i = 0; i < 60; i++)); do
+		(($(grep -c "Invoking \".*-wear_skew.sh\"" $ZED_LOG) == \
+		    $(grep -c "Finished \".*-wear_skew.sh\"" $ZED_LOG))) && \
+		    return 0
+		sleep 1
+	done
+	return 1
+}
+
+# Scrub the pool and wait until the zedlet has looked at the result.
+function scrub_and_look
+{
+	typeset runs=$(wear_runs)
+
+	log_must zpool scrub -w $TESTPOOL
+	log_must wait_wear_run $runs
+	log_must wait_wear_idle
+}
+
+function last_exit
+{
+	grep "$WEARLOG" $ZED_LOG | tail -n 1 | sed 's/.*exit=//'
+}
+
+function has_vdev # vdev
+{
+	zpool status $TESTPOOL | awk -v vdev=$1 '
+	    $1 == "spares" { exit }
+	    $1 == vdev { found = 1 }
+	    END { exit !found }'
+}
+
+function wait_gone # vdev
+{
+	typeset -i i
+
+	for ((i = 0; i < 60; i++)); do
+		has_vdev $1 || return 0
+		sleep 1
+	done
+	return 1
+}

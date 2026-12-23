@@ -120,6 +120,12 @@ ZED_USE_ENCLOSURE_LEDS=1
 #ZED_SCRUB_AFTER_RESILVER=0
 
 ##
+# When the vdev property wear_skew says that a worn SSD is due, replace it by
+# an available hot spare.  This leaves one spare less for failures.
+# Disabled by default, 1 to enable and 0 to only send a notification.
+#ZED_WEAR_SKEW_REPLACE=0
+
+##
 # The syslog priority (e.g., specified as a "facility.level" pair).
 #
 #ZED_SYSLOG_PRIORITY="daemon.notice"

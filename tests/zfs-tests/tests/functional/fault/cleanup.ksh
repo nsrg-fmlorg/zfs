@@ -22,7 +22,8 @@ verify_runnable "global"
 cleanup_devices $DISKS
 
 zed_stop
-zed_cleanup resilver_finish-start-scrub.sh
+zed_cleanup resilver_finish-start-scrub.sh scrub_finish-wear_skew.sh \
+    resilver_finish-wear_skew.sh
 zed_events_drain
 
 restore_tunable ANYRAID_MIN_TILE_SIZE
