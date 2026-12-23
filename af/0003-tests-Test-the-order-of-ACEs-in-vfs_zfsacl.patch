@@ -1,0 +1,251 @@
+From 5e888c83d8ab29b8ab63fc0409f0a06efcc2d747 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 00:43:14 +0000
+Subject: [PATCH 3/3] tests: Test the order of ACEs in vfs_zfsacl
+
+This only runs where vfs_zfsacl is built.
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=5653
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ source3/modules/test_vfs_zfsacl.c | 193 ++++++++++++++++++++++++++++++
+ source3/modules/wscript_build     |   6 +
+ source3/selftest/tests.py         |   4 +
+ 3 files changed, 203 insertions(+)
+ create mode 100644 source3/modules/test_vfs_zfsacl.c
+
+diff --git a/source3/modules/test_vfs_zfsacl.c b/source3/modules/test_vfs_zfsacl.c
+new file mode 100644
+index 0000000..87cf910
+--- /dev/null
++++ b/source3/modules/test_vfs_zfsacl.c
+@@ -0,0 +1,193 @@
++/*
++ *  Unix SMB/CIFS implementation.
++ *
++ *  Unit test for vfs_zfsacl module.
++ *
++ *  Copyright (C) Showta Ishizaki 2026
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 3 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "vfs_zfsacl.c"
++#include <cmocka.h>
++
++#define R	ACE_READ_DATA
++#define W	ACE_WRITE_DATA
++#define X	ACE_EXECUTE
++
++#define OWNER_AT	ACE_OWNER
++#define GROUP_AT	(ACE_GROUP | ACE_IDENTIFIER_GROUP)
++#define EVERYONE_AT	ACE_EVERYONE
++#define INHERITED	ACE_INHERITED_ACE
++
++#define ALLOW(who, flags, mask) \
++	{(who), (mask), (flags), ACE_ACCESS_ALLOWED_ACE_TYPE}
++#define DENY(who, flags, mask) \
++	{(who), (mask), (flags), ACE_ACCESS_DENIED_ACE_TYPE}
++
++/* What the client sent is stored as "want", or as it is if "nwant" is 0 */
++static void check_order(const ace_t *cur,
++			int ncur,
++			const ace_t *sent,
++			int nsent,
++			const ace_t *want,
++			int nwant)
++{
++	struct zfsacl_order order = {
++		.uid = 1000,
++		.gid = 2000,
++		.simple = true,
++	};
++	TALLOC_CTX *frame = talloc_stackframe();
++	ace_t *out = NULL;
++	int n;
++	int i;
++
++	n = zfsacl_restore_order(&order, frame, cur, ncur, sent, nsent, &out);
++	assert_int_equal(n, nwant);
++	for (i = 0; i < n; i++) {
++		assert_int_equal(out[i].a_type, want[i].a_type);
++		assert_int_equal(out[i].a_flags, want[i].a_flags);
++		assert_int_equal(out[i].a_access_mask, want[i].a_access_mask);
++		assert_int_equal(out[i].a_who, want[i].a_who);
++	}
++
++	TALLOC_FREE(frame);
++}
++
++#define CHECK_ORDER(cur, sent, want) \
++	check_order((cur), \
++		    ARRAY_SIZE(cur), \
++		    (sent), \
++		    ARRAY_SIZE(sent), \
++		    (want), \
++		    ARRAY_SIZE(want))
++
++/* The ACL that ZFS has for the mode 0604 */
++static const ace_t mode_0604[] = {
++	ALLOW(-1, OWNER_AT, R),
++	DENY(-1, GROUP_AT, R),
++	ALLOW(-1, OWNER_AT, R | W),
++	ALLOW(-1, EVERYONE_AT, R),
++};
++
++static void test_restore_order_unchanged(void **state)
++{
++	const ace_t sent[] = {
++		DENY(-1, GROUP_AT, R),
++		ALLOW(-1, OWNER_AT, R | W),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++
++	CHECK_ORDER(mode_0604, sent, mode_0604);
++}
++
++static void test_restore_order_add_deny(void **state)
++{
++	const ace_t sent[] = {
++		DENY(1001, 0, R),
++		DENY(-1, GROUP_AT, R),
++		ALLOW(-1, OWNER_AT, R | W),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++	const ace_t want[] = {
++		DENY(1001, 0, R),
++		ALLOW(-1, OWNER_AT, R),
++		DENY(-1, GROUP_AT, R),
++		ALLOW(-1, OWNER_AT, R | W),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++
++	CHECK_ORDER(mode_0604, sent, want);
++}
++
++static void test_restore_order_remove_allow(void **state)
++{
++	const ace_t sent[] = {
++		DENY(-1, GROUP_AT, R),
++		ALLOW(-1, OWNER_AT, W),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++
++	/* The owner is not to be able to read any more */
++	CHECK_ORDER(mode_0604, sent, sent);
++}
++
++static void test_restore_order_not_sorted(void **state)
++{
++	const ace_t sent[] = {
++		ALLOW(-1, OWNER_AT, R | W),
++		DENY(-1, GROUP_AT, R),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++
++	check_order(mode_0604,
++		    ARRAY_SIZE(mode_0604),
++		    sent,
++		    ARRAY_SIZE(sent),
++		    NULL,
++		    0);
++}
++
++/* A file that inherited all but the last two */
++static const ace_t inherited[] = {
++	ALLOW(-1, OWNER_AT | INHERITED, W | X),
++	DENY(-1, GROUP_AT | INHERITED, W | X),
++	ALLOW(-1, OWNER_AT | INHERITED, R | W | X),
++	ALLOW(-1, OWNER_AT, R | W),
++	ALLOW(-1, EVERYONE_AT, R),
++};
++
++static void test_restore_order_inherited_converted(void **state)
++{
++	const ace_t sent[] = {
++		DENY(-1, GROUP_AT, W | X),
++		ALLOW(-1, OWNER_AT, R | W | X),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++	const ace_t want[] = {
++		ALLOW(-1, OWNER_AT, W | X),
++		DENY(-1, GROUP_AT, W | X),
++		ALLOW(-1, OWNER_AT, R | W | X),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++
++	CHECK_ORDER(inherited, sent, want);
++}
++
++static void test_restore_order_inherited_removed(void **state)
++{
++	const ace_t sent[] = {
++		ALLOW(-1, OWNER_AT, R | W),
++		ALLOW(-1, EVERYONE_AT, R),
++	};
++
++	CHECK_ORDER(inherited, sent, sent);
++}
++
++int main(int argc, char **argv)
++{
++	const struct CMUnitTest tests[] = {
++		cmocka_unit_test(test_restore_order_unchanged),
++		cmocka_unit_test(test_restore_order_add_deny),
++		cmocka_unit_test(test_restore_order_remove_allow),
++		cmocka_unit_test(test_restore_order_not_sorted),
++		cmocka_unit_test(test_restore_order_inherited_converted),
++		cmocka_unit_test(test_restore_order_inherited_removed),
++	};
++
++	cmocka_set_message_output(CM_OUTPUT_SUBUNIT);
++
++	return cmocka_run_group_tests(tests, NULL, NULL);
++}
+diff --git a/source3/modules/wscript_build b/source3/modules/wscript_build
+index 2849721..6e5f036 100644
+--- a/source3/modules/wscript_build
++++ b/source3/modules/wscript_build
+@@ -269,6 +269,12 @@ bld.SAMBA3_MODULE('vfs_zfsacl',
+                  internal_module=bld.SAMBA3_IS_STATIC_MODULE('vfs_zfsacl'),
+                  enabled=bld.SAMBA3_IS_ENABLED_MODULE('vfs_zfsacl'))
+ 
++bld.SAMBA3_BINARY('test_vfs_zfsacl',
++                  source='test_vfs_zfsacl.c',
++                  deps='smbd_base NFS4_ACLS sunacl cmocka',
++                  for_selftest=True,
++                  enabled=bld.SAMBA3_IS_ENABLED_MODULE('vfs_zfsacl'))
++
+ if bld.SAMBA3_IS_ENABLED_MODULE('vfs_nfs4acl_xattr'):
+     bld.SAMBA_GENERATOR('nfs41acl-h',
+                         source='nfs41acl.x',
+diff --git a/source3/selftest/tests.py b/source3/selftest/tests.py
+index 90b180b..746b51a 100755
+--- a/source3/selftest/tests.py
++++ b/source3/selftest/tests.py
+@@ -1086,6 +1086,10 @@ if is_module_enabled("vfs_gpfs"):
+     plantestsuite("samba3.test_vfs_gpfs", "none",
+                   [os.path.join(bindir(), "test_vfs_gpfs")])
+ 
++if is_module_enabled("vfs_zfsacl"):
++    plantestsuite("samba3.test_vfs_zfsacl", "none",
++                  [os.path.join(bindir(), "test_vfs_zfsacl")])
++
+ plantestsuite(
+     "samba3.resolvconf", "none",
+     [os.path.join(samba3srcdir, "script/tests/test_resolvconf.sh")])
+-- 
+2.55.0
+

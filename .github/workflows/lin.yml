@@ -1,0 +1,48 @@
+name: smb-order-linux
+on:
+  push:
+    branches: [smb-order-linux-ci]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [test]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eux
+          git clone -q --filter=blob:none https://gitlab.com/samba-team/samba.git s
+          cd s; git checkout -q d90569e95e19be34c7e4b8b7d18b7cd0025ac330
+          sudo bootstrap/generated-dists/ubuntu2404/bootstrap.sh > ../boot.log 2>&1 || { tail -30 ../boot.log; exit 1; }
+          git config user.name ci; git config user.email ci@localhost
+          git am -q ../af/*.patch
+          if [ ${{ matrix.what }} = man ]; then
+            ls docs-xml/build docs-xml/build/DTD | head -40
+            mkdir -p ../o; sed 's|@abs_top_builddir@|'$PWD/docs-xml'|g; s|@[A-Za-z_]*@|x|g' docs-xml/build/catalog.xml.in > ../catalog.xml; cat ../catalog.xml
+            for m in vfs_zfsacl vfs_gpfs; do
+              XML_CATALOG_FILES="file:///etc/xml/catalog file://$PWD/../catalog.xml" xsltproc --nonet --xinclude --stringparam noreference 0 -o ../o/$m.8 docs-xml/xslt/man.xsl docs-xml/manpages/$m.8.xml > ../man-$m.log 2>&1 || true
+              tail -5 ../man-$m.log; ls -l ../o/$m.8
+            done
+            man -l ../o/vfs_zfsacl.8 | grep -A25 restore_order
+            exit 0
+          fi
+          ./configure.developer > ../conf.log 2>&1 || { tail -30 ../conf.log; exit 1; }
+          make -j$(nproc) > ../build.log 2>&1 || { grep -A8 'error' ../build.log | head -60; exit 1; }
+          echo "build ok"
+          grep -c vfs_zfsacl ../build.log || true
+          rc=0
+          for t in samba3.test_nfs4_acls samba3.test_vfs samba.tests.source samba.tests.docs samba.tests.codespell samba3.smbtorture_s3.vfstest; do
+            make test TESTS=$t > ../test-$t.log 2>&1 || rc=1
+            r=$(grep -a 'ALL OK\|^FAILED\|ERROR: test' ../test-$t.log | tail -1); echo "RESULT $t: $r"
+          done
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lin-${{ matrix.what }}
+          path: '*.log'
