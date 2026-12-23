@@ -28,4 +28,6 @@ sudo cp -r $l/. $(python3 -c 'import site; print(site.getsitepackages()[0])')/
 sudo mkdir -p $(python3 -c 'import site; print(site.getsitepackages()[0])')/zfsacltests
 sudo cp $p/lib/libzfsacl/zfsacltests/*.py $(python3 -c 'import site; print(site.getsitepackages()[0])')/zfsacltests/
 sudo python3 -c 'import libzfsacl, zfsacltests; print(libzfsacl.__file__)' || exit 1
+sudo install -m 755 $p/zfs_getnfs4facl $p/zfs_setnfs4facl /usr/local/bin/ || sudo install -m 755 $(find $p -name zfs_getnfs4facl -type f) $(find $p -name zfs_setnfs4facl -type f) /usr/local/bin/ || exit 1
+head -1 /usr/local/bin/zfs_getnfs4facl
 run with
