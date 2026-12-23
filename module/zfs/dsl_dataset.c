@@ -1957,6 +1957,46 @@ dsl_dataset_snapshot_sync(void *arg, dmu_tx_t *tx)
  * The snapshots must all be in the same pool.
  * All-or-nothing: if there are any failures, nothing will be modified.
  */
+/*
+ * Taking a snapshot needs a little space for metadata, which a pool with no
+ * space available normally refuses to give.  Where every dataset involved has
+ * space set aside for snapshots, that must not get in the way: let them use
+ * the slop space, like other administrative actions which have to work on a
+ * full pool.
+ */
+static zfs_space_check_t
+dsl_dataset_snapshot_space_check(nvlist_t *snaps)
+{
+	zfs_space_check_t check = ZFS_SPACE_CHECK_RESERVED;
+	dsl_pool_t *dp;
+
+	if (dsl_pool_hold(nvpair_name(nvlist_next_nvpair(snaps, NULL)), FTAG,
+	    &dp) != 0)
+		return (ZFS_SPACE_CHECK_NORMAL);
+
+	for (nvpair_t *pair = nvlist_next_nvpair(snaps, NULL);
+	    pair != NULL && check == ZFS_SPACE_CHECK_RESERVED;
+	    pair = nvlist_next_nvpair(snaps, pair)) {
+		char fsname[ZFS_MAX_DATASET_NAME_LEN];
+		dsl_dataset_t *ds;
+		char *atp;
+
+		(void) strlcpy(fsname, nvpair_name(pair), sizeof (fsname));
+		if ((atp = strchr(fsname, '@')) != NULL)
+			*atp = '\0';
+		if (dsl_dataset_hold(dp, fsname, FTAG, &ds) != 0) {
+			check = ZFS_SPACE_CHECK_NORMAL;
+			break;
+		}
+		if (dsl_dir_get_usedsnapreserv(ds->ds_dir) == 0)
+			check = ZFS_SPACE_CHECK_NORMAL;
+		dsl_dataset_rele(ds, FTAG);
+	}
+
+	dsl_pool_rele(dp, FTAG);
+	return (check);
+}
+
 int
 dsl_dataset_snapshot(nvlist_t *snaps, nvlist_t *props, nvlist_t *errors)
 {
@@ -2014,7 +2054,8 @@ dsl_dataset_snapshot(nvlist_t *snaps, nvlist_t *props, nvlist_t *errors)
 	if (error == 0) {
 		error = dsl_sync_task(firstname, dsl_dataset_snapshot_check,
 		    dsl_dataset_snapshot_sync, &ddsa,
-		    fnvlist_num_pairs(snaps) * 3, ZFS_SPACE_CHECK_NORMAL);
+		    fnvlist_num_pairs(snaps) * 3,
+		    dsl_dataset_snapshot_space_check(snaps));
 	}
 
 	crfree(cr);
@@ -3301,6 +3342,37 @@ dsl_dataset_handoff_check(dsl_dataset_t *ds, void *owner, dmu_tx_t *tx)
 	return (0);
 }
 
+/*
+ * How much more space does the snapshot reservation of head need once its
+ * contents are replaced by those of clone (NULL: by its latest snapshot)?
+ *
+ * The blocks that only the snapshots hold because head has freed them go back
+ * to being shared with head, so they do not count as used by snapshots any
+ * more, and the reservation is charged for that much more again.  What head
+ * alone references will be freed, and makes up for it.
+ */
+static uint64_t
+dsl_dataset_swap_snapreserv(dsl_dataset_t *head, dsl_dataset_t *clone)
+{
+	dsl_dir_t *dd = head->ds_dir;
+	uint64_t lost, kept = 0, growth, comp, uncomp;
+
+	if (dd->dd_snap_reserved == 0)
+		return (0);
+
+	dsl_deadlist_space_range(&head->ds_deadlist, dd->dd_origin_txg,
+	    UINT64_MAX, &lost, &comp, &uncomp);
+	if (clone != NULL) {
+		dsl_deadlist_space_range(&clone->ds_deadlist,
+		    dd->dd_origin_txg, UINT64_MAX, &kept, &comp, &uncomp);
+	}
+	if (lost <= kept)
+		return (0);
+
+	growth = dsl_dir_snapreserv_growth(dd, lost - kept);
+	return (growth - MIN(growth, dsl_dataset_phys(head)->ds_unique_bytes));
+}
+
 int
 dsl_dataset_rollback_check(void *arg, dmu_tx_t *tx)
 {
@@ -3417,6 +3489,7 @@ dsl_dataset_rollback_check(void *arg, dmu_tx_t *tx)
 	 */
 	unused_refres_delta = (int64_t)MIN(ds->ds_reserved,
 	    dsl_dataset_phys(ds)->ds_unique_bytes);
+	unused_refres_delta += dsl_dataset_swap_snapreserv(ds, NULL);
 
 	if (unused_refres_delta > 0 &&
 	    unused_refres_delta >
@@ -3595,6 +3668,28 @@ static int snaplist_space(list_t *l, uint64_t mintxg, uint64_t *spacep);
 static int promote_hold(dsl_dataset_promote_arg_t *ddpa, dsl_pool_t *dp,
     const void *tag);
 static void promote_rele(dsl_dataset_promote_arg_t *ddpa, const void *tag);
+
+/*
+ * The snapshots which move to the clone stop consuming the snapshot
+ * reservation of the origin, which stays behind and is charged in full again.
+ * The origin itself does not grow by that, since it loses at least as much,
+ * but its ancestors do, since the clone gains what the origin loses.
+ */
+static int
+promote_check_snapreserv(dsl_dir_t *odd, uint64_t newusedsnap)
+{
+	uint64_t usedsnap = dsl_dir_get_usedsnap(odd);
+	uint64_t growth;
+
+	if (odd->dd_snap_reserved == 0 || newusedsnap >= usedsnap)
+		return (0);
+
+	growth = dsl_dir_snapreserv_growth(odd, usedsnap - newusedsnap);
+	if (growth > dsl_dir_space_available(odd->dd_parent != NULL ?
+	    odd->dd_parent : odd, NULL, 0, TRUE))
+		return (SET_ERROR(ENOSPC));
+	return (0);
+}
 
 int
 dsl_dataset_promote_check(void *arg, dmu_tx_t *tx)
@@ -3815,6 +3910,8 @@ dsl_dataset_promote_check(void *arg, dmu_tx_t *tx)
 			goto out;
 	}
 
+	err = promote_check_snapreserv(origin_ds->ds_dir,
+	    ddpa->originusedsnap);
 out:
 	promote_rele(ddpa, FTAG);
 	return (err);
@@ -4277,6 +4374,7 @@ dsl_dataset_clone_swap_check_impl(dsl_dataset_t *clone,
 	    dsl_dataset_phys(origin_head)->ds_unique_bytes) -
 	    (int64_t)MIN(origin_head->ds_reserved,
 	    dsl_dataset_phys(clone)->ds_unique_bytes);
+	unused_refres_delta += dsl_dataset_swap_snapreserv(origin_head, clone);
 
 	if (unused_refres_delta > 0 &&
 	    unused_refres_delta >

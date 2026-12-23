@@ -545,6 +545,7 @@ zfs_setprop_error(libzfs_handle_t *hdl, zfs_prop_t prop, int err,
 
 		case ZFS_PROP_RESERVATION:
 		case ZFS_PROP_REFRESERVATION:
+		case ZFS_PROP_SNAPRESERVATION:
 			zfs_error_aux(hdl,
 			    "size is greater than available space");
 			(void) zfs_error(hdl, EZFS_PROPSPACE, errbuf);

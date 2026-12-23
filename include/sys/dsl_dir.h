@@ -44,6 +44,7 @@ struct zthr;
 #define	DD_FIELD_CRYPTO_KEY_OBJ		"com.datto:crypto_key_obj"
 #define	DD_FIELD_LIVELIST		"com.delphix:livelist"
 #define	DD_FIELD_SNAPSHOTS_CHANGED	"com.ixsystems:snapshots_changed"
+#define	DD_FIELD_SNAP_RESERVED		"org.openzfs:snap_reserved"
 
 typedef enum dd_used {
 	DD_USED_HEAD,
@@ -103,6 +104,7 @@ struct dsl_dir {
 	list_t dd_props; /* list of dsl_prop_record_t's */
 	inode_timespec_t dd_snap_cmtime; /* last snapshot namespace change */
 	uint64_t dd_origin_txg;
+	uint64_t dd_snap_reserved; /* cached DD_FIELD_SNAP_RESERVED */
 
 	/* gross estimate of space used by in-flight tx's */
 	uint64_t dd_tempreserved[TXG_SIZE];
@@ -148,6 +150,12 @@ uint64_t dsl_dir_get_logicalused(dsl_dir_t *dd);
 uint64_t dsl_dir_get_usedsnap(dsl_dir_t *dd);
 uint64_t dsl_dir_get_usedds(dsl_dir_t *dd);
 uint64_t dsl_dir_get_usedrefreserv(dsl_dir_t *dd);
+uint64_t dsl_dir_get_usedsnapreserv(dsl_dir_t *dd);
+uint64_t dsl_dir_snapreserv_growth(dsl_dir_t *dd, uint64_t snap_lost);
+int dsl_dir_set_snapreservation(const char *ddname, zprop_source_t source,
+    uint64_t snapreservation);
+void dsl_dir_set_snapreservation_sync_impl(dsl_dir_t *dd, uint64_t value,
+    dmu_tx_t *tx);
 uint64_t dsl_dir_get_usedchild(dsl_dir_t *dd);
 void dsl_dir_get_origin(dsl_dir_t *dd, char *buf);
 int dsl_dir_get_filesystem_count(dsl_dir_t *dd, uint64_t *count);

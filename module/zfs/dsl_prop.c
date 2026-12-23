@@ -425,6 +425,7 @@ dsl_prop_predict(dsl_dir_t *dd, const char *propname,
 	case ZFS_PROP_RESERVATION:
 	case ZFS_PROP_REFQUOTA:
 	case ZFS_PROP_REFRESERVATION:
+	case ZFS_PROP_SNAPRESERVATION:
 		break;
 	default:
 		return (-1);

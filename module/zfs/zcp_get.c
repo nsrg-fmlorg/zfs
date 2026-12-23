@@ -199,6 +199,9 @@ get_dsl_dir_prop(dsl_dataset_t *ds, zfs_prop_t zfs_prop,
 	case ZFS_PROP_USEDREFRESERV:
 		*val = dsl_dir_get_usedrefreserv(dd);
 		break;
+	case ZFS_PROP_USEDSNAPRESERV:
+		*val = dsl_dir_get_usedsnapreserv(dd);
+		break;
 	case ZFS_PROP_LOGICALUSED:
 		*val = dsl_dir_get_logicalused(dd);
 		break;

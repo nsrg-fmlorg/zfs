@@ -1150,6 +1150,7 @@ dsl_destroy_head_sync_impl(dsl_dataset_t *ds, dmu_tx_t *tx)
 		    0, tx);
 		ASSERT0(ds->ds_reserved);
 	}
+	dsl_dir_set_snapreservation_sync_impl(ds->ds_dir, 0, tx);
 
 	obj = ds->ds_object;
 

@@ -402,7 +402,8 @@ send_iterate_prop(zfs_handle_t *zhp, boolean_t received_only, nvlist_t *nv)
 		boolean_t isspacelimit = (prop == ZFS_PROP_QUOTA ||
 		    prop == ZFS_PROP_RESERVATION ||
 		    prop == ZFS_PROP_REFQUOTA ||
-		    prop == ZFS_PROP_REFRESERVATION);
+		    prop == ZFS_PROP_REFRESERVATION ||
+		    prop == ZFS_PROP_SNAPRESERVATION);
 		if (isspacelimit && zhp->zfs_type == ZFS_TYPE_SNAPSHOT)
 			continue;
 

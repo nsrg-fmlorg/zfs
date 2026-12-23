@@ -1032,6 +1032,19 @@ preventing hash collision attacks on systems with dedup.
 .Pp
 .checksum-spiel skein
 .
+.feature org.openzfs snapshot_reservation yes extensible_dataset
+This feature allows space to be set aside for snapshots with the
+.Sy snapreservation
+property.
+See
+.Xr zfsprops 7 .
+.Pp
+This feature becomes
+.Sy active
+once the property is set on a dataset, and returns to being
+.Sy enabled
+when it is not set on any.
+.
 .feature com.delphix spacemap_histogram yes
 This features allows ZFS to maintain more information about how free space
 is organized within the pool.

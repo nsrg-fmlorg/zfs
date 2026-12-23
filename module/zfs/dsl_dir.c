@@ -127,6 +127,32 @@ static int zvol_enforce_quotas = B_TRUE;
  * dsl_dir_init_fs_ss_count().
  */
 
+/*
+ * Snapshot Reservations
+ * ---------------------
+ *
+ * The snapreservation property sets space aside for the snapshots of one
+ * filesystem or volume.  Its descendants are not covered; they have their own.
+ *
+ * As with a refreservation, the part that is not consumed yet is charged to
+ * the dsl_dir as if it were used, so quotas, reservations and the space
+ * available all the way up to the pool take it into account without knowing
+ * about it.  It is consumed by the space the snapshots hold alone
+ * (DD_USED_SNAP), so the charge is always
+ *
+ *	MAX(dd_snap_reserved - dd_used_breakdown[DD_USED_SNAP], 0)
+ *
+ * There is no room for another counter in dd_used_breakdown[], so the charge
+ * is kept in DD_USED_REFRSRV, and told apart when the counters are read.
+ *
+ * A snapshot grows when the dataset frees a block that the snapshot still
+ * references.  The block moves from DD_USED_HEAD to DD_USED_SNAP, the charge
+ * shrinks by as much, and the dataset gets that space back.  Once the
+ * reservation is consumed, snapshots go on using the space available to the
+ * dataset, as they do without one.  In the other direction, space which stops
+ * being held by snapshots goes back to the reservation first.
+ */
+
 static uint64_t dsl_dir_space_towrite(dsl_dir_t *dd);
 
 typedef struct ddulrt_arg {
@@ -162,6 +188,46 @@ dsl_dir_evict_async(void *dbu)
 	mutex_destroy(&dd->dd_activity_lock);
 	mutex_destroy(&dd->dd_lock);
 	kmem_free(dd, sizeof (dsl_dir_t));
+}
+
+/*
+ * The part of a snapshot reservation that snapshots do not use.
+ */
+static uint64_t
+snapreserv_unused(uint64_t reserved, uint64_t usedsnap)
+{
+	return (reserved > usedsnap ? reserved - usedsnap : 0);
+}
+
+/*
+ * Read the snapshot reservation from disk.  The unused part of it has been
+ * charged to DD_USED_REFRSRV, so a value which does not fit there can not be
+ * right.  Trusting it would underflow the accounting; use what does fit.
+ */
+static int
+dsl_dir_load_snapreserv(dsl_dir_t *dd)
+{
+	const uint64_t *bd = dsl_dir_phys(dd)->dd_used_breakdown;
+	uint64_t reserved, limit;
+	int err;
+
+	err = zap_lookup(dd->dd_pool->dp_meta_objset, dd->dd_object,
+	    DD_FIELD_SNAP_RESERVED, sizeof (uint64_t), 1, &reserved);
+	if (err == ENOENT)
+		return (0);
+	if (err != 0)
+		return (err);
+
+	limit = bd[DD_USED_SNAP] + bd[DD_USED_REFRSRV];
+	if (snapreserv_unused(reserved, bd[DD_USED_SNAP]) >
+	    bd[DD_USED_REFRSRV]) {
+		zfs_dbgmsg("dsl_dir %llu: snapshot reservation %llu exceeds "
+		    "the %llu accounted for", (u_longlong_t)dd->dd_object,
+		    (u_longlong_t)reserved, (u_longlong_t)limit);
+		reserved = limit;
+	}
+	dd->dd_snap_reserved = reserved;
+	return (0);
 }
 
 int
@@ -211,6 +277,10 @@ dsl_dir_hold_obj(dsl_pool_t *dp, uint64_t ddobj,
 			} else if (err != ENOENT) {
 				goto errout;
 			}
+
+			err = dsl_dir_load_snapreserv(dd);
+			if (err != 0)
+				goto errout;
 		}
 
 		if (dsl_dir_phys(dd)->dd_parent_obj) {
@@ -1047,7 +1117,29 @@ dsl_dir_get_usedds(dsl_dir_t *dd)
 uint64_t
 dsl_dir_get_usedrefreserv(dsl_dir_t *dd)
 {
-	return (dsl_dir_phys(dd)->dd_used_breakdown[DD_USED_REFRSRV]);
+	return (dsl_dir_phys(dd)->dd_used_breakdown[DD_USED_REFRSRV] -
+	    dsl_dir_get_usedsnapreserv(dd));
+}
+
+uint64_t
+dsl_dir_get_usedsnapreserv(dsl_dir_t *dd)
+{
+	return (snapreserv_unused(dd->dd_snap_reserved,
+	    dsl_dir_get_usedsnap(dd)));
+}
+
+/*
+ * How much more space will the snapshot reservation be charged for if the
+ * snapshots lose snap_lost bytes?
+ */
+uint64_t
+dsl_dir_snapreserv_growth(dsl_dir_t *dd, uint64_t snap_lost)
+{
+	uint64_t usedsnap = dsl_dir_get_usedsnap(dd);
+
+	return (snapreserv_unused(dd->dd_snap_reserved,
+	    usedsnap - MIN(usedsnap, snap_lost)) -
+	    dsl_dir_get_usedsnapreserv(dd));
 }
 
 uint64_t
@@ -1101,6 +1193,8 @@ dsl_dir_stats(dsl_dir_t *dd, nvlist_t *nv)
 	    dsl_dir_get_quota(dd));
 	dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_RESERVATION,
 	    dsl_dir_get_reservation(dd));
+	dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_SNAPRESERVATION,
+	    dd->dd_snap_reserved);
 	dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_LOGICALUSED,
 	    dsl_dir_get_logicalused(dd));
 	if (dsl_dir_phys(dd)->dd_flags & DD_FLAG_USED_BREAKDOWN) {
@@ -1110,6 +1204,8 @@ dsl_dir_stats(dsl_dir_t *dd, nvlist_t *nv)
 		    dsl_dir_get_usedds(dd));
 		dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_USEDREFRESERV,
 		    dsl_dir_get_usedrefreserv(dd));
+		dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_USEDSNAPRESERV,
+		    dsl_dir_get_usedsnapreserv(dd));
 		dsl_prop_nvlist_add_uint64(nv, ZFS_PROP_USEDCHILD,
 		    dsl_dir_get_usedchild(dd));
 	}
@@ -1566,12 +1662,26 @@ dsl_dir_lock_enter(dsl_dir_t *dd, boolean_t nested)
 	}
 }
 
+/*
+ * By how much does the charge for the snapshot reservation change when the
+ * space used by snapshots changes by delta?
+ */
+static int64_t
+snapreserv_delta(dsl_dir_t *dd, int64_t delta)
+{
+	uint64_t usedsnap = dsl_dir_get_usedsnap(dd);
+
+	ASSERT(MUTEX_HELD(&dd->dd_lock));
+	return (snapreserv_unused(dd->dd_snap_reserved, usedsnap + delta) -
+	    snapreserv_unused(dd->dd_snap_reserved, usedsnap));
+}
+
 static void
 dsl_dir_diduse_space_impl(dsl_dir_t *dd, dd_used_t type,
     int64_t used, int64_t compressed, int64_t uncompressed,
     boolean_t nested, dmu_tx_t *tx)
 {
-	int64_t accounted_delta;
+	int64_t accounted_delta, rsrv_delta = 0;
 
 	ASSERT(dmu_tx_is_syncing(tx));
 	ASSERT(type < DD_USED_NUM);
@@ -1589,18 +1699,23 @@ dsl_dir_diduse_space_impl(dsl_dir_t *dd, dd_used_t type,
 	if (needlock)
 		dsl_dir_lock_enter(dd, nested);
 	dsl_dir_phys_t *ddp = dsl_dir_phys(dd);
-	accounted_delta = parent_delta(dd, ddp->dd_used_bytes, used);
-	ASSERT(used >= 0 || ddp->dd_used_bytes >= -used);
+	if (type == DD_USED_SNAP)
+		rsrv_delta = snapreserv_delta(dd, used);
+	accounted_delta = parent_delta(dd, ddp->dd_used_bytes,
+	    used + rsrv_delta);
+	ASSERT(used + rsrv_delta >= 0 ||
+	    ddp->dd_used_bytes >= -(used + rsrv_delta));
 	ASSERT(compressed >= 0 || ddp->dd_compressed_bytes >= -compressed);
 	ASSERT(uncompressed >= 0 ||
 	    ddp->dd_uncompressed_bytes >= -uncompressed);
-	ddp->dd_used_bytes += used;
+	ddp->dd_used_bytes += used + rsrv_delta;
 	ddp->dd_uncompressed_bytes += uncompressed;
 	ddp->dd_compressed_bytes += compressed;
 
 	if (ddp->dd_flags & DD_FLAG_USED_BREAKDOWN) {
 		ASSERT(used >= 0 || ddp->dd_used_breakdown[type] >= -used);
 		ddp->dd_used_breakdown[type] += used;
+		ddp->dd_used_breakdown[DD_USED_REFRSRV] += rsrv_delta;
 #ifdef ZFS_DEBUG
 		{
 			dd_used_t t;
@@ -1617,7 +1732,8 @@ dsl_dir_diduse_space_impl(dsl_dir_t *dd, dd_used_t type,
 	if (dd->dd_parent != NULL) {
 		dsl_dir_diduse_transfer_space_impl(dd->dd_parent,
 		    accounted_delta, compressed, uncompressed,
-		    used, DD_USED_CHILD_RSRV, DD_USED_CHILD, nested, tx);
+		    used + rsrv_delta, DD_USED_CHILD_RSRV, DD_USED_CHILD,
+		    nested, tx);
 	}
 }
 
@@ -1633,9 +1749,12 @@ void
 dsl_dir_transfer_space(dsl_dir_t *dd, int64_t delta,
     dd_used_t oldtype, dd_used_t newtype, dmu_tx_t *tx)
 {
+	int64_t rsrv_delta = 0;
+
 	ASSERT(dmu_tx_is_syncing(tx));
 	ASSERT(oldtype < DD_USED_NUM);
 	ASSERT(newtype < DD_USED_NUM);
+	ASSERT3U(oldtype, !=, DD_USED_SNAP);
 
 	dsl_dir_phys_t *ddp = dsl_dir_phys(dd);
 	if (delta == 0 ||
@@ -1648,9 +1767,16 @@ dsl_dir_transfer_space(dsl_dir_t *dd, int64_t delta,
 	    ddp->dd_used_breakdown[oldtype] >= delta :
 	    ddp->dd_used_breakdown[newtype] >= -delta);
 	ASSERT(ddp->dd_used_bytes >= ABS(delta));
+	if (newtype == DD_USED_SNAP)
+		rsrv_delta = snapreserv_delta(dd, delta);
 	ddp->dd_used_breakdown[oldtype] -= delta;
 	ddp->dd_used_breakdown[newtype] += delta;
 	mutex_exit(&dd->dd_lock);
+
+	if (rsrv_delta != 0) {
+		dsl_dir_diduse_space(dd, DD_USED_REFRSRV, rsrv_delta, 0, 0,
+		    tx);
+	}
 }
 
 static void
@@ -1663,6 +1789,9 @@ dsl_dir_diduse_transfer_space_impl(dsl_dir_t *dd, int64_t used,
 	ASSERT(dmu_tx_is_syncing(tx));
 	ASSERT(oldtype < DD_USED_NUM);
 	ASSERT(newtype < DD_USED_NUM);
+	/* These have to adjust the snapshot reservation, which we do not. */
+	ASSERT3U(oldtype, !=, DD_USED_SNAP);
+	ASSERT3U(newtype, !=, DD_USED_SNAP);
 
 	dmu_buf_will_dirty(dd->dd_dbuf, tx);
 
@@ -1927,6 +2056,132 @@ dsl_dir_set_reservation(const char *ddname, zprop_source_t source,
 
 	return (dsl_sync_task(ddname, dsl_dir_set_reservation_check,
 	    dsl_dir_set_reservation_sync, &ddsqra, 0,
+	    ZFS_SPACE_CHECK_EXTRA_RESERVED));
+}
+
+static int
+dsl_dir_set_snapreservation_check(void *arg, dmu_tx_t *tx)
+{
+	dsl_dir_set_qr_arg_t *ddsqra = arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_dataset_t *ds;
+	dsl_dir_t *dd;
+	uint64_t newval, newcharge, oldcharge;
+	int error;
+
+	if (!spa_feature_is_enabled(dp->dp_spa,
+	    SPA_FEATURE_SNAPSHOT_RESERVATION))
+		return (SET_ERROR(ENOTSUP));
+
+	error = dsl_dataset_hold(dp, ddsqra->ddsqra_name, FTAG, &ds);
+	if (error != 0)
+		return (error);
+	dd = ds->ds_dir;
+
+	if (ds->ds_is_snapshot) {
+		error = SET_ERROR(EINVAL);
+		goto out;
+	}
+
+	/* We need to know how much space the snapshots use. */
+	if (!(dsl_dir_phys(dd)->dd_flags & DD_FLAG_USED_BREAKDOWN)) {
+		error = SET_ERROR(ENOTSUP);
+		goto out;
+	}
+
+	error = dsl_prop_predict(dd,
+	    zfs_prop_to_name(ZFS_PROP_SNAPRESERVATION),
+	    ddsqra->ddsqra_source, ddsqra->ddsqra_value, &newval);
+	if (error != 0)
+		goto out;
+
+	/*
+	 * If we are doing the preliminary check in open context, the
+	 * space estimates may be inaccurate.
+	 */
+	if (!dmu_tx_is_syncing(tx))
+		goto out;
+
+	mutex_enter(&dd->dd_lock);
+	oldcharge = dsl_dir_get_usedsnapreserv(dd);
+	newcharge = snapreserv_unused(newval, dsl_dir_get_usedsnap(dd));
+	mutex_exit(&dd->dd_lock);
+
+	if (newcharge > oldcharge && newcharge - oldcharge >
+	    dsl_dir_space_available(dd, NULL, 0, B_TRUE))
+		error = SET_ERROR(ENOSPC);
+out:
+	dsl_dataset_rele(ds, FTAG);
+	return (error);
+}
+
+void
+dsl_dir_set_snapreservation_sync_impl(dsl_dir_t *dd, uint64_t value,
+    dmu_tx_t *tx)
+{
+	objset_t *mos = dd->dd_pool->dp_meta_objset;
+	spa_t *spa = dd->dd_pool->dp_spa;
+	uint64_t old = dd->dd_snap_reserved;
+	int64_t delta;
+
+	if (value == old)
+		return;
+
+	if (value == 0) {
+		VERIFY0(zap_remove(mos, dd->dd_object, DD_FIELD_SNAP_RESERVED,
+		    tx));
+		spa_feature_decr(spa, SPA_FEATURE_SNAPSHOT_RESERVATION, tx);
+	} else {
+		dsl_dir_zapify(dd, tx);
+		VERIFY0(zap_update(mos, dd->dd_object, DD_FIELD_SNAP_RESERVED,
+		    sizeof (value), 1, &value, tx));
+		if (old == 0) {
+			spa_feature_incr(spa,
+			    SPA_FEATURE_SNAPSHOT_RESERVATION, tx);
+		}
+	}
+
+	dmu_buf_will_dirty(dd->dd_dbuf, tx);
+	mutex_enter(&dd->dd_lock);
+	delta = snapreserv_unused(value, dsl_dir_get_usedsnap(dd)) -
+	    dsl_dir_get_usedsnapreserv(dd);
+	dd->dd_snap_reserved = value;
+	/* Our dd_lock nests the locks of our ancestors. */
+	dsl_dir_diduse_space_impl(dd, DD_USED_REFRSRV, delta, 0, 0, B_TRUE, tx);
+	mutex_exit(&dd->dd_lock);
+}
+
+static void
+dsl_dir_set_snapreservation_sync(void *arg, dmu_tx_t *tx)
+{
+	dsl_dir_set_qr_arg_t *ddsqra = arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	const char *name = zfs_prop_to_name(ZFS_PROP_SNAPRESERVATION);
+	dsl_dataset_t *ds;
+	uint64_t newval;
+
+	VERIFY0(dsl_dataset_hold(dp, ddsqra->ddsqra_name, FTAG, &ds));
+
+	dsl_prop_set_sync_impl(ds, name, ddsqra->ddsqra_source,
+	    sizeof (ddsqra->ddsqra_value), 1, &ddsqra->ddsqra_value, tx);
+	VERIFY0(dsl_prop_get_int_ds(ds, name, &newval));
+
+	dsl_dir_set_snapreservation_sync_impl(ds->ds_dir, newval, tx);
+	dsl_dataset_rele(ds, FTAG);
+}
+
+int
+dsl_dir_set_snapreservation(const char *ddname, zprop_source_t source,
+    uint64_t snapreservation)
+{
+	dsl_dir_set_qr_arg_t ddsqra;
+
+	ddsqra.ddsqra_name = ddname;
+	ddsqra.ddsqra_source = source;
+	ddsqra.ddsqra_value = snapreservation;
+
+	return (dsl_sync_task(ddname, dsl_dir_set_snapreservation_check,
+	    dsl_dir_set_snapreservation_sync, &ddsqra, 0,
 	    ZFS_SPACE_CHECK_EXTRA_RESERVED));
 }
 

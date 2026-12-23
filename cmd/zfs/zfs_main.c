@@ -2545,7 +2545,8 @@ zfs_do_inherit(int argc, char **argv)
 			if (prop == ZFS_PROP_QUOTA ||
 			    prop == ZFS_PROP_RESERVATION ||
 			    prop == ZFS_PROP_REFQUOTA ||
-			    prop == ZFS_PROP_REFRESERVATION) {
+			    prop == ZFS_PROP_REFRESERVATION ||
+			    prop == ZFS_PROP_SNAPRESERVATION) {
 				(void) fprintf(stderr, "use 'zfs set "
 				    "%s=none' to clear\n", propname);
 				(void) fprintf(stderr, "use 'zfs "

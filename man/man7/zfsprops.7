@@ -86,7 +86,7 @@ The following native properties consist of read-only statistics about the
 dataset.
 These properties can be neither set, nor inherited.
 Native properties apply to all dataset types unless otherwise noted.
-.Bl -tag -width "usedbyrefreservation"
+.Bl -tag -width "usedbysnapreservation"
 .It Sy available
 The amount of space available to the dataset and all its children, assuming that
 there is no other activity in the pool.
@@ -393,6 +393,7 @@ Specifically,
 .Sy usedbychildren No +
 .Sy usedbydataset No +
 .Sy usedbyrefreservation No +
+.Sy usedbysnapreservation No +
 .Sy usedbysnapshots .
 These properties are only available for datasets created on
 .Nm zpool
@@ -414,6 +415,10 @@ The amount of space used by a
 set on this dataset, which would be freed if the
 .Sy refreservation
 was removed.
+.It Sy usedbysnapreservation
+The part of the
+.Sy snapreservation
+set on this dataset that its snapshots do not use yet.
 .It Sy usedbysnapshots
 The amount of space consumed by snapshots of this dataset.
 In particular, it is the amount of space that would be freed if all of this
@@ -1790,6 +1795,47 @@ section for more information about sparse volumes.
 .Pp
 This property can also be referred to by its shortened column name,
 .Sy refreserv .
+.It Sy snapreservation Ns = Ns Ar size Ns | Ns Sy none
+The minimum amount of space guaranteed to the snapshots of a dataset, not
+including the snapshots of its descendants.
+As long as
+.Sy usedbysnapshots
+is below this value, the rest of it is accounted for in the space used by the
+dataset and by its parents, and counts against their quotas and reservations.
+It is not available to the dataset itself or to its descendants.
+.Pp
+Freeing or overwriting data that a snapshot references moves it from the
+dataset to the reservation, so the space becomes available to the dataset
+again.
+As always, overwriting takes some available space to begin with, which can be
+kept ready with
+.Sy reservation
+or
+.Sy refreservation .
+Snapshots are not limited to the reservation.
+Once they use more, they take up the space available to the dataset, and no
+snapshot is destroyed.
+Destroying snapshots fills the reservation up again before any space becomes
+available.
+.Pp
+If every dataset being snapshotted has an unused part of its reservation left,
+the snapshots can be taken when no space is available in the pool.
+.Pp
+The reservation stays with the dataset when a clone of it is promoted, even
+though the snapshots move to the clone.
+.Sy zfs promote
+and
+.Sy zfs rollback
+fail if there is not enough space to fill the reservation up again.
+.Pp
+This property is not inherited, and requires the
+.Sy snapshot_reservation
+pool feature to be enabled.
+See
+.Xr zpool-features 7 .
+.Pp
+This property can also be referred to by its shortened column name,
+.Sy snapreserv .
 .It Sy relatime Ns = Ns Sy on Ns | Ns Sy off
 Controls the manner in which the access time is updated when
 .Sy atime Ns = Ns Sy on
