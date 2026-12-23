@@ -1,0 +1,22 @@
+name: posix-acl-mask-warnings
+on: push
+jobs:
+  w:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env: { SHA: 204d9a62039b78714199e4e77b03d07618af1f3e }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get -qq update; sudo apt-get -qq install -y libelf-dev flex bison bc libssl-dev sparse codespell > /dev/null
+          sudo apt-get -qq remove -y sparse > /dev/null; git clone -q --depth 1 https://git.kernel.org/pub/scm/devel/sparse/sparse.git ../sparse; make -s -C ../sparse -j4 HAVE_LLVM=no HAVE_SQLITE=no HAVE_GTK=no > ../sp.log 2>&1 || tail ../sp.log; export PATH=$(realpath ../sparse):$PATH; sparse --version
+          git init -q ../l; cd ../l
+          for i in 1 2 3; do git fetch -q --depth 1 https://github.com/torvalds/linux $SHA && break; sleep 10; done
+          git checkout -q FETCH_HEAD; git config user.name "Showta Ishizaki"; git config user.email zakinko@snowrabbit.org
+          make -s allmodconfig; scripts/config -d WERROR; make -s olddefconfig; make -s -j$(nproc) prepare
+          b() { rm -f fs/namei.o; make V=1 W=123 C=2 CF=-Wsparse-all fs/namei.o > ../w$1 2>&1; echo "rc $?"; ls -l fs/namei.o; grep -vE "^ *(gcc|make|sparse|set)|warning:" ../w$1 | grep -iE "error|\*\*\*|not found" | head;  grep -c -- '-Wextra' ../w$1; grep -cE '(^|[ ;])sparse .*namei.c' ../w$1; grep -E 'fs/namei.c:[0-9:]* (warning|error)' ../w$1 | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort | uniq -c > ../s$1; wc -l ../s$1; }
+          set +e
+          b 0; python3 $GITHUB_WORKSPACE/af/fix.py; git commit -q -F $GITHUB_WORKSPACE/af/msg fs/namei.c; b 1
+          sparse --version; grep -in sparse ../w1 | cut -c1-160 | head -5; grep -c 'CHECK' ../w1; make W=1 C=2 CHECK='sparse -v' fs/namei.o 2>&1 | grep -i 'check\|namei.c' | cut -c1-200 | head -20
+          diff ../s0 ../s1 && echo same warnings
+          git format-patch -1 -o ..; cat ../0001*; scripts/checkpatch.pl --strict --codespell ../0001*; scripts/get_maintainer.pl ../0001*

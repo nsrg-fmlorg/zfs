@@ -1,0 +1,19 @@
+fs: check the POSIX ACL if only others have access
+
+acl_permission_check() skips the ACL if the group bits of the mode are
+all clear, as they are the mask of the ACL and nobody whom the ACL names
+can have any access then. But it goes on with the bits for others, and
+gives those to the users and groups that the ACL names:
+
+  $ setfacl -m u:1001:--- file
+  $ chmod 604 file
+
+User 1001 can read the file. The algorithm in acl(5) only gets to
+ACL_OTHER if no other entry matches.
+
+Only skip the ACL if others have no access either. The result is the same
+with and without the ACL then. This only makes a difference for files with
+access for others and none for the group. The ACL is now looked up for
+those as well, and it is cached in the inode if there is none.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
