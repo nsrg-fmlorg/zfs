@@ -1081,6 +1081,22 @@ with
 .Sy root
 as the vdev name which is an alias for
 .Sy root-0 .
+.
+.feature org.openzfs worm yes extensible_dataset
+This feature lets a file be committed as WORM
+.Pq write once, read many :
+its contents, attributes and name can then no longer be changed, and it cannot
+be removed until its retention period has passed.
+.Pp
+An implementation that does not know this feature would ignore the retention,
+so it can only import such a pool read-only.
+.Pp
+This feature becomes
+.Sy active
+when WORM is first enabled on a dataset, and returns to being
+.Sy enabled
+once all datasets on which it has ever been enabled are destroyed.
+.
 .feature org.openzfs zilsaxattr yes extensible_dataset
 This feature enables
 .Sy xattr Ns = Ns Sy sa
