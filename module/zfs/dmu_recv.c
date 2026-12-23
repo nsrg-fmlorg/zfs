@@ -5800,6 +5800,8 @@ dmu_recv_end_check(void *arg, dmu_tx_t *tx)
 		}
 
 		error = dsl_worm_recv_end_check(origin_head, drc->drc_ds);
+		if (error == 0)
+			error = dsl_worm_log_ds_check(drc->drc_ds);
 		if (error != 0) {
 			dsl_dataset_rele(origin_head, FTAG);
 			return (error);
@@ -5830,6 +5832,8 @@ dmu_recv_end_check(void *arg, dmu_tx_t *tx)
 	} else {
 		error = dsl_dataset_snapshot_check_impl(drc->drc_ds,
 		    drc->drc_tosnap, tx, B_TRUE, 1, drc->drc_cred);
+		if (error == 0)
+			error = dsl_worm_log_ds_check(drc->drc_ds);
 	}
 	return (error);
 }
@@ -5900,6 +5904,7 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 		 */
 		drc->drc_os = NULL;
 
+		dsl_worm_log_ds(origin_head, "receive", drc->drc_worm_log, tx);
 		dsl_dataset_snapshot_sync_impl(origin_head,
 		    drc->drc_tosnap, drc->drc_drrb->drr_creation_time, tx);
 
@@ -5927,6 +5932,7 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 
 		if (drc->drc_featureflags & DMU_BACKUP_FEATURE_WORM)
 			dsl_worm_recv_end_sync(ds, ds, drc->drc_worm_clock, tx);
+		dsl_worm_log_ds(ds, "receive", drc->drc_worm_log, tx);
 
 		dsl_dataset_snapshot_sync_impl(ds, drc->drc_tosnap,
 		    drc->drc_drrb->drr_creation_time, tx);
@@ -6044,6 +6050,9 @@ dmu_recv_end(dmu_recv_cookie_t *drc, void *owner)
 	int error;
 
 	drc->drc_owner = owner;
+	drc->drc_worm_log = dsl_worm_log_begin("receive");
+	fnvlist_add_string(drc->drc_worm_log, ZFS_WORM_LOG_SNAPSHOT,
+	    drc->drc_tosnap);
 
 	if (drc->drc_newfs)
 		error = dmu_recv_new_end(drc);
@@ -6063,6 +6072,8 @@ dmu_recv_end(dmu_recv_cookie_t *drc, void *owner)
 		kmem_strfree(snapname);
 	}
 
+	fnvlist_free(drc->drc_worm_log);
+	drc->drc_worm_log = NULL;
 	crfree(drc->drc_cred);
 	drc->drc_cred = NULL;
 

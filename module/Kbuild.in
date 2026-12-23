@@ -375,6 +375,7 @@ ZFS_OBJS := \
 	dsl_synctask.o \
 	dsl_userhold.o \
 	dsl_worm.o \
+	dsl_worm_log.o \
 	edonr_zfs.o \
 	fm.o \
 	gzip.o \

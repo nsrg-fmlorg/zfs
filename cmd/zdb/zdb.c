@@ -9343,6 +9343,10 @@ dump_mos_leaks(spa_t *spa)
 	int rv = 0;
 	objset_t *mos = spa->spa_meta_objset;
 	dsl_pool_t *dp = spa->spa_dsl_pool;
+	uint64_t worm_log = 0;
+
+	(void) zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT, DMU_POOL_WORM_LOG,
+	    sizeof (worm_log), 1, &worm_log);
 
 	/* Visit and mark all referenced objects in the MOS */
 
@@ -9355,6 +9359,7 @@ dump_mos_leaks(spa_t *spa)
 	mos_obj_refd(spa->spa_feat_for_read_obj);
 	mos_obj_refd(spa->spa_feat_for_write_obj);
 	mos_obj_refd(spa->spa_history);
+	mos_obj_refd(worm_log);
 	mos_obj_refd(spa->spa_errlog_last);
 	mos_obj_refd(spa->spa_errlog_scrub);
 

@@ -2581,9 +2581,8 @@ zfs_zaccess_delete(znode_t *dzp, znode_t *zp, cred_t *cr)
 	    (dzp->z_pflags & ZFS_APPENDONLY))
 		return (SET_ERROR(EPERM));
 
-	/* An extended attribute only goes away together with its file. */
-	if (zfs_worm_retained(zp) || zfs_worm_frozen(dzp))
-		return (SET_ERROR(EPERM));
+	if ((zp_error = zfs_worm_check_remove(dzp, zp)) != 0)
+		return (zp_error);
 
 	/*
 	 * First row

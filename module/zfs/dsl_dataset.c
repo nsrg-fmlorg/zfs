@@ -3400,6 +3400,8 @@ dsl_dataset_rollback_check(void *arg, dmu_tx_t *tx)
 	}
 
 	error = dsl_worm_rollback_check(ds);
+	if (error == 0)
+		error = dsl_worm_log_ds_check(ds);
 	if (error != 0) {
 		dsl_dataset_rele(ds, FTAG);
 		return (error);
@@ -3455,6 +3457,7 @@ dsl_dataset_rollback_sync(void *arg, dmu_tx_t *tx)
 
 	dsl_dataset_name(ds->ds_prev, namebuf);
 	fnvlist_add_string(ddra->ddra_result, "target", namebuf);
+	dsl_worm_log_ds(ds, "rollback", ddra->ddra_worm_log, tx);
 
 	cloneobj = dsl_dataset_create_sync(ds->ds_dir, "%rollback",
 	    ds->ds_prev, DS_CREATE_FLAG_NODIRTY, kcred, NULL, tx);
@@ -3488,15 +3491,19 @@ dsl_dataset_rollback(const char *fsname, const char *tosnap, void *owner,
     nvlist_t *result)
 {
 	dsl_dataset_rollback_arg_t ddra;
+	int error;
 
 	ddra.ddra_fsname = fsname;
 	ddra.ddra_tosnap = tosnap;
 	ddra.ddra_owner = owner;
 	ddra.ddra_result = result;
+	ddra.ddra_worm_log = dsl_worm_log_begin("rollback");
 
-	return (dsl_sync_task(fsname, dsl_dataset_rollback_check,
-	    dsl_dataset_rollback_sync, &ddra,
-	    1, ZFS_SPACE_CHECK_RESERVED));
+	error = dsl_sync_task(fsname, dsl_dataset_rollback_check,
+	    dsl_dataset_rollback_sync, &ddra, 1, ZFS_SPACE_CHECK_RESERVED);
+	fnvlist_free(ddra.ddra_worm_log);
+
+	return (error);
 }
 
 int

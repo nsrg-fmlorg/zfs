@@ -2089,3 +2089,22 @@ lzc_wait_inject(uint64_t *state, hrtime_t timeout)
 
 	return (error);
 }
+
+/*
+ * Read a part of the WORM log of a pool, beginning at offset.  If successful,
+ * the caller has to free the result, which has the keys ZFS_WORM_LOG_END and,
+ * unless that is where offset is, ZFS_WORM_LOG_DATA.  Records can cross the
+ * end of a part.
+ */
+int
+lzc_worm_log(const char *pool, uint64_t offset, nvlist_t **result)
+{
+	nvlist_t *args = fnvlist_alloc();
+	int error;
+
+	fnvlist_add_uint64(args, ZFS_WORM_LOG_OFFSET, offset);
+	error = lzc_ioctl(ZFS_IOC_WORM_LOG, pool, args, result);
+	fnvlist_free(args);
+
+	return (error);
+}

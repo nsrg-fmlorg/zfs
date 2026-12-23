@@ -70,13 +70,13 @@ function worm_pool_destroy # pool ...
 # Do not write through the page cache of a previous file.
 function worm_mkfile # path
 {
-	log_must dd if=/dev/urandom of=$1 bs=128k count=2 2>/dev/null
+	log_must dd if=/dev/urandom of="$1" bs=128k count=2 2>/dev/null
 }
 
 function worm_mkcommitted # path period
 {
-	worm_mkfile $1
-	log_must zfs worm commit -r $2 $1
+	worm_mkfile "$1"
+	log_must zfs worm commit -r $2 "$1"
 }
 
 function worm_state # path
@@ -128,4 +128,13 @@ function worm_verify # path expected-print
 	typeset now="$(worm_print $1)"
 
 	[[ "$now" == "$2" ]] || log_fail "$1 has changed: '$2', now '$now'"
+}
+
+#
+# How many successful operations of a kind the log has.
+#
+function worm_log_count # pool operation dataset
+{
+	zfs worm log $1 | awk -v op=$2 -v ds=$3 \
+	    '$4 == op && $5 == "ok" && $6 == ds { n++ } END { print n + 0 }'
 }

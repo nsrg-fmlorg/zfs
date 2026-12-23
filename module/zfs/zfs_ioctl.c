@@ -3742,8 +3742,12 @@ zfs_create_cb(objset_t *os, void *arg, cred_t *cr, dmu_tx_t *tx)
 	zfs_creat_t *zct = arg;
 
 	zfs_create_fs(os, cr, zct->zct_zplprops, tx);
-	if (nvlist_exists(zct->zct_zplprops, zfs_prop_to_name(ZFS_PROP_WORM)))
+	if (nvlist_exists(zct->zct_zplprops,
+	    zfs_prop_to_name(ZFS_PROP_WORM))) {
 		dsl_worm_enable_sync(dmu_objset_ds(os), tx);
+		dsl_worm_log_ds(dmu_objset_ds(os), "create",
+		    zct->zct_worm_log, tx);
+	}
 }
 
 #define	ZFS_PROP_UNDEFINED	((uint64_t)-1)
@@ -3776,10 +3780,14 @@ zfs_fill_wormprops(objset_t *os, nvlist_t *createprops, nvlist_t *zplprops)
 			return (error);
 		if (!dsl_worm_prop_valid(props[i], val))
 			return (SET_ERROR(EINVAL));
-		if (props[i] == ZFS_PROP_WORM && val != ZFS_WORM_OFF &&
-		    (os == NULL || !spa_feature_is_enabled(
-		    dmu_objset_spa(os), SPA_FEATURE_WORM)))
-			return (SET_ERROR(ENOTSUP));
+		if (props[i] == ZFS_PROP_WORM && val != ZFS_WORM_OFF) {
+			if (os == NULL || !spa_feature_is_enabled(
+			    dmu_objset_spa(os), SPA_FEATURE_WORM))
+				return (SET_ERROR(ENOTSUP));
+			error = dsl_worm_log_check(dmu_objset_spa(os));
+			if (error != 0)
+				return (error);
+		}
 		if (val != 0)
 			fnvlist_add_uint64(zplprops, name, val);
 	}
@@ -4122,8 +4130,10 @@ zfs_ioc_create(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		return (error);
 	}
 
+	zct.zct_worm_log = dsl_worm_log_begin("create");
 	error = dmu_objset_create(fsname, type,
 	    is_insensitive ? DS_FLAG_CI_DATASET : 0, dcp, cbfunc, &zct);
+	fnvlist_free(zct.zct_worm_log);
 
 	nvlist_free(zct.zct_zplprops);
 	dsl_crypto_params_free(dcp, !!error);
@@ -7749,6 +7759,48 @@ zfs_ioc_send_space(const char *snapname, nvlist_t *innvl, nvlist_t *outnvl)
  *
  * onvl is unused
  */
+/*
+ * innvl: {
+ *     "offset" -> where to start (uint64)
+ * }
+ *
+ * outnvl: {
+ *     "end" -> where the log ends (uint64)
+ *     "data" -> a part of the log, unless there is nothing left (byte array)
+ * }
+ */
+static const zfs_ioc_key_t zfs_keys_worm_log[] = {
+	{ZFS_WORM_LOG_OFFSET,	DATA_TYPE_UINT64,	0},
+};
+
+static int
+zfs_ioc_worm_log(const char *pool, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	uint64_t offset = fnvlist_lookup_uint64(innvl, ZFS_WORM_LOG_OFFSET);
+	uint64_t size = SPA_OLD_MAXBLOCKSIZE;
+	uint64_t end;
+	uint8_t *buf;
+	spa_t *spa;
+	int error;
+
+	if ((error = spa_open(pool, &spa, FTAG)) != 0)
+		return (error);
+
+	buf = vmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
+	error = dsl_worm_log_read(spa, offset, &size, buf, &end);
+	if (error == 0) {
+		fnvlist_add_uint64(outnvl, ZFS_WORM_LOG_END, end);
+		if (size != 0) {
+			fnvlist_add_uint8_array(outnvl, ZFS_WORM_LOG_DATA, buf,
+			    size);
+		}
+	}
+	vmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+	spa_close(spa, FTAG);
+
+	return (error);
+}
+
 static const zfs_ioc_key_t zfs_keys_pool_sync[] = {
 	{"force",	DATA_TYPE_BOOLEAN_VALUE,	0},
 };
@@ -8220,6 +8272,10 @@ zfs_ioctl_init(void)
 	    zfs_ioc_pool_sync, zfs_secpolicy_none, POOL_NAME,
 	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_FALSE, B_FALSE,
 	    zfs_keys_pool_sync, ARRAY_SIZE(zfs_keys_pool_sync));
+	zfs_ioctl_register("worm_log", ZFS_IOC_WORM_LOG,
+	    zfs_ioc_worm_log, zfs_secpolicy_config, POOL_NAME,
+	    POOL_CHECK_SUSPENDED, B_FALSE, B_FALSE,
+	    zfs_keys_worm_log, ARRAY_SIZE(zfs_keys_worm_log));
 	zfs_ioctl_register("condense", ZFS_IOC_POOL_CONDENSE,
 	    zfs_ioc_pool_condense, zfs_secpolicy_none, POOL_NAME,
 	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_FALSE, B_FALSE,

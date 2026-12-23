@@ -116,6 +116,16 @@ int dsl_worm_recv_end_check(struct dsl_dataset *head,
 void dsl_worm_recv_end_sync(struct dsl_dataset *ds, struct dsl_dataset *newds,
     uint64_t clock, struct dmu_tx *tx);
 
+int dsl_worm_log_check(struct spa *spa);
+int dsl_worm_log_ds_check(struct dsl_dataset *ds);
+nvlist_t *dsl_worm_log_begin(const char *op);
+void dsl_worm_log_end(struct dsl_dataset *ds, nvlist_t *nvl, int result,
+    struct dmu_tx *tx);
+void dsl_worm_log_ds(struct dsl_dataset *ds, const char *op,
+    const nvlist_t *nvl, struct dmu_tx *tx);
+int dsl_worm_log_read(struct spa *spa, uint64_t offset, uint64_t *size,
+    void *buf, uint64_t *end);
+
 #ifdef	__cplusplus
 }
 #endif

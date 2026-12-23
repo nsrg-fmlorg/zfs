@@ -2896,6 +2896,11 @@ After a crash the clock resumes from the last stored value, so this is the most
 by which a crash can lengthen a retention period.
 The clock is also stored when the pool is exported.
 .
+.It Sy zfs_worm_log_max_bytes Ns = Ns Sy 1073741824 Ns B Po 1 GiB Pc Pq u64
+Size at which the WORM log of a pool is full.
+Operations that need a record in it fail from then on, see
+.Xr zfs-worm 8 .
+.
 .It Sy zfs_xattr_compat Ns = Ns 0 Ns | Ns 1 Pq int
 Control the naming scheme used when setting new xattrs in the user namespace.
 If

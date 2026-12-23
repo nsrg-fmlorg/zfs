@@ -114,6 +114,7 @@ nodist_libzpool_la_SOURCES = \
 	module/zfs/dsl_synctask.c \
 	module/zfs/dsl_userhold.c \
 	module/zfs/dsl_worm.c \
+	module/zfs/dsl_worm_log.c \
 	module/zfs/edonr_zfs.c \
 	module/zfs/fm.c \
 	module/zfs/gzip.c \

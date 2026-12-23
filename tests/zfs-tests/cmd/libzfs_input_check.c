@@ -914,6 +914,18 @@ test_get_bookmark_props(const char *bookmark)
 }
 
 static void
+test_worm_log(const char *pool)
+{
+	nvlist_t *required = fnvlist_alloc();
+
+	fnvlist_add_uint64(required, ZFS_WORM_LOG_OFFSET, 0);
+
+	IOC_INPUT_TEST(ZFS_IOC_WORM_LOG, pool, required, NULL, 0);
+
+	nvlist_free(required);
+}
+
+static void
 test_wait(const char *pool)
 {
 	nvlist_t *required = fnvlist_alloc();
@@ -1060,6 +1072,7 @@ zfs_ioc_input_tests(const char *pool)
 	test_vdev_trim(pool);
 
 	test_wait(pool);
+	test_worm_log(pool);
 	test_wait_fs(dataset);
 
 	test_set_bootenv(pool);
@@ -1223,6 +1236,7 @@ validate_ioc_values(void)
 	CHECK(ZFS_IOC_BASE + 83 == ZFS_IOC_WAIT);
 	CHECK(ZFS_IOC_BASE + 84 == ZFS_IOC_WAIT_FS);
 	CHECK(ZFS_IOC_BASE + 87 == ZFS_IOC_POOL_SCRUB);
+	CHECK(ZFS_IOC_BASE + 92 == ZFS_IOC_WORM_LOG);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 1 == ZFS_IOC_EVENTS_NEXT);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 2 == ZFS_IOC_EVENTS_CLEAR);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 3 == ZFS_IOC_EVENTS_SEEK);

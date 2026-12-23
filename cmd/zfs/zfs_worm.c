@@ -301,6 +301,7 @@ typedef struct worm_command {
 
 static const worm_command_t worm_commands[] = {
 	{ "commit",	worm_do_commit },
+	{ "log",	zfs_worm_do_log },
 	{ "status",	worm_do_status },
 };
 

@@ -599,6 +599,7 @@ struct zfsvfs;
 typedef struct zfs_creat {
 	nvlist_t	*zct_zplprops;
 	nvlist_t	*zct_props;
+	nvlist_t	*zct_worm_log;
 } zfs_creat_t;
 
 extern int zfs_secpolicy_snapshot_perms(const char *, cred_t *);

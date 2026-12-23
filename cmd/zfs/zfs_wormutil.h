@@ -21,5 +21,6 @@
 #define	ZFS_WORM_USAGE	2
 
 int zfs_worm_command(int argc, char **argv);
+int zfs_worm_do_log(int argc, char **argv);
 
 #endif	/* _ZFS_WORMUTIL_H */

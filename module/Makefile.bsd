@@ -300,6 +300,7 @@ SRCS+=	abd.c \
 	dsl_synctask.c \
 	dsl_userhold.c \
 	dsl_worm.c \
+	dsl_worm_log.c \
 	edonr_zfs.c \
 	fm.c \
 	gzip.c \

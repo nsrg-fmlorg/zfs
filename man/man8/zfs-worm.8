@@ -27,6 +27,10 @@
 .Cm worm status
 .Op Fl p
 .Ar file Ns …
+.Nm zfs
+.Cm worm log
+.Op Fl c Ns | Ns Fl j
+.Ar pool
 .
 .Sh DESCRIPTION
 On a file system with the
@@ -84,6 +88,26 @@ retained.
 Print in a form for scripts: without a header, separated by tabs, and with the
 time at which the retention ends on the WORM clock of the file system instead of
 an estimated date.
+.El
+.It Xo
+.Nm zfs
+.Cm worm log
+.Op Fl c Ns | Ns Fl j
+.Ar pool
+.Xc
+Show the WORM log of the pool, see below.
+For every record there is a line with its number, the time according to the
+system clock, the user, the operation, the result, the file system, and then
+the names and values of whatever else there is.
+Control and non-ASCII characters in names are shown in octal, as in
+.Sy \e012 .
+The exit status is non-zero if the log is damaged.
+.Bl -tag -width "-c"
+.It Fl c
+Only check the log, and print how many records it has and the hash of the last
+one.
+.It Fl j
+Print the log in JSON format.
 .El
 .El
 .
@@ -148,6 +172,48 @@ Receiving an incremental stream fails if it would change or remove files that
 are still retained on the receiving side, even if they have expired where it was
 sent from.
 It can be received when they have expired on both sides.
+.Ss The log
+A pool with WORM file systems has a log of what was done to them:
+.Bl -tag -compact -offset 4n -width "autocommit"
+.It Sy commit , autocommit , extend
+A file was committed, or its retention was extended.
+.It Sy remove
+A committed file was removed after it had expired.
+.It Sy create
+A file system was created with the
+.Sy worm
+property set.
+.It Sy set
+One of the
+.Sy worm*
+properties was changed.
+.It Sy receive , rollback , destroy
+A stream was received into a file system, or it was rolled back or destroyed.
+.El
+.Pp
+A record is written together with the operation, so after a crash there is
+either both or neither.
+If the removal of a file is recovered from the intent log, its record has
+.Sy replay
+instead of the user.
+What was refused is not in the log.
+For file systems that are encrypted there is no path in the records, only the
+object number of the file, as the log itself is not encrypted.
+.Pp
+Each record has a SHA-256 hash of itself and the one before, so that records
+cannot be changed or taken out without a trace.
+Somebody who can write to the disks could still replace the whole log.
+To be able to notice that, keep the output of
+.Nm zfs Cm worm log Fl c
+somewhere else.
+.Pp
+Only privileged users can read the log, and nobody can remove anything from it.
+When it has reached
+.Sy zfs_worm_log_max_bytes ,
+see
+.Xr zfs 4 ,
+all of the above operations fail until that is raised.
+Destroying the pool, or rewinding it when it is imported, also affects the log.
 .Ss Limits
 The following is not prevented, not even in
 .Sy compliance

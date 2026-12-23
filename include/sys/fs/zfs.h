@@ -1735,6 +1735,7 @@ typedef enum zfs_ioc {
 	ZFS_IOC_DDT_PRUNE,			/* 0x5a59 */
 	ZFS_IOC_POOL_CONDENSE,			/* 0x5a5a */
 	ZFS_IOC_WAIT_INJECT,			/* 0x5a5b */
+	ZFS_IOC_WORM_LOG,			/* 0x5a5c */
 
 	/*
 	 * Per-platform (Optional) - 8/128 numbers reserved.
@@ -1834,6 +1835,46 @@ typedef struct zfs_worm_args {
 #define	ZFS_WORM_FOREVER		UINT64_MAX
 
 #define	ZFS_IOC_WORM		_IOWR(0x83, 4, zfs_worm_args_t)
+
+/*
+ * A record of the WORM log, in big endian.  It is followed by wlr_len bytes of
+ * an nvlist in XDR encoding, padded with zeroes to a multiple of 8.  The hash
+ * is the SHA-256 of all of that, taken while wlr_hash has the hash of the
+ * record before, or zeroes in the first one.
+ */
+typedef struct dsl_worm_log_rec {
+	uint64_t	wlr_len;
+	uint64_t	wlr_hash[4];
+} dsl_worm_log_rec_t;
+
+/* what every record has */
+#define	ZFS_WORM_LOG_SEQ	"seq"		/* counts from 0 */
+#define	ZFS_WORM_LOG_TXG	"txg"
+#define	ZFS_WORM_LOG_TIME	"time"		/* system clock */
+#define	ZFS_WORM_LOG_CLOCK	"worm_clock"	/* in seconds */
+#define	ZFS_WORM_LOG_OP		"operation"
+#define	ZFS_WORM_LOG_RESULT	"result"	/* errno, or 0 */
+#define	ZFS_WORM_LOG_UID	"uid"
+#define	ZFS_WORM_LOG_PID	"pid"
+#define	ZFS_WORM_LOG_COMMAND	"command"
+#define	ZFS_WORM_LOG_HOST	"host"
+#define	ZFS_WORM_LOG_DATASET	"dataset"
+#define	ZFS_WORM_LOG_GUID	"dataset_guid"
+/* what only some have */
+#define	ZFS_WORM_LOG_REPLAY	"replay"	/* from the ZIL */
+#define	ZFS_WORM_LOG_OBJECT	"object"
+#define	ZFS_WORM_LOG_PATH	"path"		/* in the dataset */
+#define	ZFS_WORM_LOG_PERIOD	"period"
+#define	ZFS_WORM_LOG_EXPIRY	"expiry"	/* on the WORM clock */
+#define	ZFS_WORM_LOG_PROPERTY	"property"
+#define	ZFS_WORM_LOG_OLD	"old"
+#define	ZFS_WORM_LOG_NEW	"new"
+#define	ZFS_WORM_LOG_SNAPSHOT	"snapshot"
+
+/* innvl and outnvl of ZFS_IOC_WORM_LOG */
+#define	ZFS_WORM_LOG_OFFSET	"offset"
+#define	ZFS_WORM_LOG_END	"end"
+#define	ZFS_WORM_LOG_DATA	"data"
 
 /*
  * ZFS-specific error codes used for returning descriptive errors

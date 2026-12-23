@@ -912,7 +912,11 @@ dsl_destroy_head_check_impl(dsl_dataset_t *ds, int expected_holds)
 			return (SET_ERROR(EBUSY));
 	}
 
-	return (dsl_worm_destroy_check(ds));
+	error = dsl_worm_destroy_check(ds);
+	if (error != 0)
+		return (error);
+
+	return (dsl_worm_log_ds_check(ds));
 }
 
 int
@@ -1303,6 +1307,8 @@ dsl_destroy_head_sync(void *arg, dmu_tx_t *tx)
 	dsl_dataset_t *ds;
 
 	VERIFY0(dsl_dataset_hold(dp, ddha->ddha_name, FTAG, &ds));
+	if (!DS_IS_INCONSISTENT(ds))
+		dsl_worm_log_ds(ds, "destroy", ddha->ddha_worm_log, tx);
 	dsl_destroy_head_sync_impl(ds, tx);
 	zvol_remove_minors(dp->dp_spa, ddha->ddha_name, B_TRUE);
 	dsl_dataset_rele(ds, FTAG);
@@ -1316,6 +1322,9 @@ dsl_destroy_head_begin_sync(void *arg, dmu_tx_t *tx)
 	dsl_dataset_t *ds;
 
 	VERIFY0(dsl_dataset_hold(dp, ddha->ddha_name, FTAG, &ds));
+
+	if (!DS_IS_INCONSISTENT(ds))
+		dsl_worm_log_ds(ds, "destroy", ddha->ddha_worm_log, tx);
 
 	/* Mark it as inconsistent on-disk, in case we crash */
 	dmu_buf_will_dirty(ds->ds_dbuf, tx);
@@ -1344,6 +1353,7 @@ dsl_destroy_head(const char *name)
 	spa_close(spa, FTAG);
 
 	ddha.ddha_name = name;
+	ddha.ddha_worm_log = dsl_worm_log_begin("destroy");
 
 	if (!isenabled) {
 		objset_t *os;
@@ -1352,7 +1362,7 @@ dsl_destroy_head(const char *name)
 		    dsl_destroy_head_begin_sync, &ddha,
 		    0, ZFS_SPACE_CHECK_DESTROY);
 		if (error != 0)
-			return (error);
+			goto out;
 
 		/*
 		 * Head deletion is processed in one txg on old pools;
@@ -1376,8 +1386,11 @@ dsl_destroy_head(const char *name)
 		}
 	}
 
-	return (dsl_sync_task(name, dsl_destroy_head_check,
-	    dsl_destroy_head_sync, &ddha, 0, ZFS_SPACE_CHECK_DESTROY));
+	error = dsl_sync_task(name, dsl_destroy_head_check,
+	    dsl_destroy_head_sync, &ddha, 0, ZFS_SPACE_CHECK_DESTROY);
+out:
+	fnvlist_free(ddha.ddha_worm_log);
+	return (error);
 }
 
 /*

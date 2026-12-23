@@ -740,6 +740,7 @@ zfs_link_destroy(znode_t *dzp, const char *name, znode_t *zp, dmu_tx_t *tx,
 	boolean_t unlinked = B_FALSE;
 	sa_bulk_attr_t bulk[6];
 	uint64_t mtime[2], ctime[2];
+	nvlist_t *nvl;
 	int count = 0;
 	int error;
 
@@ -751,6 +752,7 @@ zfs_link_destroy(znode_t *dzp, const char *name, znode_t *zp, dmu_tx_t *tx,
 
 		if (zp_is_dir && !zfs_dirempty(zp))
 			return (SET_ERROR(ENOTEMPTY));
+		nvl = zfs_worm_remove_begin(zp);
 
 		/*
 		 * If we get here, we are going to try to remove the object.
@@ -758,6 +760,7 @@ zfs_link_destroy(znode_t *dzp, const char *name, znode_t *zp, dmu_tx_t *tx,
 		 * fails, return the error.
 		 */
 		error = zfs_dropname(dzp, name, zp, tx, flag);
+		zfs_worm_remove_end(zp, nvl, error, tx);
 		if (error != 0) {
 			return (error);
 		}

@@ -420,7 +420,8 @@ get_usage(zfs_help_t idx)
 		    "[-l <length>] <directory|file ...>\n");
 	case HELP_WORM:
 		return ("\tworm commit [-r <period>] <file ...>\n"
-		    "\tworm status [-p] <file ...>\n");
+		    "\tworm status [-p] <file ...>\n"
+		    "\tworm log [-c | -j] <pool>\n");
 	case HELP_JAIL:
 		return ("\tjail <jailid|jailname> <filesystem>\n");
 	case HELP_UNJAIL:

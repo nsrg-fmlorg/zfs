@@ -132,10 +132,39 @@ zfs_worm_expiry(znode_t *zp)
 }
 
 /*
+ * Begin a record about a file.  Its path goes into the MOS, so do not give away
+ * that of an encrypted one.
+ */
+static nvlist_t *
+zfs_worm_log_begin(znode_t *zp, const char *op)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	nvlist_t *nvl = dsl_worm_log_begin(op);
+	char *path;
+
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_OBJECT, zp->z_id);
+	if (zfsvfs->z_os->os_encrypted)
+		return (nvl);
+
+	path = vmem_alloc(MAXPATHLEN, KM_SLEEP);
+	if (zfs_obj_to_path(zfsvfs->z_os, zp->z_id, path, MAXPATHLEN) == 0)
+		fnvlist_add_string(nvl, ZFS_WORM_LOG_PATH, path);
+	vmem_free(path, MAXPATHLEN);
+
+	return (nvl);
+}
+
+static void
+zfs_worm_log_end(znode_t *zp, nvlist_t *nvl, int result, dmu_tx_t *tx)
+{
+	dsl_worm_log_end(dmu_objset_ds(ZTOZSB(zp)->z_os), nvl, result, tx);
+}
+
+/*
  * Whether it is too early to remove the file.  Like zfs_worm_frozen(), this
  * does not stand in the way of replaying the ZIL.
  */
-boolean_t
+static boolean_t
 zfs_worm_retained(znode_t *zp)
 {
 	objset_t *os = ZTOZSB(zp)->z_os;
@@ -146,6 +175,62 @@ zfs_worm_retained(znode_t *zp)
 
 	return (zfs_worm_expiry(zp) > dsl_worm_clock(dmu_objset_ds(os)) ||
 	    dsl_worm_state_get(os, &dws) != 0 || dsl_worm_state_unknown(&dws));
+}
+
+static int
+zfs_worm_check_expired(znode_t *zp)
+{
+	if (!zfs_worm_frozen(zp))
+		return (0);
+	if (zfs_worm_retained(zp))
+		return (SET_ERROR(EPERM));
+
+	return (dsl_worm_log_check(dmu_objset_spa(ZTOZSB(zp)->z_os)));
+}
+
+/*
+ * Check whether zp can be removed from dzp.  An extended attribute only goes
+ * away together with its file.
+ */
+int
+zfs_worm_check_remove(znode_t *dzp, znode_t *zp)
+{
+	if (zfs_worm_frozen(dzp))
+		return (SET_ERROR(EPERM));
+
+	return (zfs_worm_check_expired(zp));
+}
+
+/*
+ * Records about the removal of files.  This begins one if the file needs it,
+ * while it still has its name.
+ */
+nvlist_t *
+zfs_worm_remove_begin(znode_t *zp)
+{
+	nvlist_t *nvl;
+
+	if ((zp->z_pflags & (ZFS_WORM | ZFS_XATTR)) != ZFS_WORM)
+		return (NULL);
+
+	nvl = zfs_worm_log_begin(zp, "remove");
+	if (ZTOZSB(zp)->z_replay) {
+		fnvlist_add_boolean(nvl, ZFS_WORM_LOG_REPLAY);
+		fnvlist_remove(nvl, ZFS_WORM_LOG_UID);
+		fnvlist_remove(nvl, ZFS_WORM_LOG_PID);
+		fnvlist_remove(nvl, ZFS_WORM_LOG_COMMAND);
+	}
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_EXPIRY,
+	    NSEC2SEC(zfs_worm_expiry(zp)));
+
+	return (nvl);
+}
+
+void
+zfs_worm_remove_end(znode_t *zp, nvlist_t *nvl, int result, dmu_tx_t *tx)
+{
+	if (nvl != NULL)
+		zfs_worm_log_end(zp, nvl, result, tx);
 }
 
 /*
@@ -190,8 +275,8 @@ zfs_worm_check_rename(znode_t *szp, znode_t *tzp, boolean_t exchange)
 	if (error == 0 && tzp != NULL) {
 		if (exchange)
 			error = zfs_worm_check_rename_source(tzp);
-		else if (zfs_worm_retained(tzp))
-			error = SET_ERROR(EPERM);
+		else
+			error = zfs_worm_check_expired(tzp);
 	}
 
 	return (error);
@@ -348,7 +433,8 @@ out:
 }
 
 static int
-zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, uint64_t *txg)
+zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, nvlist_t *nvl,
+    uint64_t *txg)
 {
 	objset_t *os = ZTOZSB(zwo->zwo_zp[0])->z_os;
 	uint64_t files;
@@ -356,8 +442,10 @@ zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, uint64_t *txg)
 	int error;
 
 	error = dsl_worm_files_obj(os, &files);
-	if (error != 0)
+	if (error != 0) {
+		fnvlist_free(nvl);
 		return (error);
+	}
 
 	tx = dmu_tx_create(os);
 	dmu_tx_hold_zap(tx, MASTER_NODE_OBJ, B_TRUE, NULL);
@@ -367,6 +455,7 @@ zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, uint64_t *txg)
 	error = dmu_tx_assign(tx, DMU_TX_WAIT);
 	if (error != 0) {
 		dmu_tx_abort(tx);
+		fnvlist_free(nvl);
 		return (error);
 	}
 
@@ -375,6 +464,8 @@ zfs_worm_commit_objs(zfs_worm_objs_t *zwo, uint64_t expiry, uint64_t *txg)
 	/* The file itself comes last, as it is the one that is looked at. */
 	for (uint_t i = zwo->zwo_count; error == 0 && i-- > 0; )
 		error = zfs_worm_mark(zwo->zwo_zp[i], files, expiry, tx);
+
+	zfs_worm_log_end(zwo->zwo_zp[0], nvl, error, tx);
 
 	*txg = dmu_tx_get_txg(tx);
 	dmu_tx_commit(tx);
@@ -435,9 +526,11 @@ zfs_worm_check_commit(znode_t *zp)
 }
 
 static int
-zfs_worm_commit_impl(znode_t *zp, uint64_t period, uint64_t *txg)
+zfs_worm_commit_impl(znode_t *zp, uint64_t period, const char *op,
+    uint64_t *txg)
 {
 	objset_t *os = ZTOZSB(zp)->z_os;
+	nvlist_t *nvl;
 	dsl_worm_state_t dws;
 	zfs_worm_objs_t zwo;
 	uint64_t expiry;
@@ -449,7 +542,8 @@ zfs_worm_commit_impl(znode_t *zp, uint64_t period, uint64_t *txg)
 		return (error);
 	if (dws.dws_mode == ZFS_WORM_OFF || dsl_worm_state_unknown(&dws))
 		return (SET_ERROR(ENOTSUP));
-	if ((error = zfs_worm_period(&dws, &period)) != 0)
+	if ((error = zfs_worm_period(&dws, &period)) != 0 ||
+	    (error = dsl_worm_log_check(dmu_objset_spa(os))) != 0)
 		return (error);
 
 	/*
@@ -462,7 +556,11 @@ zfs_worm_commit_impl(znode_t *zp, uint64_t period, uint64_t *txg)
 
 	if ((error = zfs_worm_objs_get(zp, &zwo)) != 0)
 		return (error);
-	error = zfs_worm_commit_objs(&zwo, expiry, txg);
+
+	nvl = zfs_worm_log_begin(zp, zfs_worm_frozen(zp) ? "extend" : op);
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_PERIOD, period);
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_EXPIRY, NSEC2SEC(expiry));
+	error = zfs_worm_commit_objs(&zwo, expiry, nvl, txg);
 	zfs_worm_objs_rele(&zwo);
 
 	return (error);
@@ -488,7 +586,7 @@ zfs_worm_commit(znode_t *zp, uint64_t period)
 	if (zfsvfs->z_unmounted)
 		error = SET_ERROR(EIO);
 	else
-		error = zfs_worm_commit_impl(zp, period, &txg);
+		error = zfs_worm_commit_impl(zp, period, "commit", &txg);
 	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
 
 	if (error == 0)
@@ -529,7 +627,7 @@ zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn)
 	if (error == 0 && !zfs_worm_note_same(&now, zwn))
 		error = SET_ERROR(ESTALE);
 	if (error == 0)
-		error = zfs_worm_commit_impl(zp, 0, &txg);
+		error = zfs_worm_commit_impl(zp, 0, "autocommit", &txg);
 	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
 
 	return (error);
@@ -620,11 +718,15 @@ zfs_worm_set_prop(zfsvfs_t *zfsvfs, zfs_prop_t prop, uint64_t val)
 	objset_t *os = zfsvfs->z_os;
 	const char *propname = zfs_prop_to_name(prop);
 	dsl_worm_state_t dws;
+	uint64_t old;
+	nvlist_t *nvl;
 	dmu_tx_t *tx;
 	int error;
 
 	if (!dsl_worm_prop_valid(prop, val))
 		return (SET_ERROR(EINVAL));
+	if ((error = dsl_worm_log_check(dmu_objset_spa(os))) != 0)
+		return (error);
 
 	tx = dmu_tx_create(os);
 	dmu_tx_hold_zap(tx, MASTER_NODE_OBJ, B_TRUE, propname);
@@ -640,9 +742,19 @@ zfs_worm_set_prop(zfsvfs_t *zfsvfs, zfs_prop_t prop, uint64_t val)
 		error = SET_ERROR(ENOTSUP);
 	if (error == 0 && !zfs_worm_prop_allowed(&dws, prop, val))
 		error = SET_ERROR(ZFS_ERR_WORM_RETAINED);
+	if (error == 0)
+		error = zfs_get_zplprop(os, prop, &old);
 	if (error == 0) {
 		error = zap_update(os, MASTER_NODE_OBJ, propname,
 		    sizeof (val), 1, &val, tx);
+	}
+	if (error == 0 && dsl_dataset_feature_is_active(dmu_objset_ds(os),
+	    SPA_FEATURE_WORM)) {
+		nvl = dsl_worm_log_begin("set");
+		fnvlist_add_string(nvl, ZFS_WORM_LOG_PROPERTY, propname);
+		fnvlist_add_uint64(nvl, ZFS_WORM_LOG_OLD, old);
+		fnvlist_add_uint64(nvl, ZFS_WORM_LOG_NEW, val);
+		dsl_worm_log_end(dmu_objset_ds(os), nvl, 0, tx);
 	}
 	mutex_exit(&zfs_worm_state_lock);
 

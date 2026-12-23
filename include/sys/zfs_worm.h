@@ -38,7 +38,9 @@ zfs_worm_frozen(const znode_t *zp)
 	return ((zp->z_pflags & ZFS_WORM) != 0 && !ZTOZSB(zp)->z_replay);
 }
 
-boolean_t zfs_worm_retained(znode_t *zp);
+int zfs_worm_check_remove(znode_t *dzp, znode_t *zp);
+nvlist_t *zfs_worm_remove_begin(znode_t *zp);
+void zfs_worm_remove_end(znode_t *zp, nvlist_t *nvl, int result, dmu_tx_t *tx);
 int zfs_worm_check_rename(znode_t *szp, znode_t *tzp, boolean_t exchange);
 int zfs_worm_commit(znode_t *zp, uint64_t period);
 int zfs_worm_check_args(const zfs_worm_args_t *zwa);

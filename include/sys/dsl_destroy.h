@@ -50,6 +50,7 @@ void dsl_destroy_snapshot_sync(void *, dmu_tx_t *);
 
 typedef struct dsl_destroy_head_arg {
 	const char *ddha_name;
+	nvlist_t *ddha_worm_log;	/* or NULL */
 } dsl_destroy_head_arg_t;
 
 int dsl_destroy_head_check(void *, dmu_tx_t *);

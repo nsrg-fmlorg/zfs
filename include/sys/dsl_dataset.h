@@ -312,6 +312,7 @@ typedef struct dsl_dataset_rollback_arg {
 	const char *ddra_tosnap;
 	void *ddra_owner;
 	nvlist_t *ddra_result;
+	nvlist_t *ddra_worm_log;	/* or NULL */
 } dsl_dataset_rollback_arg_t;
 
 typedef struct dsl_dataset_snapshot_arg {

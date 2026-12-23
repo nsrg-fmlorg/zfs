@@ -73,4 +73,9 @@ worm_verify /$FS/file "$print"
 log_must test "$(worm_state /$FS/file)" = "retained"
 log_mustnot worm_try unlink /$FS/file
 
+
+# The removal has one record, no matter that it was done twice.
+log_must test $(worm_log_count $POOL remove $FS) -eq 1
+log_must eval "zfs worm log $POOL | grep ' remove ok .* replay'"
+
 log_pass "The ZIL can be replayed on a file system with WORM files"
