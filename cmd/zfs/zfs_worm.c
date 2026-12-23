@@ -109,12 +109,15 @@ worm_strerror(uint32_t cmd, int error)
 
 	if (error == ENOSPC && cmd != ZFS_WORM_CMD_STATUS)
 		return ("out of space, or the WORM log is full");
-	if (error == EINVAL && hold)
+	if (error == EINVAL && (hold || cmd == ZFS_WORM_CMD_EXPIRE))
 		return ("the file is not committed");
 	if (error == EEXIST && hold)
 		return ("there already is a hold on the file");
 	if (error == ENOENT && hold)
 		return ("there is no hold on the file");
+	if (error == EPERM && cmd == ZFS_WORM_CMD_EXPIRE)
+		return ("not privileged, there is a hold on the file, or the "
+		    "file system is in compliance mode");
 
 	switch (error) {
 	case ENOTTY:
@@ -154,6 +157,7 @@ static const char *const worm_cmd_names[] = {
 	[ZFS_WORM_CMD_COMMIT] = "commit",
 	[ZFS_WORM_CMD_HOLD] = "hold",
 	[ZFS_WORM_CMD_RELEASE] = "release",
+	[ZFS_WORM_CMD_EXPIRE] = "remove",
 };
 
 /*
@@ -340,11 +344,26 @@ worm_do_simple(int argc, char **argv, uint32_t cmd)
 	for (int i = 0; i < argc; i++) {
 		zfs_worm_args_t zwa = { .zwa_cmd = cmd };
 
-		if (worm_ioctl(argv[i], &zwa) != 0)
+		if (worm_ioctl(argv[i], &zwa) != 0) {
 			ret = 1;
+		} else if (cmd == ZFS_WORM_CMD_EXPIRE &&
+		    unlink(argv[i]) != 0) {
+			(void) fprintf(stderr, "cannot remove '%s': %s\n",
+			    argv[i], strerror(errno));
+			ret = 1;
+		}
 	}
 
 	return (ret);
+}
+
+/*
+ * What this does before removing the file is to end its retention.
+ */
+static int
+worm_do_remove(int argc, char **argv)
+{
+	return (worm_do_simple(argc, argv, ZFS_WORM_CMD_EXPIRE));
 }
 
 static int
@@ -370,6 +389,7 @@ static const worm_command_t worm_commands[] = {
 	{ "hold",	worm_do_hold },
 	{ "log",	zfs_worm_do_log },
 	{ "release",	worm_do_release },
+	{ "remove",	worm_do_remove },
 	{ "status",	worm_do_status },
 	{ "verify",	zfs_worm_do_verify },
 };

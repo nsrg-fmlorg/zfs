@@ -714,6 +714,49 @@ zfs_worm_hold_impl(znode_t *zp, boolean_t hold, uint64_t *txg)
 }
 
 /*
+ * End the retention of a file before its time, so that it can be removed.  For
+ * anybody else this file has expired, nothing about it becomes writable.
+ * There is no such thing in compliance mode, and a hold has to be released
+ * first.
+ */
+static int
+zfs_worm_expire_impl(znode_t *zp, uint64_t *txg)
+{
+	objset_t *os = ZTOZSB(zp)->z_os;
+	dsl_worm_state_t dws;
+	zfs_worm_objs_t zwo;
+	uint64_t clock, expiry;
+	nvlist_t *nvl;
+	int error;
+
+	if (zfs_is_readonly(ZTOZSB(zp)))
+		return (SET_ERROR(EROFS));
+	if ((error = zfs_verify_zp(zp)) != 0 ||
+	    (error = dsl_worm_state_get(os, &dws)) != 0 ||
+	    (error = dsl_worm_log_check(dmu_objset_spa(os))) != 0)
+		return (error);
+	if (!zfs_worm_frozen(zp) || (zp->z_pflags & ZFS_XATTR) != 0)
+		return (SET_ERROR(EINVAL));
+	if (dws.dws_mode == ZFS_WORM_COMPLIANCE || zfs_worm_held(zp, &dws))
+		return (SET_ERROR(EPERM));
+
+	clock = dsl_worm_clock(dmu_objset_ds(os));
+	expiry = zfs_worm_expiry(zp);
+	if (expiry <= clock)
+		return (0);
+
+	if ((error = zfs_worm_objs_get(zp, &zwo)) != 0)
+		return (error);
+
+	nvl = zfs_worm_log_begin(zp, "expire");
+	fnvlist_add_uint64(nvl, ZFS_WORM_LOG_EXPIRY, NSEC2SEC(expiry));
+	error = zfs_worm_commit_objs(&zwo, clock, nvl, txg);
+	zfs_worm_objs_rele(&zwo);
+
+	return (error);
+}
+
+/*
  * Carry out one of the commands that take privilege, no matter who owns the
  * file.
  */
@@ -731,6 +774,8 @@ zfs_worm_admin(znode_t *zp, uint32_t cmd, cred_t *cr)
 	ZFS_TEARDOWN_ENTER_WRITE(zfsvfs, FTAG);
 	if (zfsvfs->z_unmounted)
 		error = SET_ERROR(EIO);
+	else if (cmd == ZFS_WORM_CMD_EXPIRE)
+		error = zfs_worm_expire_impl(zp, &txg);
 	else
 		error = zfs_worm_hold_impl(zp, cmd == ZFS_WORM_CMD_HOLD, &txg);
 	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
@@ -786,7 +831,7 @@ zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn)
 int
 zfs_worm_check_args(const zfs_worm_args_t *zwa)
 {
-	if (zwa->zwa_cmd > ZFS_WORM_CMD_RELEASE || zwa->zwa_flags != 0)
+	if (zwa->zwa_cmd > ZFS_WORM_CMD_EXPIRE || zwa->zwa_flags != 0)
 		return (SET_ERROR(EINVAL));
 	for (int i = 0; i < ARRAY_SIZE(zwa->zwa_pad); i++) {
 		if (zwa->zwa_pad[i] != 0)

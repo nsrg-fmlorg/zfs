@@ -2753,6 +2753,7 @@ ZTS_SCRIPT_FILES = \
 	functional/worm/worm_open.ksh \
 	functional/worm/worm_props.ksh \
 	functional/worm/worm_recv.ksh \
+	functional/worm/worm_remove.ksh \
 	functional/worm/worm_rename.ksh \
 	functional/worm/worm_replay.ksh \
 	functional/worm/worm_send.ksh \

@@ -41,6 +41,9 @@
 .Nm zfs
 .Cm worm hold Ns | Ns Cm release
 .Ar file Ns …
+.Nm zfs
+.Cm worm remove
+.Ar file Ns …
 .
 .Sh DESCRIPTION
 On a file system with the
@@ -166,6 +169,20 @@ As long as there is a hold on a file it cannot be removed, even when its
 retention period has passed.
 The period itself is not affected.
 Only privileged users can do either.
+.It Xo
+.Nm zfs
+.Cm worm remove
+.Ar file Ns …
+.Xc
+Remove committed files before their retention period has passed.
+This is only possible in
+.Sy enterprise
+mode, for privileged users, and if there is no hold on the file.
+First the retention of the file is ended, which is recorded in the log as
+.Sy expire ,
+and then it is removed.
+A copy of the file that was sent somewhere else is still retained there, and
+until that has expired too, no incremental streams can be received on top of it.
 .El
 .
 .Sh NOTES
@@ -239,6 +256,8 @@ A file was committed, or its retention was extended.
 A committed file was removed after it had expired.
 .It Sy hold , release
 A hold was put on a file or released.
+.It Sy expire
+The retention of a file was ended before its time, to remove it.
 .It Sy create
 A file system was created with the
 .Sy worm

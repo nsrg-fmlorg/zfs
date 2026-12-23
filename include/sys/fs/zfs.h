@@ -1813,7 +1813,8 @@ typedef enum {
 	ZFS_WORM_CMD_STATUS = 0,
 	ZFS_WORM_CMD_COMMIT = 1,	/* commit, or extend the retention */
 	ZFS_WORM_CMD_HOLD = 2,
-	ZFS_WORM_CMD_RELEASE = 3	/* the hold */
+	ZFS_WORM_CMD_RELEASE = 3,	/* the hold */
+	ZFS_WORM_CMD_EXPIRE = 4		/* end the retention now */
 } zfs_worm_cmd_t;
 
 typedef struct zfs_worm_args {
