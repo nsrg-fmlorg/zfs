@@ -1,0 +1,39 @@
+name: smb-order
+on:
+  push:
+    branches: [smb-order-common-ci]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  order:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        z: [base, full, series]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ko-draft
+          path: ko
+          run-id: 51192796664
+          github-token: ${{ github.token }}
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r af /var/tmp/s; cp -r ko /var/tmp/ko
+            if [ ${{ matrix.z }} = series ]; then sh /var/tmp/s/series.sh
+            else sh /var/tmp/s/build.sh fixed && sh /var/tmp/s/order.sh fixed ${{ matrix.z }}; fi
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ matrix.z }}
+          path: out

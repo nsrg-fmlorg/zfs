@@ -1,0 +1,200 @@
+From 0bee7385d594581681fb749b032e91bd772ec87e Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 11:24:09 +0000
+Subject: [PATCH 3/5] nfs4_acls: Pass a function to read the ACL to
+ smb_set_nt_acl_nfs4()
+
+The next commit needs the current ACL of the file there, and only the
+modules know how to read it.
+
+If the mode of a file does not match, vfs_nfs4acl_xattr takes its ACL as not
+valid. When it sets a new one it corrects the mode first, and then the old
+ACL would look valid again, so it passes no function in that case.
+
+No change in behaviour.
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=5653
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ source3/modules/nfs4_acls.c         |  1 +
+ source3/modules/nfs4_acls.h         | 10 ++++++++++
+ source3/modules/vfs_aixacl2.c       | 24 +++++++++++++++++++++++-
+ source3/modules/vfs_gpfs.c          | 20 +++++++++++++++++++-
+ source3/modules/vfs_nfs4acl_xattr.c |  6 ++++++
+ source3/modules/vfs_zfsacl.c        |  1 +
+ 6 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/source3/modules/nfs4_acls.c b/source3/modules/nfs4_acls.c
+index 841be97..bf9de12 100644
+--- a/source3/modules/nfs4_acls.c
++++ b/source3/modules/nfs4_acls.c
+@@ -1122,6 +1122,7 @@ NTSTATUS smb_set_nt_acl_nfs4(vfs_handle_struct *handle, files_struct *fsp,
+ 	const struct smbacl4_vfs_params *pparams,
+ 	uint32_t security_info_sent,
+ 	const struct security_descriptor *psd,
++	get_nfs4acl_native_fn_t get_nfs4_native,
+ 	set_nfs4acl_native_fn_t set_nfs4_native)
+ {
+ 	struct smbacl4_vfs_params params;
+diff --git a/source3/modules/nfs4_acls.h b/source3/modules/nfs4_acls.h
+index 011b9da..f1066d0 100644
+--- a/source3/modules/nfs4_acls.h
++++ b/source3/modules/nfs4_acls.h
+@@ -169,6 +169,15 @@ NTSTATUS smb_get_nt_acl_nfs4(connection_struct *conn,
+ 	TALLOC_CTX *mem_ctx,
+ 	struct security_descriptor **ppdesc, struct SMB4ACL_T *theacl);
+ 
++/*
++ * Callback function to read the native acl. Fails if the file has no
++ * NFSv4 ACL.
++ */
++typedef NTSTATUS (*get_nfs4acl_native_fn_t)(vfs_handle_struct *handle,
++					    files_struct *fsp,
++					    TALLOC_CTX *mem_ctx,
++					    struct SMB4ACL_T **acl);
++
+ /* Callback function needed to set the native acl
+  * when applicable */
+ typedef bool (*set_nfs4acl_native_fn_t)(vfs_handle_struct *handle,
+@@ -179,6 +188,7 @@ NTSTATUS smb_set_nt_acl_nfs4(vfs_handle_struct *handle, files_struct *fsp,
+ 	const struct smbacl4_vfs_params *pparams,
+ 	uint32_t security_info_sent,
+ 	const struct security_descriptor *psd,
++	get_nfs4acl_native_fn_t get_nfs4_native,
+ 	set_nfs4acl_native_fn_t set_nfs4_native);
+ 
+ #endif /* __NFS4_ACLS_H__ */
+diff --git a/source3/modules/vfs_aixacl2.c b/source3/modules/vfs_aixacl2.c
+index 7343e28..67c6d40 100644
+--- a/source3/modules/vfs_aixacl2.c
++++ b/source3/modules/vfs_aixacl2.c
+@@ -153,6 +153,28 @@ static bool aixjfs2_get_nfs4_acl(TALLOC_CTX *mem_ctx, const char *name,
+ 	return True;
+ }
+ 
++static NTSTATUS aixjfs2_get_smb4acl(vfs_handle_struct *handle,
++				    files_struct *fsp,
++				    TALLOC_CTX *mem_ctx,
++				    struct SMB4ACL_T **ppacl)
++{
++	bool retryPosix = false;
++	bool ok;
++
++	ok = aixjfs2_get_nfs4_acl(mem_ctx,
++				  fsp->fsp_name->base_name,
++				  ppacl,
++				  &retryPosix);
++	if (retryPosix) {
++		return NT_STATUS_NOT_FOUND;
++	}
++	if (!ok) {
++		return map_nt_error_from_unix(errno);
++	}
++
++	return NT_STATUS_OK;
++}
++
+ static NTSTATUS aixjfs2_fget_nt_acl(vfs_handle_struct *handle,
+ 	files_struct *fsp, uint32_t security_info,
+ 	TALLOC_CTX *mem_ctx,
+@@ -385,7 +407,7 @@ static NTSTATUS aixjfs2_set_nt_acl_common(vfs_handle_struct *handle, files_struc
+ 	{
+ 		result = smb_set_nt_acl_nfs4(handle,
+ 			fsp, NULL, security_info_sent, psd,
+-			aixjfs2_process_smbacl);
++			aixjfs2_get_smb4acl, aixjfs2_process_smbacl);
+ 	} else if (rc==1) { /* assume POSIX ACL - by default... */
+ 		result = set_nt_acl(fsp, security_info_sent, psd);
+ 	} else
+diff --git a/source3/modules/vfs_gpfs.c b/source3/modules/vfs_gpfs.c
+index 0528fb3..5ff6df5 100644
+--- a/source3/modules/vfs_gpfs.c
++++ b/source3/modules/vfs_gpfs.c
+@@ -624,6 +624,24 @@ static int gpfs_get_nfs4_acl(TALLOC_CTX *mem_ctx,
+ 	return 0;
+ }
+ 
++static NTSTATUS gpfsacl_get_smb4acl(vfs_handle_struct *handle,
++				    files_struct *fsp,
++				    TALLOC_CTX *mem_ctx,
++				    struct SMB4ACL_T **ppacl)
++{
++	int result;
++
++	result = gpfs_get_nfs4_acl(mem_ctx, fsp, ppacl);
++	if (result < 0) {
++		return map_nt_error_from_unix(errno);
++	}
++	if (result > 0) {
++		return NT_STATUS_NOT_FOUND;
++	}
++
++	return NT_STATUS_OK;
++}
++
+ static NTSTATUS gpfsacl_fget_nt_acl(vfs_handle_struct *handle,
+ 	files_struct *fsp, uint32_t security_info,
+ 	TALLOC_CTX *mem_ctx,
+@@ -842,7 +860,7 @@ static NTSTATUS gpfsacl_set_nt_acl_internal(vfs_handle_struct *handle, files_str
+ 
+ 		result = smb_set_nt_acl_nfs4(handle,
+ 			fsp, &config->nfs4_params, security_info_sent, psd,
+-			gpfsacl_process_smbacl);
++			gpfsacl_get_smb4acl, gpfsacl_process_smbacl);
+ 	} else { /* assume POSIX ACL - by default... */
+ 		result = set_nt_acl(fsp, security_info_sent, psd);
+ 	}
+diff --git a/source3/modules/vfs_nfs4acl_xattr.c b/source3/modules/vfs_nfs4acl_xattr.c
+index cfea6a6..e7decef 100644
+--- a/source3/modules/vfs_nfs4acl_xattr.c
++++ b/source3/modules/vfs_nfs4acl_xattr.c
+@@ -307,6 +307,7 @@ static NTSTATUS nfs4acl_xattr_fset_nt_acl(vfs_handle_struct *handle,
+ {
+ 	struct nfs4acl_config *config = NULL;
+ 	const struct security_token *token = NULL;
++	get_nfs4acl_native_fn_t get_fn = nfs4acl_get_smb4acl;
+ 	mode_t existing_mode;
+ 	mode_t expected_mode;
+ 	mode_t restored_mode;
+@@ -347,6 +348,9 @@ static NTSTATUS nfs4acl_xattr_fset_nt_acl(vfs_handle_struct *handle,
+ 				strerror(errno));
+ 			return map_nt_error_from_unix(errno);
+ 		}
++
++		/* The ACL is not valid, see nfs4acl_validate_blob() */
++		get_fn = NULL;
+ 	}
+ 
+ 	status = smb_set_nt_acl_nfs4(handle,
+@@ -354,6 +358,7 @@ static NTSTATUS nfs4acl_xattr_fset_nt_acl(vfs_handle_struct *handle,
+ 				     &config->nfs4_params,
+ 				     security_info_sent,
+ 				     psd,
++				     get_fn,
+ 				     nfs4acl_smb4acl_set_fn);
+ 	if (NT_STATUS_IS_OK(status)) {
+ 		return NT_STATUS_OK;
+@@ -410,6 +415,7 @@ static NTSTATUS nfs4acl_xattr_fset_nt_acl(vfs_handle_struct *handle,
+ 				     &config->nfs4_params,
+ 				     security_info_sent,
+ 				     psd,
++				     get_fn,
+ 				     nfs4acl_smb4acl_set_fn);
+ 	return status;
+ }
+diff --git a/source3/modules/vfs_zfsacl.c b/source3/modules/vfs_zfsacl.c
+index 0a4625d..373b6b9 100644
+--- a/source3/modules/vfs_zfsacl.c
++++ b/source3/modules/vfs_zfsacl.c
+@@ -345,6 +345,7 @@ static NTSTATUS zfs_set_nt_acl(vfs_handle_struct *handle, files_struct *fsp,
+ 				&config->nfs4_params,
+ 				security_info_sent,
+ 				psd,
++				zfsacl_get_smb4acl,
+ 				zfs_process_smbacl);
+ }
+ 
+-- 
+2.55.0
+

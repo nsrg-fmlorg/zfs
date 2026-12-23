@@ -1,0 +1,792 @@
+From 9bd9e049c00c567dacb21d013d9a6e7abd66a13b Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 11:24:09 +0000
+Subject: [PATCH 4/5] nfs4_acls: Add "nfs4:restore_order"
+
+Windows and smbcacls put the ACEs that deny access first when they write an
+ACL back. NFSv4 ACLs do not have to be in this order. For the mode 0604 ZFS
+has
+
+    owner@:r:allow group@:r:deny owner@:rw:allow everyone@:r:allow
+
+and once such a client has written the ACL back, the DENY for the group
+comes first. The owner is usually a member of the group, and can not read
+the file any more, even if the change was about someone else.
+
+With the new option the DENY ACEs that are in the current ACL of the file
+are put back to where they are in it, with the ALLOW ACEs that come before
+them there. DENY ACEs that the client adds stay in front, and what the
+client took out of the ACL does not come back. An ACL that is not sorted is
+stored as it is.
+
+To find the ACEs again, the current ACL is mapped to Windows and back with
+the same functions that map it for the client.
+
+With some ID mappings the SID of a user is that of a group as well, and an
+ACE for the user comes back as one for the group. What goes before a DENY
+ACE is the ALLOW ACE for the user that the file had there, and not the one
+for the group.
+
+A DENY ACE that the client adds can not be told from one that the current
+ACL has for the same user and the same access, and stays in the old place.
+If the client removes a DENY ACE, an ALLOW ACE after it can count although
+another DENY ACE follows, just as if the client had removed it in place. The
+manpage says both.
+
+If the current ACL can not be read, the new one is stored in the order that
+the client sent.
+
+It is off by default, as the ACL that is stored is not the one that the
+client sent.
+
+BUG: https://bugzilla.samba.org/show_bug.cgi?id=5653
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ docs-xml/manpages/nfs4.xml.include |  34 ++
+ source3/modules/nfs4_acls.c        | 645 +++++++++++++++++++++++++++++
+ source3/modules/nfs4_acls.h        |   1 +
+ 3 files changed, 680 insertions(+)
+
+diff --git a/docs-xml/manpages/nfs4.xml.include b/docs-xml/manpages/nfs4.xml.include
+index 29cad9e..e3fffb6 100644
+--- a/docs-xml/manpages/nfs4.xml.include
++++ b/docs-xml/manpages/nfs4.xml.include
+@@ -54,4 +54,38 @@
+ 	</listitem>
+ </varlistentry>
+ 
++<varlistentry>
++	<term>nfs4:restore_order = [yes|no]</term>
++	<listitem>
++	<para>Clients put the entries that deny access first when they write an
++	ACL back, but NFSv4 ACLs may have another order. For the mode 0604, ZFS
++	lets the owner in before it denies access to the group, and once a
++	client has written the ACL back, the owner is locked out as a member of
++	the group.</para>
++	<para>If enabled, entries that deny access and are in the current ACL
++	of the file are put back to their place in it, so that a change to one
++	entry does not change the access of other users. An entry that denies
++	access and that the client adds comes first, but entries that a file
++	inherits still come after the others if they do so in the current ACL.
++	If they do not, as after a chmod, an entry that allows access and that
++	the client adds comes after all that deny it.</para>
++	<para>The result is meant to be the current ACL with the changes of the
++	client made in place. If the current ACL already has an entry that
++	denies the same access to the same user or group, inherited or not, it
++	cannot be told from one that the client adds, and stays in its place.
++	If the client removes an entry that denies access, an entry after it
++	that allows access counts, even if the current ACL has another entry
++	further below that denies the same access.</para>
++	<para>If the ID mapping uses the same ID for a user and a group, as
++	idmap_rid and idmap_autorid do, an entry that denies access to a user is
++	stored as one for the group with that ID, with or without this
++	option.</para>
++	<para>Following is the behaviour of Samba for different values : </para>
++	<itemizedlist>
++	<listitem><para><command>yes</command> - Put the entries back to their place</para></listitem>
++	<listitem><para><command>no (default)</command> - Store the ACL in the order the client sent</para></listitem>
++	</itemizedlist>
++	</listitem>
++</varlistentry>
++
+ </variablelist>
+diff --git a/source3/modules/nfs4_acls.c b/source3/modules/nfs4_acls.c
+index bf9de12..f24e366 100644
+--- a/source3/modules/nfs4_acls.c
++++ b/source3/modules/nfs4_acls.c
+@@ -90,6 +90,11 @@ int smbacl4_get_vfs_params(struct connection_struct *conn,
+ 	params->do_chown = lp_parm_bool(SNUM(conn), SMBACL4_PARAM_TYPE_NAME,
+ 		"chown", true);
+ 
++	params->restore_order = lp_parm_bool(SNUM(conn),
++					     SMBACL4_PARAM_TYPE_NAME,
++					     "restore_order",
++					     false);
++
+ 	enumval = lp_parm_enum(SNUM(conn), SMBACL4_PARAM_TYPE_NAME, "acedup",
+ 			       enum_smbacl4_acedups, e_merge);
+ 	if (enumval == -1) {
+@@ -1118,6 +1123,610 @@ static struct SMB4ACL_T *smbacl4_win2nfs4(
+ 	return theacl;
+ }
+ 
++/* What smbacl4_restore_order() needs to know about the file */
++struct smbacl4_order {
++	const struct smbacl4_vfs_params *params;
++	bool is_directory;
++	/* The owner and group that the current ACL was read with */
++	struct dom_sid sid_owner;
++	struct dom_sid sid_group;
++	/* The owner and group that the new ACL is for */
++	uid_t uid;
++	gid_t gid;
++};
++
++/* An ACE the way smbacl4_win2nfs4() stores it when a client writes it back */
++struct smbacl4_order_ace {
++	SMB_ACE4PROP_T prop;
++	/*
++	 * The file has the uid or gid of "orig" here. smbacl4_win2nfs4() makes
++	 * it a special id, or an ALLOW ACE for a uid one for the gid with the
++	 * same SID, which can allow more users.
++	 */
++	bool named;
++	SMB_ACE4PROP_T orig;
++	/*
++	 * The file has no such ACE. If the id of the owner is that of a group
++	 * as well, smbacl4_win2nfs4() turns one ACE into one for each.
++	 */
++	bool extra;
++};
++
++/* Do two ACEs have the same type and flags, and apply to the same users? */
++static bool smbacl4_order_same(const SMB_ACE4PROP_T *a,
++			       const SMB_ACE4PROP_T *b)
++{
++	return a->aceType == b->aceType && a->flags == b->flags &&
++	       a->aceFlags == b->aceFlags && a->who.id == b->who.id;
++}
++
++/* The access that the ACEs of "list" have that are the same as "ace" */
++static uint32_t smbacl4_order_mask(const struct smbacl4_order_ace *list,
++				   size_t num,
++				   const SMB_ACE4PROP_T *ace)
++{
++	uint32_t mask = 0;
++	size_t i;
++
++	for (i = 0; i < num; i++) {
++		if (smbacl4_order_same(&list[i].prop, ace)) {
++			mask |= list[i].prop.aceMask;
++		}
++	}
++
++	return mask;
++}
++
++/*
++ * The same for the access in "keep", for the first "num" ACEs of "list". This
++ * does not take a uid for the gid that belongs to the same SID.
++ */
++static uint32_t smbacl4_order_kept(const struct smbacl4_order_ace *list,
++				   const uint32_t *keep,
++				   size_t num,
++				   const struct smbacl4_order_ace *ace)
++{
++	uint32_t mask = 0;
++	size_t i;
++
++	for (i = 0; i < num; i++) {
++		if (!smbacl4_order_same(&list[i].prop, &ace->prop) ||
++		    list[i].named != ace->named)
++		{
++			continue;
++		}
++		if (ace->named &&
++		    !smbacl4_order_same(&list[i].orig, &ace->orig))
++		{
++			continue;
++		}
++		mask |= keep[i];
++	}
++
++	return mask;
++}
++
++static bool smbacl4_order_is_group(const SMB_ACE4PROP_T *ace)
++{
++	if (ace->flags & SMB_ACE4_ID_SPECIAL) {
++		return ace->who.special_id == SMB_ACE4_WHO_GROUP;
++	}
++
++	return ace->aceFlags & SMB_ACE4_IDENTIFIER_GROUP;
++}
++
++/* Append the ACEs of "acl" to "list". They all come from "orig", if set. */
++static bool smbacl4_order_append(TALLOC_CTX *mem_ctx,
++				 struct SMB4ACL_T *acl,
++				 const SMB_ACE4PROP_T *orig,
++				 struct smbacl4_order_ace **list,
++				 size_t *num)
++{
++	struct smbacl4_order_ace *tmp = NULL;
++	struct SMB4ACE_T *ace = NULL;
++
++	tmp = talloc_realloc(mem_ctx,
++			     *list,
++			     struct smbacl4_order_ace,
++			     *num + acl->naces + 1);
++	if (tmp == NULL) {
++		errno = ENOMEM;
++		return false;
++	}
++	*list = tmp;
++
++	for (ace = acl->first; ace != NULL; ace = ace->next) {
++		struct smbacl4_order_ace *entry = &tmp[*num];
++		bool other_type;
++
++		*entry = (struct smbacl4_order_ace){.prop = ace->prop};
++		if (orig == NULL) {
++			*num += 1;
++			continue;
++		}
++		other_type = smbacl4_order_is_group(orig) !=
++			     smbacl4_order_is_group(&ace->prop);
++		if (other_type &&
++		    (acl->naces > 1 || (orig->flags & SMB_ACE4_ID_SPECIAL)))
++		{
++			entry->extra = true;
++		} else if (orig->flags & SMB_ACE4_ID_SPECIAL) {
++			entry->named = false;
++		} else if (other_type) {
++			entry->named = ace->prop.aceType ==
++				       SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE;
++		} else {
++			entry->named = (ace->prop.flags &
++					SMB_ACE4_ID_SPECIAL) &&
++				       !nfs_ace_is_inherit(&ace->prop);
++		}
++		entry->orig = *orig;
++		*num += 1;
++	}
++
++	return true;
++}
++
++/*
++ * Turn the current ACL into what it would be if a client wrote it back in
++ * the same order. This goes through the same functions as the client's ACL
++ * does, one ACE at a time so that they do not merge any.
++ */
++static bool smbacl4_order_current(TALLOC_CTX *mem_ctx,
++				  struct smbacl4_order *order,
++				  struct SMB4ACL_T *acl,
++				  struct smbacl4_order_ace **list,
++				  size_t *num)
++{
++	struct smbacl4_vfs_params params = *order->params;
++	struct SMB4ACE_T *ace = NULL;
++
++	params.acedup = e_dontcare;
++
++	for (ace = acl->first; ace != NULL; ace = ace->next) {
++		SMB_ACE4PROP_T prop = ace->prop;
++		struct SMB4ACE_T *added = NULL;
++		struct SMB4ACL_T *one = NULL;
++		struct security_acl dacl = {};
++		int num_aces = 0;
++		bool ok;
++
++		one = smb_create_smb4acl(mem_ctx);
++		if (one == NULL) {
++			return false;
++		}
++		added = smb_add_ace4(one, &prop);
++		if (added == NULL) {
++			return false;
++		}
++		ok = smbacl4_nfs42win(one,
++				      &params,
++				      one,
++				      &order->sid_owner,
++				      &order->sid_group,
++				      order->is_directory,
++				      &dacl.aces,
++				      &num_aces);
++		if (!ok) {
++			return false;
++		}
++		dacl.num_aces = num_aces;
++		one = smbacl4_win2nfs4(mem_ctx,
++				       order->is_directory,
++				       &dacl,
++				       &params,
++				       order->uid,
++				       order->gid);
++		if (one == NULL) {
++			return false;
++		}
++		ok = smbacl4_order_append(mem_ctx, one, &ace->prop, list, num);
++		if (!ok) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/* Are some of the ACEs inherited, and are others not? */
++static void smbacl4_order_find_inherited(const struct smbacl4_order_ace *list,
++					 size_t num,
++					 bool *inherited,
++					 bool *explicit)
++{
++	size_t i;
++
++	*inherited = false;
++	*explicit = false;
++	for (i = 0; i < num; i++) {
++		if (list[i].prop.aceFlags & SMB_ACE4_INHERITED_ACE) {
++			*inherited = true;
++		} else {
++			*explicit = true;
++		}
++	}
++}
++
++/*
++ * The client's ACL "sent" has no inherited ACEs any more. Did it turn them
++ * into others, and not remove them? It did if all they say is still there,
++ * and if the ACEs that were not inherited do not say all of it as well. If
++ * more is denied to the same users, the client has added a DENY ACE, and that
++ * has to come first.
++ */
++static bool smbacl4_order_all_converted(const struct smbacl4_order_ace *cur,
++					size_t num_cur,
++					const struct smbacl4_order_ace *sent,
++					size_t num_sent)
++{
++	bool more = false;
++	size_t i;
++
++	for (i = 0; i < num_cur; i++) {
++		SMB_ACE4PROP_T converted = cur[i].prop;
++		uint32_t inherited;
++		uint32_t before;
++		uint32_t after;
++
++		if (!(converted.aceFlags & SMB_ACE4_INHERITED_ACE)) {
++			continue;
++		}
++		inherited = smbacl4_order_mask(cur, num_cur, &converted);
++		converted.aceFlags &= ~SMB_ACE4_INHERITED_ACE;
++		before = smbacl4_order_mask(cur, num_cur, &converted);
++		after = smbacl4_order_mask(sent, num_sent, &converted);
++		if (converted.aceMask & ~after) {
++			return false;
++		}
++		if (converted.aceType == SMB_ACE4_ACCESS_DENIED_ACE_TYPE &&
++		    (after & ~(before | inherited)))
++		{
++			return false;
++		}
++		if (converted.aceMask & ~before) {
++			more = true;
++		}
++	}
++
++	return more;
++}
++
++/*
++ * If the client turned inherited ACEs into others, or an ACL without any into
++ * an inherited one, do the same with the current ACL.
++ */
++static bool smbacl4_order_convert(TALLOC_CTX *mem_ctx,
++				  struct smbacl4_order_ace *cur,
++				  size_t num_cur,
++				  const struct smbacl4_order_ace *sent,
++				  size_t num_sent)
++{
++	bool *convert = NULL;
++	bool inherited;
++	bool explicit;
++	bool cur_inherited;
++	bool cur_explicit;
++	bool all;
++	size_t i;
++
++	smbacl4_order_find_inherited(sent, num_sent, &inherited, &explicit);
++	smbacl4_order_find_inherited(
++		cur, num_cur, &cur_inherited, &cur_explicit);
++	if (inherited && (explicit || cur_inherited)) {
++		return true;
++	}
++
++	convert = talloc_zero_array(mem_ctx, bool, num_cur);
++	if (convert == NULL) {
++		errno = ENOMEM;
++		return false;
++	}
++
++	all = !inherited &&
++	      smbacl4_order_all_converted(cur, num_cur, sent, num_sent);
++	for (i = 0; i < num_cur; i++) {
++		SMB_ACE4PROP_T changed = cur[i].prop;
++		bool is_inherited;
++
++		changed.aceFlags ^= SMB_ACE4_INHERITED_ACE;
++		is_inherited = changed.aceFlags & SMB_ACE4_INHERITED_ACE;
++		if (inherited != is_inherited) {
++			continue;
++		}
++		/*
++		 * If there are both, the client may have removed the inherited
++		 * one, and what it allowed is not to come back.
++		 */
++		convert[i] = all ||
++			     changed.aceType ==
++				     SMB_ACE4_ACCESS_DENIED_ACE_TYPE ||
++			     smbacl4_order_mask(cur, num_cur, &changed) == 0;
++	}
++	for (i = 0; i < num_cur; i++) {
++		if (convert[i]) {
++			cur[i].prop.aceFlags ^= SMB_ACE4_INHERITED_ACE;
++		}
++	}
++	TALLOC_FREE(convert);
++
++	return true;
++}
++
++/*
++ * Get the number of ACEs before the inherited ones. Returns false if there
++ * are others after those.
++ */
++static bool smbacl4_order_count_explicit(const struct smbacl4_order_ace *list,
++					 size_t num,
++					 size_t *num_explicit)
++{
++	size_t first = num;
++	size_t i;
++
++	for (i = 0; i < num; i++) {
++		if (list[i].prop.aceFlags & SMB_ACE4_INHERITED_ACE) {
++			first = MIN(first, i);
++		} else if (first < num) {
++			return false;
++		}
++	}
++
++	*num_explicit = first;
++	return true;
++}
++
++/* Is this what clients write, with the DENY ACEs before the ALLOW ACEs? */
++static bool smbacl4_order_is_sorted(const struct smbacl4_order_ace *list,
++				    size_t num,
++				    size_t num_explicit)
++{
++	size_t i;
++
++	for (i = 0; i < num; i++) {
++		uint32_t type = list[i].prop.aceType;
++
++		if (type != SMB_ACE4_ACCESS_DENIED_ACE_TYPE &&
++		    type != SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE)
++		{
++			return false;
++		}
++		if (i != 0 && i != num_explicit &&
++		    type == SMB_ACE4_ACCESS_DENIED_ACE_TYPE &&
++		    list[i - 1].prop.aceType ==
++			    SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE)
++		{
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/*
++ * Order the ACEs of "sent" for smbacl4_restore_order(). "keep" is scratch
++ * space for num_cur masks, and "out" has room for num_cur + num_sent ACEs.
++ * Returns the number of ACEs in "out".
++ */
++static size_t smbacl4_order_aces(const struct smbacl4_order_ace *cur,
++				 size_t num_cur,
++				 const struct smbacl4_order_ace *sent,
++				 size_t num_sent,
++				 uint32_t *keep,
++				 struct smbacl4_order_ace *out)
++{
++	uint32_t pending = 0;
++	uint32_t mask;
++	bool allowed = false;
++	bool moved = false;
++	size_t i;
++	size_t n = 0;
++
++	/* What is still denied */
++	for (i = 0; i < num_cur; i++) {
++		const SMB_ACE4PROP_T *ace = &cur[i].prop;
++
++		keep[i] = 0;
++		if (ace->aceType == SMB_ACE4_ACCESS_DENIED_ACE_TYPE) {
++			keep[i] = ace->aceMask &
++				  smbacl4_order_mask(sent, num_sent, ace);
++			/* The first of several is the one that counts */
++			keep[i] &= ~smbacl4_order_kept(cur, keep, i, &cur[i]);
++		}
++	}
++
++	/* What is still allowed before that */
++	for (i = num_cur; i > 0; i--) {
++		const SMB_ACE4PROP_T *ace = &cur[i - 1].prop;
++
++		if (ace->aceType == SMB_ACE4_ACCESS_DENIED_ACE_TYPE) {
++			pending |= keep[i - 1];
++		} else if (ace->aceType == SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE &&
++			   !cur[i - 1].extra)
++		{
++			keep[i - 1] = ace->aceMask & pending &
++				      smbacl4_order_mask(sent, num_sent, ace);
++			moved |= keep[i - 1] != 0;
++		}
++	}
++	for (i = 0; i < num_cur; i++) {
++		const SMB_ACE4PROP_T *ace = &cur[i].prop;
++
++		if (ace->aceType == SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE) {
++			keep[i] &= ~smbacl4_order_kept(cur, keep, i, &cur[i]);
++		}
++	}
++
++	for (i = 0; i < num_sent; i++) {
++		if (sent[i].prop.aceType == SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE) {
++			allowed = true;
++		} else if (allowed) {
++			moved = true;
++		}
++	}
++	if (!moved) {
++		/* The order makes no difference */
++		for (i = 0; i < num_sent; i++) {
++			out[i] = sent[i];
++		}
++		return num_sent;
++	}
++
++	/* DENY ACEs that are new, or new in part */
++	for (i = 0; i < num_sent; i++) {
++		const SMB_ACE4PROP_T *ace = &sent[i].prop;
++
++		if (ace->aceType != SMB_ACE4_ACCESS_DENIED_ACE_TYPE) {
++			continue;
++		}
++		mask = smbacl4_order_mask(cur, num_cur, ace);
++		if (ace->aceMask & ~mask) {
++			out[n] = sent[i];
++			out[n++].prop.aceMask &= ~mask;
++		}
++	}
++
++	/* The order of the current ACL, up to its last DENY ACE */
++	for (i = 0; i < num_cur; i++) {
++		if (keep[i] != 0) {
++			out[n] = cur[i];
++			out[n++].prop.aceMask = keep[i];
++		}
++	}
++
++	/* The other ALLOW ACEs. One without access may be there to block. */
++	for (i = 0; i < num_sent; i++) {
++		const SMB_ACE4PROP_T *ace = &sent[i].prop;
++
++		if (ace->aceType != SMB_ACE4_ACCESS_ALLOWED_ACE_TYPE) {
++			continue;
++		}
++		mask = smbacl4_order_kept(cur, keep, num_cur, &sent[i]);
++		if (ace->aceMask == 0 || (ace->aceMask & ~mask)) {
++			out[n++] = sent[i];
++		}
++	}
++
++	return n;
++}
++
++/*
++ * Clients put the DENY ACEs first when they write an ACL back, and the
++ * inherited ACEs last, whatever the order was. File systems with NFSv4 ACLs
++ * use other orders. For the mode 0604, ZFS has an ALLOW ACE for owner@ before
++ * the DENY ACE for group@, as the owner is usually a member of the group, and
++ * moving the DENY ACE to the front locks the owner out.
++ *
++ * Put the DENY ACEs that the file already has back to where they are in
++ * "cur_acl", the current ACL. To do so, repeat before each of them what the
++ * ACL allows there, as far as the new ACL "acl" still allows it to the same
++ * users. DENY ACEs that the client adds come first. The result is what the
++ * client would get by making its changes in place, so an ALLOW ACE counts
++ * before a later DENY ACE once the client removes a DENY ACE before both.
++ *
++ * Inherited ACEs stay behind the others if the current ACL has them there.
++ * After a chmod it may not, and a DENY ACE that was inherited must not end
++ * up behind the new ALLOW ACE for everyone@.
++ *
++ * Returns "acl" itself if the client did not sort the ACL, or NULL on error.
++ */
++static struct SMB4ACL_T *smbacl4_restore_order(TALLOC_CTX *mem_ctx,
++					       struct smbacl4_order *order,
++					       struct SMB4ACL_T *cur_acl,
++					       struct SMB4ACL_T *acl)
++{
++	TALLOC_CTX *frame = talloc_stackframe();
++	struct smbacl4_order_ace *cur = NULL;
++	struct smbacl4_order_ace *sent = NULL;
++	struct smbacl4_order_ace *out = NULL;
++	struct SMB4ACL_T *ordered = NULL;
++	uint32_t *keep = NULL;
++	size_t num_cur = 0;
++	size_t num_sent = 0;
++	size_t cur_explicit;
++	size_t sent_explicit;
++	size_t n;
++	size_t i;
++	bool ok;
++
++	ok = smbacl4_order_append(frame, acl, NULL, &sent, &num_sent);
++	if (!ok) {
++		goto fail;
++	}
++	ok = smbacl4_order_count_explicit(sent, num_sent, &sent_explicit);
++	if (ok) {
++		ok = smbacl4_order_is_sorted(sent, num_sent, sent_explicit);
++	}
++	if (!ok) {
++		TALLOC_FREE(frame);
++		return acl;
++	}
++
++	ok = smbacl4_order_current(frame, order, cur_acl, &cur, &num_cur);
++	if (!ok) {
++		goto fail;
++	}
++	ok = smbacl4_order_convert(frame, cur, num_cur, sent, num_sent);
++	if (!ok) {
++		goto fail;
++	}
++
++	keep = talloc_array(frame, uint32_t, num_cur);
++	out = talloc_array(frame, struct smbacl4_order_ace, num_cur + num_sent);
++	if (keep == NULL || out == NULL) {
++		errno = ENOMEM;
++		goto fail;
++	}
++
++	ok = smbacl4_order_count_explicit(cur, num_cur, &cur_explicit);
++	if (!ok) {
++		cur_explicit = num_cur;
++		sent_explicit = num_sent;
++	}
++	n = smbacl4_order_aces(cur,
++			       cur_explicit,
++			       sent,
++			       sent_explicit,
++			       keep,
++			       out);
++	n += smbacl4_order_aces(cur + cur_explicit,
++				num_cur - cur_explicit,
++				sent + sent_explicit,
++				num_sent - sent_explicit,
++				keep,
++				out + n);
++
++	ordered = smb_create_smb4acl(mem_ctx);
++	if (ordered == NULL) {
++		goto fail;
++	}
++	smbacl4_set_controlflags(ordered, smbacl4_get_controlflags(acl));
++	for (i = 0; i < n; i++) {
++		SMB_ACE4PROP_T prop = out[i].prop;
++		struct SMB4ACE_T *added = NULL;
++
++		if (out[i].named) {
++			prop.flags = out[i].orig.flags;
++			prop.who = out[i].orig.who;
++			prop.aceFlags &= ~SMB_ACE4_IDENTIFIER_GROUP;
++			prop.aceFlags |= out[i].orig.aceFlags &
++					 SMB_ACE4_IDENTIFIER_GROUP;
++		}
++		added = smb_add_ace4(ordered, &prop);
++		if (added == NULL) {
++			goto fail;
++		}
++	}
++
++	TALLOC_FREE(frame);
++	return ordered;
++
++fail:
++	TALLOC_FREE(ordered);
++	TALLOC_FREE(frame);
++	return NULL;
++}
++
+ NTSTATUS smb_set_nt_acl_nfs4(vfs_handle_struct *handle, files_struct *fsp,
+ 	const struct smbacl4_vfs_params *pparams,
+ 	uint32_t security_info_sent,
+@@ -1127,6 +1736,8 @@ NTSTATUS smb_set_nt_acl_nfs4(vfs_handle_struct *handle, files_struct *fsp,
+ {
+ 	struct smbacl4_vfs_params params;
+ 	struct SMB4ACL_T *theacl = NULL;
++	struct SMB4ACL_T *cur_acl = NULL;
++	struct smbacl4_order order = {};
+ 	bool	result, is_directory;
+ 
+ 	bool set_acl_as_root = false;
+@@ -1168,6 +1779,26 @@ NTSTATUS smb_set_nt_acl_nfs4(vfs_handle_struct *handle, files_struct *fsp,
+ 
+ 	is_directory = S_ISDIR(fsp->fsp_name->st.st_ex_mode);
+ 
++	if (pparams->restore_order && get_nfs4_native != NULL &&
++	    (security_info_sent & SECINFO_DACL) && psd->dacl != NULL)
++	{
++		/*
++		 * Read the ACL before the owner changes, as the client did.
++		 * If there is none, or if it can not be read, the new one is
++		 * stored in the order that the client sent.
++		 */
++		status = get_nfs4_native(handle, fsp, frame, &cur_acl);
++		if (!NT_STATUS_IS_OK(status)) {
++			DBG_INFO("Can not read the ACL of %s: %s\n",
++				 fsp_str_dbg(fsp),
++				 nt_errstr(status));
++			cur_acl = NULL;
++		}
++
++		uid_to_sid(&order.sid_owner, fsp->fsp_name->st.st_ex_uid);
++		gid_to_sid(&order.sid_group, fsp->fsp_name->st.st_ex_gid);
++	}
++
+ 	if (pparams->do_chown) {
+ 		/*
+ 		 * When the chown succeeds, the special entries in the
+@@ -1201,6 +1832,20 @@ NTSTATUS smb_set_nt_acl_nfs4(vfs_handle_struct *handle, files_struct *fsp,
+ 	}
+ 
+ 	smbacl4_set_controlflags(theacl, psd->type);
++
++	if (cur_acl != NULL) {
++		order.params = pparams;
++		order.is_directory = is_directory;
++		order.uid = fsp->fsp_name->st.st_ex_uid;
++		order.gid = fsp->fsp_name->st.st_ex_gid;
++		theacl = smbacl4_restore_order(frame, &order, cur_acl, theacl);
++		if (theacl == NULL) {
++			saved_errno = errno;
++			TALLOC_FREE(frame);
++			return map_nt_error_from_unix(saved_errno);
++		}
++	}
++
+ 	smbacl4_dump_nfs4acl(10, theacl);
+ 
+ 	if (set_acl_as_root) {
+diff --git a/source3/modules/nfs4_acls.h b/source3/modules/nfs4_acls.h
+index f1066d0..184693e 100644
+--- a/source3/modules/nfs4_acls.h
++++ b/source3/modules/nfs4_acls.h
+@@ -111,6 +111,7 @@ enum smbacl4_acedup_enum {e_dontcare=0, e_reject=1, e_ignore=2, e_merge=3};
+ struct smbacl4_vfs_params {
+ 	enum smbacl4_mode_enum mode;
+ 	bool do_chown;
++	bool restore_order;
+ 	enum smbacl4_acedup_enum acedup;
+ 	bool map_full_control;
+ };
+-- 
+2.55.0
+
