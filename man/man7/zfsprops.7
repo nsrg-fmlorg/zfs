@@ -1327,7 +1327,8 @@ This property may be changed with
 .It Sy iolimit_bw_total Ns = Ns Ar size Ns | Ns Sy none
 Limits the read, write, or combined bandwidth, respectively, that a dataset and
 its descendants can consume.
-Limits are applied to file systems, volumes and their snapshots.
+Limits are applied to file systems, volumes, and their snapshots, which share
+the limits of the dataset they were taken from.
 Bandwidth limits are in bytes per second.
 .Pp
 The configured limits are hierarchical, just like quotas; i.e., even if a
@@ -1343,7 +1344,7 @@ or RAIDZ).
 Read bandwidth consumption is based on:
 .Bl -bullet
 .It
-read-like syscalls, eg.,
+read-like syscalls, e.g.,
 .Xr aio_read 2 ,
 .Xr copy_file_range 2 ,
 .Xr pread 2 ,
@@ -1357,15 +1358,17 @@ syscalls like
 and
 .Xr getdirentries 2
 .It
-reading via mmaped files
+reading via memory mapped files
 .It
 .Nm zfs Cm send
+.It
+.Nm zfs Cm rewrite
 .El
 .Pp
 Write bandwidth consumption is based on:
 .Bl -bullet
 .It
-write-like syscalls, eg.,
+write-like syscalls, e.g.,
 .Xr aio_write 2 ,
 .Xr copy_file_range 2 ,
 .Xr pwrite 2 ,
@@ -1373,10 +1376,17 @@ write-like syscalls, eg.,
 .Xr write 2 ,
 .Xr writev 2
 .It
-writing via mmaped files
+writing via memory mapped files
 .It
 .Nm zfs Cm receive
+.It
+.Nm zfs Cm rewrite
 .El
+.Pp
+A process waits for its turn before its request is executed, and a request is
+not split: one that is larger than what the limit allows for in a second is
+executed at once after the wait it is worth.
+Changing a limit lets all the waiting requests in the pool go.
 .It Sy iolimit_op_read Ns = Ns Ar count Ns | Ns Sy none
 .It Sy iolimit_op_write Ns = Ns Ar count Ns | Ns Sy none
 .It Sy iolimit_op_total Ns = Ns Ar count Ns | Ns Sy none
@@ -1390,8 +1400,8 @@ Read operations consumption is based on:
 read-like syscalls where the number of operations is equal to the number of
 blocks being read (never less than 1)
 .It
-reading via mmaped files, where the number of operations is equal to the
-number of pages being read (never less than 1)
+reading via memory mapped files, where the number of operations is equal to the
+number of blocks being read (never less than 1)
 .It
 syscalls accessing metadata:
 .Xr readlink 2 ,
@@ -1404,8 +1414,8 @@ Write operations consumption is based on:
 write-like syscalls where the number of operations is equal to the number of
 blocks being written (never less than 1)
 .It
-writing via mmaped files, where the number of operations is equal to the
-number of pages being written (never less than 1)
+writing via memory mapped files, where the number of operations is equal to the
+number of blocks being written (never less than 1)
 .It
 syscalls modifying a directory's content:
 .Xr bind 2 (UNIX-domain sockets) ,
@@ -1419,7 +1429,7 @@ syscalls modifying a directory's content:
 .Xr symlink 2 ,
 .Xr unlink 2
 .It
-syscalls modifing metadata:
+syscalls modifying metadata:
 .Xr chflags 2 ,
 .Xr chmod 2 ,
 .Xr chown 2 ,
