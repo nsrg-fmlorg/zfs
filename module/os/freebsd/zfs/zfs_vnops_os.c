@@ -1746,12 +1746,7 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 		return (0);
 	}
 
-	error = 0;
 	os = zfsvfs->z_os;
-	offset = zfs_uio_offset(uio);
-	orig_resid = zfs_uio_resid(uio);
-	prefetch = zp->z_zn_prefetch;
-	zap = zap_attribute_long_alloc();
 
 	/*
 	 * Calling zfs_iolimit_data_read() for each directory entry would be
@@ -1767,6 +1762,11 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 		zfs_exit(zfsvfs, FTAG);
 		return (error);
 	}
+
+	offset = zfs_uio_offset(uio);
+	orig_resid = zfs_uio_resid(uio);
+	prefetch = zp->z_zn_prefetch;
+	zap = zap_attribute_long_alloc();
 
 	/*
 	 * Initialize the iterator cursor.
@@ -1929,11 +1929,8 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 	 * read.
 	 */
 	if (error == 0 && outcount > zp->z_blksz) {
-		error = zfs_iolimit_data_read(os, zp->z_blksz,
+		zfs_iolimit_data_read_nofail(os, zp->z_blksz,
 		    outcount - zp->z_blksz);
-		if (error != 0) {
-			goto update;
-		}
 	}
 
 	if (zfs_uio_segflg(uio) == UIO_SYSSPACE && zfs_uio_iovcnt(uio) == 1) {
@@ -4200,6 +4197,11 @@ zfs_space(znode_t *zp, int cmd, flock64_t *bfp, int flag,
 		return (error);
 	}
 
+	if ((error = zfs_iolimit_metadata_write(zfsvfs->z_os)) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+
 	off = bfp->l_start;
 	len = bfp->l_len; /* 0 means from off to end of file */
 
@@ -4390,10 +4392,10 @@ zfs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 	zfs_locked_range_t *lr;
 	vm_object_t object;
 	off_t start, end, obj_size;
-	size_t accbytes;
+	size_t accbytes, iobytes = 0;
 	uint_t blksz;
 	int pgsin_b, pgsin_a;
-	int error;
+	int error = 0;
 
 	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
 		return (zfs_vm_pagerret_error);
@@ -4482,13 +4484,6 @@ zfs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 			accbytes += PAGE_SIZE;
 		}
 	}
-	error = zfs_iolimit_data_read(zfsvfs->z_os, zp->z_blksz, accbytes);
-	if (error != 0) {
-		/*
-		 * XXX EINTR will be converted to VM_PAGER_ERROR. Is it safe?
-		 */
-		goto out;
-	}
 
 	/*
 	 * NB: we need to pass the exact byte size of the data that we expect
@@ -4519,10 +4514,22 @@ zfs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 		    last_size);
 		if (error != 0)
 			break;
+		iobytes += IDX_TO_OFF(count1);
+		if (i == 0)
+			iobytes += IDX_TO_OFF(pgsin_b);
+		if (j == count)
+			iobytes += IDX_TO_OFF(pgsin_a);
 		i += count1 - 1;
 	}
-out:
+
 	zfs_rangelock_exit(lr);
+
+	/*
+	 * The pages around the requested ones won't fault any more, so they are
+	 * charged here too, once we know how many of them there were. Failing
+	 * with EINTR here would get the process a SIGBUS.
+	 */
+	zfs_iolimit_data_read_nofail(zfsvfs->z_os, zp->z_blksz, iobytes);
 	ZFS_ACCESSTIME_STAMP(zfsvfs, zp);
 
 	dataset_kstats_update_read_kstats(&zfsvfs->z_kstat, accbytes);
@@ -4685,9 +4692,8 @@ zfs_putpages(struct vnode *vp, vm_page_t *ma, size_t len, int flags,
 		goto out;
 	}
 
-	if (zfs_iolimit_data_write(zfsvfs->z_os, zp->z_blksz, len) != 0) {
-		goto out;
-	}
+	/* The pages are modified already, there is no failing with EINTR. */
+	zfs_iolimit_data_write_nofail(zfsvfs->z_os, zp->z_blksz, len);
 
 	tx = dmu_tx_create(zfsvfs->z_os);
 	dmu_tx_hold_write(tx, zp->z_id, off, len);
@@ -7157,7 +7163,9 @@ zfs_deallocate(struct vop_deallocate_args *ap)
 		return (0);
 	}
 
-	error = zfs_freesp(zp, off, len, O_RDWR, TRUE);
+	error = zfs_iolimit_metadata_write(zfsvfs->z_os);
+	if (error == 0)
+		error = zfs_freesp(zp, off, len, O_RDWR, TRUE);
 	if (error == 0) {
 		if (zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS ||
 		    (ap->a_ioflag & IO_SYNC) != 0)

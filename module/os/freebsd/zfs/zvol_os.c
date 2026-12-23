@@ -662,10 +662,6 @@ zvol_strategy_impl(zv_request_t *zvr)
 	    doread ? RL_READER : RL_WRITER);
 
 	if (bp->bio_cmd == BIO_DELETE) {
-		/* Should we account only for a single metadata write? */
-		error = zfs_iolimit_metadata_write(zv->zv_objset);
-		if (error != 0)
-			goto unlock;
 		dmu_tx_t *tx = dmu_tx_create(zv->zv_objset);
 		error = dmu_tx_assign(tx, DMU_TX_WAIT);
 		if (error != 0) {
@@ -679,20 +675,12 @@ zvol_strategy_impl(zv_request_t *zvr)
 		}
 		goto unlock;
 	}
-        while (resid != 0 && off < volsize) {
+	while (resid != 0 && off < volsize) {
 		size_t size = MIN(resid, zvol_maxphys);
 		if (doread) {
-			error = zfs_iolimit_data_read(zv->zv_objset,
-			    zv->zv_volblocksize, size);
-			if (error != 0)
-				break;
 			error = dmu_read_by_dnode(zv->zv_dn, off, size, addr,
 			    DMU_READ_PREFETCH);
 		} else {
-			error = zfs_iolimit_data_write(zv->zv_objset,
-			    zv->zv_volblocksize, size);
-			if (error != 0)
-				break;
 			dmu_tx_t *tx = dmu_tx_create(os);
 			dmu_tx_hold_write_by_dnode(tx, zv->zv_dn, off, size);
 			error = dmu_tx_assign(tx, DMU_TX_WAIT);
@@ -719,12 +707,7 @@ unlock:
 	zfs_rangelock_exit(lr);
 
 	bp->bio_completed = bp->bio_length - resid;
-	if (error == EINTR && bp->bio_completed > 0)
-		error = 0;
-	/* Convert checksum errors into IO errors. */
-	else if (error == ECKSUM)
-		error = SET_ERROR(EIO);
-	if (error == 0 && bp->bio_completed < bp->bio_length && off > volsize)
+	if (bp->bio_completed < bp->bio_length && off > volsize)
 		error = SET_ERROR(EINVAL);
 
 	switch (bp->bio_cmd) {
@@ -757,10 +740,44 @@ out:
 		biofinish(bp, NULL, error);
 }
 
+/*
+ * Charge the request to iolimit. A delete counts as a single metadata write, a
+ * flush is free.
+ */
+static void
+zvol_iolimit_charge(zv_request_t *zvr, zfs_iolimit_wait_t *iw)
+{
+	struct bio *bp = zvr->bio;
+	zvol_state_t *zv = zvr->zv;
+
+	memset(iw, 0, sizeof (*iw));
+
+	rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+	if ((zv->zv_flags & (ZVOL_REMOVING | ZVOL_RESUME_FAILED)) == 0 &&
+	    zv->zv_objset != NULL) {
+		if (bp->bio_cmd == BIO_DELETE) {
+			zfs_iolimit_charge(zv->zv_objset, B_TRUE, 0, 0, iw);
+		} else if (bp->bio_length > 0 &&
+		    (bp->bio_cmd == BIO_READ || bp->bio_cmd == BIO_WRITE)) {
+			zfs_iolimit_charge(zv->zv_objset,
+			    bp->bio_cmd == BIO_WRITE, zv->zv_volblocksize,
+			    bp->bio_length, iw);
+		}
+	}
+	rw_exit(&zv->zv_suspend_lock);
+}
+
 static void
 zvol_strategy_task(void *arg)
 {
 	zv_request_task_t *task = arg;
+
+	if (!task->charged) {
+		zvol_iolimit_charge(&task->zvr, &task->iw);
+		task->charged = B_TRUE;
+	}
+	if (zv_request_task_defer(task, zvol_strategy_task))
+		return;
 
 	zvol_strategy_impl(&task->zvr);
 	zv_request_task_free(task);
@@ -796,6 +813,11 @@ zvol_geom_bio_strategy(struct bio *bp, boolean_t sync)
 	};
 
 	if (sync || zvol_request_sync) {
+		zfs_iolimit_wait_t iw;
+
+		/* An error would be taken for a failure of the device. */
+		zvol_iolimit_charge(&zvr, &iw);
+		zfs_iolimit_wait(&iw);
 		zvol_strategy_impl(&zvr);
 		return;
 	}
@@ -804,8 +826,8 @@ zvol_geom_bio_strategy(struct bio *bp, boolean_t sync)
 	    ZVOL_TASKQ_OFFSET_SHIFT);
 	tq_idx = taskq_hash % ztqs->tqs_cnt;
 	task = zv_request_task_create(zvr);
-	taskq_dispatch_ent(ztqs->tqs_taskq[tq_idx], zvol_strategy_task, task,
-	    0, &task->ent);
+	task->tq = ztqs->tqs_taskq[tq_idx];
+	taskq_dispatch_ent(task->tq, zvol_strategy_task, task, 0, &task->ent);
 }
 
 static void
@@ -854,6 +876,11 @@ zvol_cdev_read(struct cdev *dev, struct uio *uio_s, int ioflag)
 		/* Don't read past the end. */
 		if (bytes > volsize - zfs_uio_offset(&uio))
 			bytes = volsize - zfs_uio_offset(&uio);
+
+		error = zfs_iolimit_data_read(zv->zv_objset,
+		    zv->zv_volblocksize, bytes);
+		if (error != 0)
+			break;
 
 		error =  dmu_read_uio_dnode(zv->zv_dn, &uio, bytes,
 		    DMU_READ_PREFETCH);
@@ -908,11 +935,16 @@ zvol_cdev_write(struct cdev *dev, struct uio *uio_s, int ioflag)
 	while (zfs_uio_resid(&uio) > 0 && zfs_uio_offset(&uio) < volsize) {
 		uint64_t bytes = MIN(zfs_uio_resid(&uio), DMU_MAX_ACCESS >> 1);
 		uint64_t off = zfs_uio_offset(&uio);
-		dmu_tx_t *tx = dmu_tx_create(zv->zv_objset);
 
 		if (bytes > volsize - off)	/* Don't write past the end. */
 			bytes = volsize - off;
 
+		error = zfs_iolimit_data_write(zv->zv_objset,
+		    zv->zv_volblocksize, bytes);
+		if (error != 0)
+			break;
+
+		dmu_tx_t *tx = dmu_tx_create(zv->zv_objset);
 		dmu_tx_hold_write_by_dnode(tx, zv->zv_dn, off, bytes);
 		error = dmu_tx_assign(tx, DMU_TX_WAIT);
 		if (error) {

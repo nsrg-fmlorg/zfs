@@ -21,6 +21,7 @@
 #include <sys/dmu_objset.h>
 #include <sys/sa_impl.h>
 #include <sys/zfeature.h>
+#include <sys/zfs_iolimit.h>
 
 /*
  * ZPL attribute registration table.
@@ -253,6 +254,9 @@ zfs_sa_set_xattr(znode_t *zp, const char *name, const void *value, size_t vsize)
 	    NV_ENCODE_XDR, KM_SLEEP);
 	if (error)
 		goto out_free;
+
+	/* The cached list has been changed already, there is no way back. */
+	zfs_iolimit_metadata_write_nofail(zfsvfs->z_os);
 
 	zilog = zfsvfs->z_log;
 

@@ -178,7 +178,7 @@ int dsl_dir_set_quota(const char *ddname, zprop_source_t source,
     uint64_t quota);
 int dsl_dir_set_reservation(const char *ddname, zprop_source_t source,
     uint64_t reservation);
-int dsl_dir_set_iolimit(const char *dsname, zfs_prop_t prop, uint64_t value);
+void dsl_dir_iolimit_sync(dsl_dir_t *dd, dmu_tx_t *tx);
 int dsl_dir_activate_fs_ss_limit(const char *);
 int dsl_fs_ss_limit_check(dsl_dir_t *, uint64_t, zfs_prop_t, dsl_dir_t *,
     cred_t *);

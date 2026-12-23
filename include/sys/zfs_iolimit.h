@@ -48,13 +48,22 @@ struct zfs_iolimit;
 #define	ZFS_IOLIMIT_LAST	ZFS_IOLIMIT_OP_TOTAL
 #define	ZFS_IOLIMIT_NTYPES	(ZFS_IOLIMIT_LAST + 1)
 
-int zfs_iolimit_prop_to_type(zfs_prop_t prop);
+/*
+ * The time a charged request has to wait for, valid as long as the limits it
+ * was computed from.
+ */
+typedef struct zfs_iolimit_wait {
+	spa_t		*iw_spa;
+	hrtime_t	iw_until;	/* 0 if there is no need to wait */
+	uint64_t	iw_gen;		/* spa_iolimit_gen when charged */
+} zfs_iolimit_wait_t;
+
+boolean_t zfs_prop_is_iolimit(zfs_prop_t prop);
 zfs_prop_t zfs_iolimit_type_to_prop(int type);
 
-struct zfs_iolimit *zfs_iolimit_alloc(const uint64_t *limits);
+struct zfs_iolimit *zfs_iolimit_update(struct zfs_iolimit *iol,
+    const uint64_t *limits);
 void zfs_iolimit_free(struct zfs_iolimit *iol);
-struct zfs_iolimit *zfs_iolimit_set(struct zfs_iolimit *iol, zfs_prop_t prop,
-    uint64_t limit);
 
 int zfs_iolimit_data_read(objset_t *os, size_t blocksize, size_t bytes);
 int zfs_iolimit_data_write(objset_t *os, size_t blocksize, size_t bytes);
@@ -63,9 +72,16 @@ int zfs_iolimit_data_copy(objset_t *srcos, objset_t *dstos, size_t blocksize,
 int zfs_iolimit_metadata_read(objset_t *os);
 int zfs_iolimit_metadata_write(objset_t *os);
 
-void zfs_iolimit_data_read_spin(objset_t *os, size_t blocksize, size_t bytes);
-void zfs_iolimit_data_write_spin(objset_t *os, size_t blocksize,
+void zfs_iolimit_data_read_nofail(objset_t *os, size_t blocksize,
     size_t bytes);
+void zfs_iolimit_data_write_nofail(objset_t *os, size_t blocksize,
+    size_t bytes);
+void zfs_iolimit_metadata_write_nofail(objset_t *os);
+
+void zfs_iolimit_charge(objset_t *os, boolean_t write, size_t blocksize,
+    size_t bytes, zfs_iolimit_wait_t *iw);
+hrtime_t zfs_iolimit_remaining(const zfs_iolimit_wait_t *iw);
+void zfs_iolimit_wait(const zfs_iolimit_wait_t *iw);
 
 #ifdef	__cplusplus
 }

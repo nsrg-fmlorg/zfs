@@ -65,6 +65,7 @@ extern __attribute__((noreturn)) void zk_thread_exit(void);
 extern int zk_thread_join(kthread_t *t);
 
 #define	issig()		(FALSE)
+#define	issig_fatal()	(FALSE)
 
 #define	KPREEMPT_SYNC		(-1)
 

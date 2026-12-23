@@ -30,4 +30,10 @@
 
 extern int issig(void);
 
+/*
+ * Is the process being killed? Unlike with issig(), a system call that must
+ * not fail with EINTR can return early on this: there is nobody to see it.
+ */
+#define	issig_fatal()	fatal_signal_pending(current)
+
 #endif /* SPL_SIGNAL_H */

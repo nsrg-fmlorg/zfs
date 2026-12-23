@@ -32,8 +32,9 @@
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/spa_impl.h>
+#include <sys/zfs_delay.h>
 #include <sys/zfs_iolimit.h>
-#include <sys/zfs_vfsops.h>
+#include <sys/zil_impl.h>
 
 /*
  * The following comment describes rate limiting bandwidth and operations for
@@ -50,7 +51,7 @@
  * The reasons for this design choice are the following:
  * - It would be impossible or at least very complicated to enforce such limits
  *   at the VDEV level, especially for writes. At that point the writes are
- *   already assigned to the specific txg and wating here would mean the whole
+ *   already assigned to the specific txg and waiting here would mean the whole
  *   pool has to wait.
  * - It would be hard to predict what limits should be configured as there are a
  *   lot of factors that dictate how much disk bandwidth is really required
@@ -83,15 +84,6 @@
  * the ds_dir->dd_iolimit_root will be set to NULL, so we know we don't
  * have to do any accounting.
  *
- * The limits are configured per second, but we divde the second and the limits
- * into IOLIMIT_RESOLUTION slots (16 by default). This is to avoid a choking
- * effect, when process is doing progress in 1s steps. For example if we have
- * read bandwidth limits configured to 100MB/s and the process is trying to
- * read 130MB, it will take 1.3 seconds, not 2 seconds.
- * Note that very low limits may be rounded up - 7 ops/s limit will be rounded
- * up to 16 ops/s, so each time slot is assigned 1 op/s limit. This rounding up
- * is done in the kernel and isn't shown in the properties.
- *
  * How does the accounting work?
  *
  * When a request comes, we may need to consider multiple limits.
@@ -100,52 +92,57 @@
  * and two total operations. Not all of those limits have to be configured or
  * some might be configured on a dataset and others on a parent dataset(s).
  *
- * For each type we use two fields to track the wait times: iol_timeslot and
- * iol_reminder. iol_timeslot holds the point in time up to which the last
- * processes is waiting for. If the iol_timeslot is lower than the current time,
- * it means that no processes are waiting. iol_reminder is the amount of data
- * modulo the limit. For example if we have a read bandwidth limit of 64MB/s,
- * so it is 4MB per 1/16s. The process is trying to read 11MB. This would
- * give us iol_timeslot = now + 2 (we account for 2 full time slots of 1/16s)
- * and iol_reminder = 3MB. This process has to sleep for 2/16s. When immediately
- * another process is trying to read 1MB, this 1MB will be added to the current
- * iol_reminder giving 4MB, so full limit unit for 1/16s. Now iol_timeslot will
- * be set to now + 3 and iol_reminder to 0. The last process is going to sleep
- * for 3/16s.
+ * For each limit we keep a single number, iol_busy: the point in time up to
+ * which the limit is used up by the requests charged so far. A request moves
+ * it forward by the time the limit needs for it (count / limit seconds,
+ * computed in nanoseconds), starting from now if the limit was idle, and then
+ * waits until iol_busy is no more than IOLIMIT_BURST ahead. There is no
+ * allocation per request, no history, and no rounding of the limit: it costs
+ * the same to enforce 7 ops/s and 10GB/s.
+ *
+ * For example with a read bandwidth limit of 64MB/s and IOLIMIT_BURST of 1/16
+ * second, a process reading 11MB moves iol_busy to now + 11/64s and sleeps for
+ * 7/64s. When immediately another process reads 1MB, iol_busy moves to
+ * now + 12/64s and that process sleeps for 8/64s.
+ *
+ * Waiting is done with no more than the locks the caller already holds, in
+ * steps of IOLIMIT_SLICE, so that a process being killed and a change of the
+ * limits are both noticed soon, however low the limit is.
  */
 
 /*
- * Number of slots we divide one second into. More granularity is better for
- * interactivity, but for small limits we may lose some precision.
+ * How far ahead of the limit requests may run before they have to wait. This
+ * is what one second is divided into to avoid a process making progress in
+ * jumps, and what saves small requests a sleep each.
  */
-#define	IOLIMIT_RESOLUTION	16
+#define	IOLIMIT_BURST	(NANOSEC / 16)
+
+/* The longest sleep between looking for signals and changed limits. */
+#define	IOLIMIT_SLICE	(NANOSEC / 10)
+
+/* The most a limit can be used up in advance; keeps hrtime_t from wrapping. */
+#define	IOLIMIT_MAXBUSY	(INT64_MAX / 4)
 
 struct zfs_iolimit {
 	kmutex_t	iol_lock;
 	uint64_t	iol_limits[ZFS_IOLIMIT_NTYPES];
-	uint64_t	iol_timeslot[ZFS_IOLIMIT_NTYPES];
-	uint64_t	iol_reminder[ZFS_IOLIMIT_NTYPES];
+	hrtime_t	iol_busy[ZFS_IOLIMIT_NTYPES];
 };
 
-int
-zfs_iolimit_prop_to_type(zfs_prop_t prop)
+boolean_t
+zfs_prop_is_iolimit(zfs_prop_t prop)
 {
 
 	switch (prop) {
 	case ZFS_PROP_IOLIMIT_BW_READ:
-		return (ZFS_IOLIMIT_BW_READ);
 	case ZFS_PROP_IOLIMIT_BW_WRITE:
-		return (ZFS_IOLIMIT_BW_WRITE);
 	case ZFS_PROP_IOLIMIT_BW_TOTAL:
-		return (ZFS_IOLIMIT_BW_TOTAL);
 	case ZFS_PROP_IOLIMIT_OP_READ:
-		return (ZFS_IOLIMIT_OP_READ);
 	case ZFS_PROP_IOLIMIT_OP_WRITE:
-		return (ZFS_IOLIMIT_OP_WRITE);
 	case ZFS_PROP_IOLIMIT_OP_TOTAL:
-		return (ZFS_IOLIMIT_OP_TOTAL);
+		return (B_TRUE);
 	default:
-		panic("Invalid property %d", prop);
+		return (B_FALSE);
 	}
 }
 
@@ -184,37 +181,6 @@ iolimit_is_none(const uint64_t *limits)
 	return (B_TRUE);
 }
 
-struct zfs_iolimit *
-zfs_iolimit_alloc(const uint64_t *limits)
-{
-	struct zfs_iolimit *iol;
-	int i;
-
-	ASSERT(limits == NULL || !iolimit_is_none(limits));
-
-	iol = kmem_zalloc(sizeof (*iol), KM_SLEEP);
-
-	mutex_init(&iol->iol_lock, NULL, MUTEX_DEFAULT, NULL);
-
-	if (limits != NULL) {
-		for (i = ZFS_IOLIMIT_FIRST; i <= ZFS_IOLIMIT_LAST; i++) {
-			uint64_t limit;
-
-			/*
-			 * We cannot have limits lower than IOLIMIT_RESOLUTION
-			 * as they will effectively be zero, so unlimited.
-			 */
-			limit = limits[i];
-			if (limit > 0 && limit < IOLIMIT_RESOLUTION) {
-				limit = IOLIMIT_RESOLUTION;
-			}
-			iol->iol_limits[i] = limit / IOLIMIT_RESOLUTION;
-		}
-	}
-
-	return (iol);
-}
-
 void
 zfs_iolimit_free(struct zfs_iolimit *iol)
 {
@@ -229,45 +195,58 @@ zfs_iolimit_free(struct zfs_iolimit *iol)
 }
 
 /*
- * If this change will make all the limits to be 0, we free the zfs_iolimit
- * structure and return NULL.
+ * Make iol, which may be NULL, enforce the given limits, and return what to use
+ * from now on: NULL if there is nothing to limit. The caller must keep others
+ * from using iol. A limit that changes starts afresh, so that nobody has to
+ * wait for requests charged at the old rate.
  */
 struct zfs_iolimit *
-zfs_iolimit_set(struct zfs_iolimit *iol, zfs_prop_t prop, uint64_t limit)
+zfs_iolimit_update(struct zfs_iolimit *iol, const uint64_t *limits)
 {
-	int type;
 
-	if (iol == NULL) {
-		if (limit == 0) {
-			return (NULL);
-		} else {
-			iol = zfs_iolimit_alloc(NULL);
-		}
-	}
-
-	type = zfs_iolimit_prop_to_type(prop);
-	if (limit > 0 && limit < IOLIMIT_RESOLUTION) {
-		limit = IOLIMIT_RESOLUTION;
-	}
-	iol->iol_limits[type] = limit / IOLIMIT_RESOLUTION;
-
-	if (iolimit_is_none(iol->iol_limits)) {
+	if (iolimit_is_none(limits)) {
 		zfs_iolimit_free(iol);
 		return (NULL);
+	}
+
+	if (iol == NULL) {
+		iol = kmem_zalloc(sizeof (*iol), KM_SLEEP);
+		mutex_init(&iol->iol_lock, NULL, MUTEX_DEFAULT, NULL);
+	}
+
+	for (int i = ZFS_IOLIMIT_FIRST; i <= ZFS_IOLIMIT_LAST; i++) {
+		if (iol->iol_limits[i] != limits[i]) {
+			iol->iol_limits[i] = limits[i];
+			iol->iol_busy[i] = 0;
+		}
 	}
 
 	return (iol);
 }
 
 /*
- * Return the current time expressed in 1/IOLIMIT_RESOLUTION-second slots.
- * Uses the monotonic clock (gethrtime) rather than wallclock - admin time
- * adjustments must not stall or burst rate-limited I/O.
+ * Return how long it takes to use up count at limit per second. Rounded up, so
+ * that many small requests cannot add up to more than the limit.
  */
-static __inline hrtime_t
-gettimeslot(void)
+static hrtime_t
+iolimit_cost(uint64_t count, uint64_t limit)
 {
-	return (gethrtime() / (NANOSEC / IOLIMIT_RESOLUTION));
+	uint64_t secs = count / limit;
+	uint64_t rest = count % limit;
+
+	if (secs >= IOLIMIT_MAXBUSY / NANOSEC) {
+		return (IOLIMIT_MAXBUSY);
+	}
+
+	/* Give up on precision nobody can notice rather than overflow. */
+	while (rest > UINT64_MAX / NANOSEC) {
+		rest >>= 1;
+		limit >>= 1;
+	}
+
+	rest *= NANOSEC;
+
+	return (secs * NANOSEC + rest / limit + (rest % limit != 0));
 }
 
 /*
@@ -288,12 +267,18 @@ iolimit_types(const uint64_t *counts)
 	return (types);
 }
 
-static boolean_t
+/*
+ * Is there anything to charge? This is all that datasets without limits pay
+ * for, so keep it short. Replay of the intent log is not charged: that is what
+ * has been charged before the crash, and it holds up the mount.
+ */
+static inline boolean_t
 iolimit_exists(objset_t *os)
 {
 	ASSERT3P(os->os_dsl_dataset, !=, NULL);
 
-	return (os->os_dsl_dataset->ds_dir->dd_iolimit_root != NULL);
+	return (os->os_dsl_dataset->ds_dir->dd_iolimit_root != NULL &&
+	    (os->os_zil == NULL || !os->os_zil->zl_replay));
 }
 
 /*
@@ -321,7 +306,7 @@ iolimit_first(objset_t *os, int types)
 			mytypes = iolimit_types(dd->dd_iolimit->iol_limits);
 			if ((mytypes & types) != 0) {
 				/*
-				 * This dataset has at last one limit we are
+				 * This dataset has at least one limit we are
 				 * interested in.
 				 */
 				return (dd);
@@ -359,7 +344,7 @@ iolimit_parent(dsl_dir_t *dd, int types)
 			mytypes = iolimit_types(dd->dd_iolimit->iol_limits);
 			if ((mytypes & types) != 0) {
 				/*
-				 * This dataset has at last one limit we are
+				 * This dataset has at least one limit we are
 				 * interested in.
 				 */
 				return (dd);
@@ -371,419 +356,346 @@ iolimit_parent(dsl_dir_t *dd, int types)
 /*
  * Charge for our request across all the types configured in this iolimit
  * structure.
- * Return a timeslot we should wait for or now if we can execute the request
- * without waiting (we are within limits).
+ * Return the time until which the most used up of them is used up.
  */
 static hrtime_t
 iolimit_charge(struct zfs_iolimit *iol, hrtime_t now, const uint64_t *counts)
 {
-	hrtime_t timeslot;
-	int type;
-
-	timeslot = now;
+	hrtime_t busy = now;
 
 	mutex_enter(&iol->iol_lock);
 
-	for (type = ZFS_IOLIMIT_FIRST; type <= ZFS_IOLIMIT_LAST; type++) {
-		uint64_t count;
-
-		if (iol->iol_limits[type] == 0) {
-			/* This type has no limit configured on this dataset. */
-			continue;
-		}
-		count = counts[type];
-		if (count == 0) {
-			/* Not interested in this type. */
+	for (int i = ZFS_IOLIMIT_FIRST; i <= ZFS_IOLIMIT_LAST; i++) {
+		if (iol->iol_limits[i] == 0 || counts[i] == 0) {
 			continue;
 		}
 
-		if (iol->iol_timeslot[type] < now) {
-			iol->iol_timeslot[type] = now;
-			iol->iol_reminder[type] = 0;
-		} else {
-			count += iol->iol_reminder[type];
-		}
-
-		iol->iol_timeslot[type] += count / iol->iol_limits[type];
-		iol->iol_reminder[type] = count % iol->iol_limits[type];
-
-		if (timeslot < iol->iol_timeslot[type]) {
-			timeslot = iol->iol_timeslot[type];
-		}
+		iol->iol_busy[i] = MIN(MAX(iol->iol_busy[i], now) +
+		    iolimit_cost(counts[i], iol->iol_limits[i]),
+		    now + IOLIMIT_MAXBUSY);
+		busy = MAX(busy, iol->iol_busy[i]);
 	}
 
 	mutex_exit(&iol->iol_lock);
 
-	return (timeslot);
-}
-
-static hrtime_t
-iolimit_charge_all(objset_t *os, const uint64_t *counts)
-{
-	dsl_dir_t *dd;
-	hrtime_t now, timeslot;
-	int types;
-
-	ASSERT(RRM_READ_HELD(&os->os_spa->spa_iolimit_lock));
-
-	types = iolimit_types(counts);
-	now = timeslot = gettimeslot();
-
-	for (dd = iolimit_first(os, types); dd != NULL;
-	    dd = iolimit_parent(dd, types)) {
-		hrtime_t ts;
-
-		ts = iolimit_charge(dd->dd_iolimit, now, counts);
-		if (ts > timeslot) {
-			timeslot = ts;
-		}
-	}
-
-	return (timeslot);
+	return (busy);
 }
 
 /*
- * Reimburse the iolimit charge when an I/O operation is interrupted.
+ * Give back what a request that will not be executed was charged.
  */
 static void
-iolimit_reimburse(struct zfs_iolimit *iol, hrtime_t now, const uint64_t *counts)
+iolimit_refund(struct zfs_iolimit *iol, const uint64_t *counts)
 {
-	int type;
 
 	mutex_enter(&iol->iol_lock);
 
-	for (type = ZFS_IOLIMIT_FIRST; type <= ZFS_IOLIMIT_LAST; type++) {
-		uint64_t count, reminder;
-
-		if (iol->iol_limits[type] == 0) {
-			/* This type has no limit configured on this dataset. */
-			continue;
-		}
-		count = counts[type];
-		if (count == 0) {
-			/* Not interested in this type. */
+	for (int i = ZFS_IOLIMIT_FIRST; i <= ZFS_IOLIMIT_LAST; i++) {
+		if (iol->iol_limits[i] == 0 || counts[i] == 0) {
 			continue;
 		}
 
-		if (iol->iol_timeslot[type] < now) {
-			/* Nothing to reimburse here. */
-			continue;
-		}
-
-		iol->iol_timeslot[type] -= count / iol->iol_limits[type];
-		reminder = count % iol->iol_limits[type];
-		if (reminder > iol->iol_reminder[type]) {
-			iol->iol_timeslot[type]--;
-			iol->iol_reminder[type] += iol->iol_limits[type];
-		}
-		iol->iol_reminder[type] -= reminder;
+		/* What is left in the past counts as idle, see above. */
+		iol->iol_busy[i] -= MIN(iol->iol_busy[i],
+		    iolimit_cost(counts[i], iol->iol_limits[i]));
 	}
 
 	mutex_exit(&iol->iol_lock);
 }
 
+/*
+ * Charge the dataset and its ancestors, and extend the wait to cover it.
+ */
 static void
-iolimit_reimburse_all(objset_t *os, const uint64_t *counts)
+iolimit_charge_all(objset_t *os, const uint64_t *counts, zfs_iolimit_wait_t *iw)
 {
-	dsl_dir_t *dd;
-	hrtime_t now;
-	int types;
-
-	now = gettimeslot();
-
-	ASSERT(RRM_READ_HELD(&os->os_spa->spa_iolimit_lock));
-
-	types = iolimit_types(counts);
-
-	for (dd = iolimit_first(os, types); dd != NULL;
-	    dd = iolimit_parent(dd, types)) {
-		iolimit_reimburse(dd->dd_iolimit, now, counts);
-	}
-}
-
-static int
-iolimit_sleep(hrtime_t timeslot)
-{
-	hrtime_t now;
-	int error = 0;
-
-	now = gettimeslot();
-
-	if (timeslot > now) {
-		/*
-		 * Too much traffic, slow it down.
-		 */
-#ifdef _KERNEL
-		if (delay_sig((hz / IOLIMIT_RESOLUTION) * (timeslot - now))) {
-			error = SET_ERROR(EINTR);
-		}
-#else
-		delay((hz / IOLIMIT_RESOLUTION) * (timeslot - now));
-#endif
-	}
-
-	return (error);
-}
-
-static int
-zfs_iolimit_sleep(objset_t *os, const uint64_t *counts)
-{
-	hrtime_t timeslot;
-	int error;
+	spa_t *spa = os->os_spa;
+	int types = iolimit_types(counts);
+	hrtime_t now = gethrtime();
 
 	/*
-	 * Prevents configuration changes when we have requests in-flight.
+	 * Prevents the limits from being changed under us.
 	 */
-	rrm_enter_read(&os->os_spa->spa_iolimit_lock, FTAG);
+	rrm_enter_read(&spa->spa_iolimit_lock, FTAG);
 
-	timeslot = iolimit_charge_all(os, counts);
+	iw->iw_spa = spa;
+	iw->iw_gen = spa->spa_iolimit_gen;
+	for (dsl_dir_t *dd = iolimit_first(os, types); dd != NULL;
+	    dd = iolimit_parent(dd, types)) {
+		hrtime_t busy = iolimit_charge(dd->dd_iolimit, now, counts);
 
-	rrm_exit(&os->os_spa->spa_iolimit_lock, FTAG);
+		/* MAX() evaluates its arguments twice. */
+		iw->iw_until = MAX(iw->iw_until, busy - IOLIMIT_BURST);
+	}
 
-	error = iolimit_sleep(timeslot);
+	rrm_exit(&spa->spa_iolimit_lock, FTAG);
+}
 
-	if (error == EINTR) {
-		/*
-		 * Process was interrupted, so the request won't be executed.
-		 * Reimburse the charge on all levels.
-		 */
-		rrm_enter_read(&os->os_spa->spa_iolimit_lock, FTAG);
-		iolimit_reimburse_all(os, counts);
-		rrm_exit(&os->os_spa->spa_iolimit_lock, FTAG);
+static void
+iolimit_refund_all(objset_t *os, const uint64_t *counts,
+    const zfs_iolimit_wait_t *iw)
+{
+	spa_t *spa = os->os_spa;
+	int types = iolimit_types(counts);
+
+	rrm_enter_read(&spa->spa_iolimit_lock, FTAG);
+
+	/* If the limits have changed, they may not know about our charge. */
+	if (iw->iw_gen == spa->spa_iolimit_gen) {
+		for (dsl_dir_t *dd = iolimit_first(os, types); dd != NULL;
+		    dd = iolimit_parent(dd, types)) {
+			iolimit_refund(dd->dd_iolimit, counts);
+		}
+	}
+
+	rrm_exit(&spa->spa_iolimit_lock, FTAG);
+}
+
+/*
+ * Return for how long the charged request still has to wait. A change of any
+ * limit in the pool lets everybody go: the wait was computed from limits that
+ * may be gone, and raising a limit must not leave requests stuck at the old
+ * one.
+ */
+hrtime_t
+zfs_iolimit_remaining(const zfs_iolimit_wait_t *iw)
+{
+	hrtime_t now;
+
+	if (iw->iw_until == 0 ||
+	    atomic_load_64(&iw->iw_spa->spa_iolimit_gen) != iw->iw_gen) {
+		return (0);
+	}
+	now = gethrtime();
+
+	return (iw->iw_until > now ? MIN(iw->iw_until - now, IOLIMIT_SLICE) :
+	    0);
+}
+
+/*
+ * Wait for our turn, whatever happens to the process.
+ */
+void
+zfs_iolimit_wait(const zfs_iolimit_wait_t *iw)
+{
+	hrtime_t left;
+
+	while ((left = zfs_iolimit_remaining(iw)) > 0) {
+		zfs_sleep_until(gethrtime() + left);
+	}
+}
+
+/*
+ * Wait for our turn. Returns EINTR as soon as the process is being killed.
+ */
+static int
+iolimit_wait(const zfs_iolimit_wait_t *iw)
+{
+	hrtime_t left;
+
+	while ((left = zfs_iolimit_remaining(iw)) > 0) {
+		if (issig_fatal()) {
+			return (SET_ERROR(EINTR));
+		}
+		zfs_sleep_until(gethrtime() + left);
+	}
+
+	return (0);
+}
+
+static void
+iolimit_counts(uint64_t *counts, boolean_t write, size_t bytes,
+    uint64_t operations)
+{
+
+	memset(counts, 0, sizeof (uint64_t) * ZFS_IOLIMIT_NTYPES);
+	counts[write ? ZFS_IOLIMIT_BW_WRITE : ZFS_IOLIMIT_BW_READ] = bytes;
+	counts[ZFS_IOLIMIT_BW_TOTAL] = bytes;
+	counts[write ? ZFS_IOLIMIT_OP_WRITE : ZFS_IOLIMIT_OP_READ] = operations;
+	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
+}
+
+static uint64_t
+iolimit_operations(size_t blocksize, size_t bytes)
+{
+
+	return (blocksize == 0 ? 1 : DIV_ROUND_UP((uint64_t)bytes, blocksize));
+}
+
+static int
+iolimit_charge_wait(objset_t *os, boolean_t write, size_t bytes,
+    uint64_t operations)
+{
+	uint64_t counts[ZFS_IOLIMIT_NTYPES];
+	zfs_iolimit_wait_t iw = {0};
+	int error;
+
+	iolimit_counts(counts, write, bytes, operations);
+	iolimit_charge_all(os, counts, &iw);
+	error = iolimit_wait(&iw);
+	if (error != 0) {
+		iolimit_refund_all(os, counts, &iw);
 	}
 
 	return (error);
 }
 
 /*
- * For every data read we charge:
- * - bytes of read bandwidth
+ * For every data read or write we charge:
+ * - bytes of read (write) bandwidth
  * - bytes of total bandwidth
- * - (bytes + blocksize - 1) / blocksize of read operations
- * - (bytes + blocksize - 1) / blocksize of total operations
+ * - bytes / blocksize, rounded up, of read (write) operations
+ * - bytes / blocksize, rounded up, of total operations
+ * A blocksize of 0 stands for a single block, whatever its size.
+ *
+ * These return EINTR if the process is being killed, and then the caller must
+ * not go on with the request.
  */
 int
 zfs_iolimit_data_read(objset_t *os, size_t blocksize, size_t bytes)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
-	size_t operations;
 
-	if (bytes == 0) {
+	if (bytes == 0 || !iolimit_exists(os)) {
 		return (0);
 	}
-	if (!iolimit_exists(os)) {
-		return (0);
-	}
-	if (blocksize == 0) {
-		blocksize = bytes;
-	}
-	operations = (bytes + blocksize - 1) / blocksize;
 
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_BW_READ] = bytes;
-	counts[ZFS_IOLIMIT_BW_TOTAL] = bytes;
-	counts[ZFS_IOLIMIT_OP_READ] = operations;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
-
-	return (zfs_iolimit_sleep(os, counts));
+	return (iolimit_charge_wait(os, B_FALSE, bytes,
+	    iolimit_operations(blocksize, bytes)));
 }
 
-/*
- * For every data write we charge:
- * - bytes of write bandwidth
- * - bytes of total bandwidth
- * - (bytes + blocksize - 1) / blocksize of read operations
- * - (bytes + blocksize - 1) / blocksize of total operations
- */
 int
 zfs_iolimit_data_write(objset_t *os, size_t blocksize, size_t bytes)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
-	size_t operations;
 
-	if (bytes == 0) {
+	if (bytes == 0 || !iolimit_exists(os)) {
 		return (0);
 	}
-	if (!iolimit_exists(os)) {
-		return (0);
-	}
-	if (blocksize == 0) {
-		blocksize = bytes;
-	}
-	operations = (bytes + blocksize - 1) / blocksize;
 
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_BW_WRITE] = bytes;
-	counts[ZFS_IOLIMIT_BW_TOTAL] = bytes;
-	counts[ZFS_IOLIMIT_OP_WRITE] = operations;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
-
-	return (zfs_iolimit_sleep(os, counts));
+	return (iolimit_charge_wait(os, B_TRUE, bytes,
+	    iolimit_operations(blocksize, bytes)));
 }
 
+/*
+ * The same for requests that we have no way to fail: a page that the process
+ * already modified, a page it faulted on, or a request to a block device. A
+ * process being killed stops waiting, but stays charged, so whatever comes next
+ * pays for it.
+ *
+ * Memory reclaim never waits: the whole system would.
+ */
+static void
+iolimit_charge_wait_nofail(objset_t *os, boolean_t write, size_t bytes,
+    uint64_t operations)
+{
+	uint64_t counts[ZFS_IOLIMIT_NTYPES];
+	zfs_iolimit_wait_t iw = {0};
+
+	iolimit_counts(counts, write, bytes, operations);
+	iolimit_charge_all(os, counts, &iw);
+	if (!current_is_reclaim_thread()) {
+		(void) iolimit_wait(&iw);
+	}
+}
+
+void
+zfs_iolimit_data_read_nofail(objset_t *os, size_t blocksize, size_t bytes)
+{
+
+	if (bytes != 0 && iolimit_exists(os)) {
+		iolimit_charge_wait_nofail(os, B_FALSE, bytes,
+		    iolimit_operations(blocksize, bytes));
+	}
+}
+
+void
+zfs_iolimit_data_write_nofail(objset_t *os, size_t blocksize, size_t bytes)
+{
+
+	if (bytes != 0 && iolimit_exists(os)) {
+		iolimit_charge_wait_nofail(os, B_TRUE, bytes,
+		    iolimit_operations(blocksize, bytes));
+	}
+}
+
+/*
+ * Charge now and leave the waiting to the caller, who must not go on with the
+ * request before zfs_iolimit_remaining() returns 0. For those who have better
+ * things to do with the thread. Bytes of 0 is a metadata operation.
+ */
+void
+zfs_iolimit_charge(objset_t *os, boolean_t write, size_t blocksize,
+    size_t bytes, zfs_iolimit_wait_t *iw)
+{
+	uint64_t counts[ZFS_IOLIMIT_NTYPES];
+
+	memset(iw, 0, sizeof (*iw));
+	if (!iolimit_exists(os)) {
+		return;
+	}
+
+	iolimit_counts(counts, write, bytes, bytes == 0 ? 1 :
+	    iolimit_operations(blocksize, bytes));
+	iolimit_charge_all(os, counts, iw);
+}
+
+/*
+ * A copy is a read from one dataset and a write to the other.
+ */
 int
 zfs_iolimit_data_copy(objset_t *srcos, objset_t *dstos, size_t blocksize,
     size_t bytes)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
-	size_t operations;
-	hrtime_t dstts, srcts;
-	spa_t *spa = srcos->os_spa;
+	uint64_t rcounts[ZFS_IOLIMIT_NTYPES], wcounts[ZFS_IOLIMIT_NTYPES];
+	zfs_iolimit_wait_t iw = {0};
+	uint64_t operations;
+	int error;
 
-	if (bytes == 0) {
+	if (bytes == 0 || (!iolimit_exists(srcos) && !iolimit_exists(dstos))) {
 		return (0);
 	}
-	if (!iolimit_exists(srcos) && !iolimit_exists(dstos)) {
-		return (0);
+	ASSERT3P(srcos->os_spa, ==, dstos->os_spa);
+
+	operations = iolimit_operations(blocksize, bytes);
+	iolimit_counts(rcounts, B_FALSE, bytes, operations);
+	iolimit_counts(wcounts, B_TRUE, bytes, operations);
+
+	iolimit_charge_all(srcos, rcounts, &iw);
+	iolimit_charge_all(dstos, wcounts, &iw);
+	error = iolimit_wait(&iw);
+	if (error != 0) {
+		iolimit_refund_all(srcos, rcounts, &iw);
+		iolimit_refund_all(dstos, wcounts, &iw);
 	}
-	if (blocksize == 0) {
-		blocksize = bytes;
-	}
-	operations = (bytes + blocksize - 1) / blocksize;
 
-	/*
-	 * Prevents configuration changes when we have requests in-flight.
-	 */
-	rrm_enter_read(&spa->spa_iolimit_lock, FTAG);
-
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_BW_READ] = bytes;
-	counts[ZFS_IOLIMIT_BW_TOTAL] = bytes;
-	counts[ZFS_IOLIMIT_OP_READ] = operations;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
-
-	srcts = iolimit_charge_all(srcos, counts);
-
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_BW_WRITE] = bytes;
-	counts[ZFS_IOLIMIT_BW_TOTAL] = bytes;
-	counts[ZFS_IOLIMIT_OP_WRITE] = operations;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
-
-	dstts = iolimit_charge_all(dstos, counts);
-
-	rrm_exit(&spa->spa_iolimit_lock, FTAG);
-
-	return (iolimit_sleep(dstts > srcts ? dstts : srcts));
+	return (error);
 }
 
 /*
- * For every metadata read we charge:
- * - one read operation
+ * For every metadata read or write we charge:
+ * - one read (write) operation
  * - one total operation
  */
 int
 zfs_iolimit_metadata_read(objset_t *os)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
 
-	if (!iolimit_exists(os)) {
-		return (0);
-	}
-
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_OP_READ] = 1;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = 1;
-
-	return (zfs_iolimit_sleep(os, counts));
+	return (iolimit_exists(os) ?
+	    iolimit_charge_wait(os, B_FALSE, 0, 1) : 0);
 }
 
-/*
- * For every metadata write we charge:
- * - one read operation
- * - one total operation
- */
 int
 zfs_iolimit_metadata_write(objset_t *os)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
 
-	if (!iolimit_exists(os)) {
-		return (0);
-	}
-
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_OP_WRITE] = 1;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = 1;
-
-	return (zfs_iolimit_sleep(os, counts));
-}
-
-/*
- * Function spins until timeout is reached or the process received a signal.
- * This function is different than iolimit_sleep(), because pause_sig()
- * might not be woken up by a signal if the process has multiple threads.
- * We use *_spin() functions for zfs send/recv where kernel starts additional
- * kernel threads and interrupting userland process with CTRL+C (SIGINT)
- * doesn't interrupt pause_sig() waiting in another kernel thread.
- */
-static void
-iolimit_spin(objset_t *os, const uint64_t *counts)
-{
-	hrtime_t timeslot;
-
-	/*
-	 * Prevents configuration changes when we have requests in-flight.
-	 */
-	rrm_enter_read(&os->os_spa->spa_iolimit_lock, FTAG);
-
-	timeslot = iolimit_charge_all(os, counts);
-
-	rrm_exit(&os->os_spa->spa_iolimit_lock, FTAG);
-
-	while (timeslot > gettimeslot() && !issig()) {
-		delay(hz / IOLIMIT_RESOLUTION);
-	}
+	return (iolimit_exists(os) ?
+	    iolimit_charge_wait(os, B_TRUE, 0, 1) : 0);
 }
 
 void
-zfs_iolimit_data_read_spin(objset_t *os, size_t blocksize, size_t bytes)
+zfs_iolimit_metadata_write_nofail(objset_t *os)
 {
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
-	size_t operations;
 
-	if (bytes == 0) {
-		return;
+	if (iolimit_exists(os)) {
+		iolimit_charge_wait_nofail(os, B_TRUE, 0, 1);
 	}
-	if (!iolimit_exists(os)) {
-		return;
-	}
-	if (blocksize == 0) {
-		blocksize = bytes;
-	}
-	operations = (bytes + blocksize - 1) / blocksize;
-
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_BW_READ] = bytes;
-	counts[ZFS_IOLIMIT_BW_TOTAL] = bytes;
-	counts[ZFS_IOLIMIT_OP_READ] = operations;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
-
-	iolimit_spin(os, counts);
-}
-
-void
-zfs_iolimit_data_write_spin(objset_t *os, size_t blocksize, size_t bytes)
-{
-	uint64_t counts[ZFS_IOLIMIT_NTYPES];
-	size_t operations;
-
-	if (bytes == 0) {
-		return;
-	}
-	if (!iolimit_exists(os)) {
-		return;
-	}
-	if (blocksize == 0) {
-		blocksize = bytes;
-	}
-	operations = (bytes + blocksize - 1) / blocksize;
-
-	memset(counts, 0, sizeof (counts));
-	counts[ZFS_IOLIMIT_BW_WRITE] = bytes;
-	counts[ZFS_IOLIMIT_BW_TOTAL] = bytes;
-	counts[ZFS_IOLIMIT_OP_WRITE] = operations;
-	counts[ZFS_IOLIMIT_OP_TOTAL] = operations;
-
-	iolimit_spin(os, counts);
 }

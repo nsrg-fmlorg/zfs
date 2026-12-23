@@ -17,6 +17,7 @@
 #define	_SYS_ZVOL_IMPL_H
 
 #include <sys/zfs_context.h>
+#include <sys/zfs_iolimit.h>
 
 #define	ZVOL_RDONLY	(1<<0)	/* zvol is readonly (writes rejected) */
 #define	ZVOL_WRITTEN_TO	(1<<1)	/* zvol has been written to (needs flush) */
@@ -72,6 +73,9 @@ typedef struct zv_request_stack {
 typedef struct zv_request_task {
 	zv_request_t	zvr;
 	taskq_ent_t	ent;
+	taskq_t		*tq;		/* where the task runs */
+	boolean_t	charged;	/* iw is valid */
+	zfs_iolimit_wait_t iw;		/* when iolimit lets it go on */
 } zv_request_task_t;
 
 /*
@@ -119,6 +123,7 @@ void zvol_log_clone_range(zilog_t *zilog, dmu_tx_t *tx, int txtype,
     size_t nbps);
 zv_request_task_t *zv_request_task_create(zv_request_t zvr);
 void zv_request_task_free(zv_request_task_t *task);
+boolean_t zv_request_task_defer(zv_request_task_t *task, task_func_t *func);
 
 /*
  * platform dependent functions exported to platform independent code

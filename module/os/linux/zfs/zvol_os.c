@@ -180,6 +180,56 @@ zvol_os_is_zvol(const char *path)
 	return (B_FALSE);
 }
 
+/*
+ * Charge the request to iolimit. A discard counts as a single metadata write,
+ * a flush alone is free. The caller holds zv_suspend_lock.
+ */
+static void
+zvol_iolimit_charge(zv_request_t *zvr, boolean_t write, zfs_iolimit_wait_t *iw)
+{
+	struct bio *bio = zvr->bio;
+	struct request *rq = zvr->rq;
+	zvol_state_t *zv = zvr->zv;
+	uint64_t size = io_size(bio, rq);
+
+	if (io_is_discard(bio, rq) || io_is_write_zeroes(bio, rq)) {
+		size = 0;
+	} else if (size == 0) {
+		memset(iw, 0, sizeof (*iw));
+		return;
+	}
+
+	zfs_iolimit_charge(zv->zv_objset, write, zv->zv_volblocksize, size, iw);
+}
+
+/*
+ * Return B_TRUE if iolimit does not let the task go on yet; func will be called
+ * with it again.
+ */
+static boolean_t
+zvol_task_iolimit(zv_request_task_t *task, boolean_t write, task_func_t *func)
+{
+	if (!task->charged) {
+		zvol_iolimit_charge(&task->zvr, write, &task->iw);
+		task->charged = B_TRUE;
+	}
+
+	return (zv_request_task_defer(task, func));
+}
+
+/*
+ * The same for a request that is processed synchronously. An error would be
+ * taken for a failure of the device, so this one does not stop on a signal.
+ */
+static void
+zvol_iolimit(zv_request_t *zvr, boolean_t write)
+{
+	zfs_iolimit_wait_t iw;
+
+	zvol_iolimit_charge(zvr, write, &iw);
+	zfs_iolimit_wait(&iw);
+}
+
 static void
 zvol_write(zv_request_t *zvr)
 {
@@ -243,20 +293,10 @@ zvol_write(zv_request_t *zvr)
 	while (uio.uio_resid > 0 && uio.uio_loffset < volsize) {
 		uint64_t bytes = MIN(uio.uio_resid, DMU_MAX_ACCESS >> 1);
 		uint64_t off = uio.uio_loffset;
+		dmu_tx_t *tx = dmu_tx_create(zv->zv_objset);
 
 		if (bytes > volsize - off)	/* don't write past the end */
 			bytes = volsize - off;
-
-		error = zfs_iolimit_data_write(zv->zv_objset,
-		    zv->zv_volblocksize, bytes);
-		if (error != 0) {
-			/* XXX-PJD Is it safe to reset the error? */
-			if (error == EINTR && uio.uio_resid < start_resid)
-				error = 0;
-			break;
-		}
-
-		dmu_tx_t *tx = dmu_tx_create(zv->zv_objset);
 
 		dmu_tx_hold_write_by_dnode(tx, zv->zv_dn, off, bytes);
 
@@ -298,6 +338,9 @@ static void
 zvol_write_task(void *arg)
 {
 	zv_request_task_t *task = arg;
+
+	if (zvol_task_iolimit(task, B_TRUE, zvol_write_task))
+		return;
 	zvol_write(&task->zvr);
 	zv_request_task_free(task);
 }
@@ -363,13 +406,6 @@ zvol_discard(zv_request_t *zvr)
 	zfs_locked_range_t *lr = zfs_rangelock_enter(&zv->zv_rangelock,
 	    start, size, RL_WRITER);
 
-	/* Should we account only for a single metadata write? */
-	error = zfs_iolimit_metadata_write(zv->zv_objset);
-	if (error != 0) {
-		zfs_rangelock_exit(lr);
-		goto unlock;
-	}
-
 	tx = dmu_tx_create(zv->zv_objset);
 	dmu_tx_mark_netfree(tx);
 	error = dmu_tx_assign(tx, DMU_TX_WAIT);
@@ -401,6 +437,9 @@ static void
 zvol_discard_task(void *arg)
 {
 	zv_request_task_t *task = arg;
+
+	if (zvol_task_iolimit(task, B_TRUE, zvol_discard_task))
+		return;
 	zvol_discard(&task->zvr);
 	zv_request_task_free(task);
 }
@@ -451,15 +490,6 @@ zvol_read(zv_request_t *zvr)
 		if (bytes > volsize - uio.uio_loffset)
 			bytes = volsize - uio.uio_loffset;
 
-		error = zfs_iolimit_data_read(zv->zv_objset,
-		    zv->zv_volblocksize, bytes);
-		if (error != 0) {
-			/* XXX-PJD Is it safe to reset the error? */
-			if (error == EINTR && uio.uio_resid < start_resid)
-				error = 0;
-			break;
-		}
-
 		error = dmu_read_uio_dnode(zv->zv_dn, &uio, bytes,
 		    DMU_READ_PREFETCH);
 		if (error) {
@@ -488,6 +518,9 @@ static void
 zvol_read_task(void *arg)
 {
 	zv_request_task_t *task = arg;
+
+	if (zvol_task_iolimit(task, B_FALSE, zvol_read_task))
+		return;
 	zvol_read(&task->zvr);
 	zv_request_task_free(task);
 }
@@ -669,18 +702,22 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 		 */
 		if (io_is_discard(bio, rq) || io_is_write_zeroes(bio, rq)) {
 			if (force_sync) {
+				zvol_iolimit(&zvr, B_TRUE);
 				zvol_discard(&zvr);
 			} else {
 				task = zv_request_task_create(zvr);
-				taskq_dispatch_ent(ztqs->tqs_taskq[tq_idx],
+				task->tq = ztqs->tqs_taskq[tq_idx];
+				taskq_dispatch_ent(task->tq,
 				    zvol_discard_task, task, 0, &task->ent);
 			}
 		} else {
 			if (force_sync) {
+				zvol_iolimit(&zvr, B_TRUE);
 				zvol_write(&zvr);
 			} else {
 				task = zv_request_task_create(zvr);
-				taskq_dispatch_ent(ztqs->tqs_taskq[tq_idx],
+				task->tq = ztqs->tqs_taskq[tq_idx];
+				taskq_dispatch_ent(task->tq,
 				    zvol_write_task, task, 0, &task->ent);
 			}
 		}
@@ -705,10 +742,12 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 
 		/* See comment in WRITE case above. */
 		if (force_sync) {
+			zvol_iolimit(&zvr, B_FALSE);
 			zvol_read(&zvr);
 		} else {
 			task = zv_request_task_create(zvr);
-			taskq_dispatch_ent(ztqs->tqs_taskq[tq_idx],
+			task->tq = ztqs->tqs_taskq[tq_idx];
+			taskq_dispatch_ent(task->tq,
 			    zvol_read_task, task, 0, &task->ent);
 		}
 	}

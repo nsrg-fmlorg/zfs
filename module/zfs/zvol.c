@@ -134,6 +134,7 @@ zv_request_task_create(zv_request_t zvr)
 	task = kmem_alloc(sizeof (zv_request_task_t), KM_SLEEP);
 	taskq_init_ent(&task->ent);
 	task->zvr = zvr;
+	task->charged = B_FALSE;
 	return (task);
 }
 
@@ -141,6 +142,24 @@ void
 zv_request_task_free(zv_request_task_t *task)
 {
 	kmem_free(task, sizeof (*task));
+}
+
+/*
+ * If the request has been charged more than iolimit allows by now, have func
+ * called with it again later and return B_TRUE. The taskqs are shared by all
+ * the zvols in the system, so if we slept instead, a zvol at its limit would
+ * soon have all the threads, and no other zvol would get any work done.
+ */
+boolean_t
+zv_request_task_defer(zv_request_task_t *task, task_func_t *func)
+{
+	hrtime_t left = zfs_iolimit_remaining(&task->iw);
+
+	if (left == 0)
+		return (B_FALSE);
+
+	return (taskq_dispatch_delay(task->tq, func, task, TQ_SLEEP,
+	    ddi_get_lbolt() + MAX(NSEC_TO_TICK(left), 1)) != TASKQID_INVALID);
 }
 
 uint64_t

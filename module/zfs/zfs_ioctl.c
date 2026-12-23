@@ -2959,16 +2959,6 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 		if (err == 0)
 			err = -1;
 		break;
-	case ZFS_PROP_IOLIMIT_BW_READ:
-	case ZFS_PROP_IOLIMIT_BW_WRITE:
-	case ZFS_PROP_IOLIMIT_BW_TOTAL:
-	case ZFS_PROP_IOLIMIT_OP_READ:
-	case ZFS_PROP_IOLIMIT_OP_WRITE:
-	case ZFS_PROP_IOLIMIT_OP_TOTAL:
-		err = dsl_dir_set_iolimit(dsname, prop, intval);
-		if (err == 0)
-			err = -1;
-		break;
 	case ZFS_PROP_KEYLOCATION:
 		err = dsl_crypto_can_set_keylocation(dsname, strval);
 

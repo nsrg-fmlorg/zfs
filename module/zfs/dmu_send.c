@@ -1684,12 +1684,6 @@ issue_data_read(struct send_reader_thread_arg *srta, struct send_range *range)
 	    .zb_blkid = range->start_blkid,
 	};
 
-	/*
-	 * zfs_iolimit_data_read_spin() will sleep in short periods and return
-	 * immediately when a signal is pending.
-	 */
-	zfs_iolimit_data_read_spin(os, 0, BP_GET_LSIZE(bp));
-
 	arc_flags_t aflags = ARC_FLAG_CACHED_ONLY;
 
 	int arc_err = arc_read(NULL, os->os_spa, bp,
@@ -2667,6 +2661,16 @@ dmu_send_impl(struct dmu_send_params *dspp)
 
 	range = bqueue_dequeue(&srt_arg->q);
 	while (err == 0 && !range->eos_marker) {
+		/*
+		 * The reader thread is ahead of us by no more than the queue
+		 * holds, and unlike it we can be interrupted.
+		 */
+		if (range->type == DATA && srt_arg->issue_reads) {
+			err = zfs_iolimit_data_read(os, 0,
+			    BP_GET_LSIZE(&range->sru.data.bp));
+			if (err != 0)
+				break;
+		}
 		err = do_dump(&dsc, range);
 		range = get_next_range(&srt_arg->q, range);
 		if (issig())

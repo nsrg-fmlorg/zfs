@@ -62,6 +62,7 @@
 #include <sys/zpl.h>
 #include <sys/zil.h>
 #include <sys/sa_impl.h>
+#include <linux/dirent.h>
 #include <linux/mm_compat.h>
 #include <linux/pagemap_compat.h>
 
@@ -1662,10 +1663,6 @@ zfs_readdir(struct inode *ip, struct dir_context *ctx, cred_t *cr)
 
 	error = 0;
 	os = zfsvfs->z_os;
-	offset = ctx->pos;
-	prefetch = zp->z_zn_prefetch;
-	zap = zap_attribute_long_alloc();
-	nbytes = 0;
 
 	/*
 	 * Calling zfs_iolimit_data_read() for each directory entry would be
@@ -1680,6 +1677,11 @@ zfs_readdir(struct inode *ip, struct dir_context *ctx, cred_t *cr)
 	if (error != 0) {
 		goto out;
 	}
+
+	offset = ctx->pos;
+	prefetch = zp->z_zn_prefetch;
+	zap = zap_attribute_long_alloc();
+	nbytes = 0;
 
 	/*
 	 * Initialize the iterator cursor.
@@ -1772,10 +1774,10 @@ zfs_readdir(struct inode *ip, struct dir_context *ctx, cred_t *cr)
 			offset += 1;
 		}
 		ctx->pos = offset;
-		/*
-		 * TODO: We should be adding size of dirent structure here too.
-		 */
-		nbytes += strlen(zap->za_name);
+		/* What the entry takes in the buffer of getdents64(2). */
+		nbytes += P2ROUNDUP_TYPED(offsetof(struct linux_dirent64,
+		    d_name) + strlen(zap->za_name) + 1, sizeof (uint64_t),
+		    size_t);
 	}
 	zp->z_zn_prefetch = B_FALSE; /* a lookup will re-enable pre-fetching */
 
@@ -1783,8 +1785,8 @@ zfs_readdir(struct inode *ip, struct dir_context *ctx, cred_t *cr)
 	 * Charge the process for the rest, if more than a single block was
 	 * read.
 	 */
-	if (error == 0 && nbytes > zp->z_blksz) {
-		error = zfs_iolimit_data_read(os, zp->z_blksz,
+	if (nbytes > zp->z_blksz) {
+		zfs_iolimit_data_read_nofail(os, zp->z_blksz,
 		    nbytes - zp->z_blksz);
 	}
 
@@ -4080,6 +4082,13 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	redirty_page_for_writepage(wbc, pp);
 	unlock_page(pp);
 
+	/*
+	 * This is the place to wait, with neither of the locks held. We must
+	 * not give up on the page if interrupted: msync(2) and fsync(2) would
+	 * report success for data that has not been written.
+	 */
+	zfs_iolimit_data_write_nofail(zfsvfs->z_os, zp->z_blksz, pglen);
+
 	zfs_locked_range_t *lr = zfs_rangelock_enter(&zp->z_rangelock,
 	    pgoff, pglen, RL_WRITER);
 	lock_page(pp);
@@ -4118,13 +4127,6 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 		return (0);
 	}
 
-	if (zfs_iolimit_data_write(zfsvfs->z_os, zp->z_blksz, pglen) != 0) {
-		unlock_page(pp);
-		zfs_rangelock_exit(lr);
-		zfs_exit(zfsvfs, FTAG);
-		return (0);
-	}
-
 	/*
 	 * Counterpart for redirty_page_for_writepage() above.  This page
 	 * was in fact not skipped and should not be counted as if it were.
@@ -4149,11 +4151,6 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	set_page_writeback(pp);
 	unlock_page(pp);
 
-	err = zfs_iolimit_data_write(zfsvfs->z_os, zp->z_blksz, pglen);
-	if (err != 0) {
-		goto error;
-	}
-
 	tx = dmu_tx_create(zfsvfs->z_os);
 	dmu_tx_hold_write(tx, zp->z_id, pgoff, pglen);
 	dmu_tx_hold_sa(tx, zp->z_sa_hdl, ZFS_SEQ_MAY_GROW(zp));
@@ -4162,7 +4159,6 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	err = dmu_tx_assign(tx, DMU_TX_WAIT);
 	if (err != 0) {
 		dmu_tx_abort(tx);
-error:
 		zfs_page_writeback_done(pp, err);
 		zfs_rangelock_exit(lr);
 		zfs_exit(zfsvfs, FTAG);
@@ -4298,14 +4294,25 @@ zfs_dirty_inode(struct inode *ip, int flags)
 	 * only need to dirty atime.
 	 */
 	if (flags == I_DIRTY_TIME) {
+		/*
+		 * Charge for the update that this is going to cause now, while
+		 * we know who caused it. It may happen as late as in
+		 * zfs_inactive(), and memory reclaim must not wait there.
+		 */
+		if (!zp->z_atime_dirty) {
+			zfs_iolimit_metadata_write_nofail(zfsvfs->z_os);
+		}
 		zp->z_atime_dirty = B_TRUE;
 		goto out;
 	}
 #endif
 
-	error = zfs_iolimit_metadata_write(zfsvfs->z_os);
-	if (error != 0) {
-		goto out;
+	/*
+	 * mark_inode_dirty() has no way to report an error, and the change is
+	 * in the inode already.
+	 */
+	if (!zp->z_atime_dirty) {
+		zfs_iolimit_metadata_write_nofail(zfsvfs->z_os);
 	}
 
 	tx = dmu_tx_create(zfsvfs->z_os);
@@ -4357,6 +4364,7 @@ zfs_inactive(struct inode *ip)
 	zfsvfs_t *zfsvfs = ITOZSB(ip);
 	krwlock_t *zti_lock = &zfsvfs->z_teardown_inactive_lock;
 	uint64_t atime[2];
+	int error;
 	int need_unlock = 0;
 	boolean_t no_lockdep = B_FALSE;
 
@@ -4384,30 +4392,26 @@ zfs_inactive(struct inode *ip)
 	}
 
 	if (zp->z_atime_dirty && zp->z_unlinked == B_FALSE) {
-		if (zfs_iolimit_metadata_write(zfsvfs->z_os) != 0) {
-			goto out;
-		}
-
 		dmu_tx_t *tx = dmu_tx_create(zfsvfs->z_os);
 
 		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
 		zfs_sa_upgrade_txholds(tx, zp);
-		if (dmu_tx_assign(tx, DMU_TX_WAIT) != 0) {
+		error = dmu_tx_assign(tx, DMU_TX_WAIT);
+		if (error) {
 			dmu_tx_abort(tx);
-			goto out;
+		} else {
+			inode_timespec_t tmp_atime;
+			tmp_atime = zpl_inode_get_atime(ip);
+			ZFS_TIME_ENCODE(&tmp_atime, atime);
+			mutex_enter(&zp->z_lock);
+			(void) sa_update(zp->z_sa_hdl, SA_ZPL_ATIME(zfsvfs),
+			    (void *)&atime, sizeof (atime), tx);
+			zp->z_atime_dirty = B_FALSE;
+			mutex_exit(&zp->z_lock);
+			dmu_tx_commit(tx);
 		}
-
-		inode_timespec_t tmp_atime;
-		tmp_atime = zpl_inode_get_atime(ip);
-		ZFS_TIME_ENCODE(&tmp_atime, atime);
-		mutex_enter(&zp->z_lock);
-		(void) sa_update(zp->z_sa_hdl, SA_ZPL_ATIME(zfsvfs),
-		    (void *)&atime, sizeof (atime), tx);
-		zp->z_atime_dirty = B_FALSE;
-		mutex_exit(&zp->z_lock);
-		dmu_tx_commit(tx);
 	}
-out:
+
 	zfs_zinactive(zp);
 	if (need_unlock) {
 		if (no_lockdep)
@@ -4529,13 +4533,17 @@ zfs_getpage(struct inode *ip, struct page *pp)
 		lock_page(pp);
 		put_page(pp);
 	}
-	error = zfs_iolimit_data_read(zfsvfs->z_os, 0, io_len);
-	if (error == 0)
-		error = zfs_fillpage(ip, pp);
+	error = zfs_fillpage(ip, pp);
 	zfs_rangelock_exit(lr);
 
 	if (error == 0)
 		dataset_kstats_update_read_kstats(&zfsvfs->z_kstat, PAGE_SIZE);
+
+	/*
+	 * Wait without the range lock. An interrupted wait must not fail the
+	 * page: the process would get a SIGBUS.
+	 */
+	zfs_iolimit_data_read_nofail(zfsvfs->z_os, 0, io_len);
 
 	zfs_exit(zfsvfs, FTAG);
 
@@ -4639,6 +4647,8 @@ zfs_getpages(struct inode *ip, struct readahead_control *ractl)
 	if (filled > 0)
 		dataset_kstats_update_read_kstats(&zfsvfs->z_kstat, filled);
 	zfs_rangelock_exit(lr);
+
+	zfs_iolimit_data_read_nofail(zfsvfs->z_os, zp->z_blksz, filled);
 out:
 	zfs_exit(zfsvfs, FTAG);
 }
@@ -4745,6 +4755,11 @@ zfs_space(znode_t *zp, int cmd, flock64_t *bfp, int flag,
 	 * operates directly on inodes, so we need to check access rights.
 	 */
 	if ((error = zfs_zaccess(zp, ACE_WRITE_DATA, 0, B_FALSE, cr))) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+
+	if ((error = zfs_iolimit_metadata_write(zfsvfs->z_os)) != 0) {
 		zfs_exit(zfsvfs, FTAG);
 		return (error);
 	}

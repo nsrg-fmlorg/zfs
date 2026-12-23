@@ -30,6 +30,7 @@
 #include <sys/dsl_synctask.h>
 #include <sys/spa.h>
 #include <sys/zap.h>
+#include <sys/zfs_iolimit.h>
 #include <sys/fs/zfs.h>
 
 #include "zfs_prop.h"
@@ -906,6 +907,8 @@ dsl_prop_set_sync_impl(dsl_dataset_t *ds, const char *propname,
 		} else {
 			dsl_prop_changed_notify(ds->ds_dir->dd_pool,
 			    ds->ds_dir->dd_object, propname, intval, TRUE);
+			if (zfs_prop_is_iolimit(zfs_name_to_prop(propname)))
+				dsl_dir_iolimit_sync(ds->ds_dir, tx);
 		}
 
 		(void) snprintf(valbuf, sizeof (valbuf),

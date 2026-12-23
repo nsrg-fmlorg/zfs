@@ -449,12 +449,8 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 
 		error = zfs_iolimit_data_read(zfsvfs->z_os, zp->z_blksz,
 		    nbytes);
-		if (error != 0) {
-			if (error == EINTR && n < start_resid) {
-				error = 0;
-			}
+		if (error != 0)
 			break;
-		}
 
 #ifdef UIO_NOCOPY
 		if (zfs_uio_segflg(uio) == UIO_NOCOPY)
@@ -518,6 +514,8 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		uio->uio_extflg &= ~UIO_DIRECT;
 		dflags &= ~DMU_DIRECTIO;
 
+		zfs_iolimit_data_read_nofail(zfsvfs->z_os, zp->z_blksz,
+		    dio_remaining_resid);
 		if (zn_has_cached_data(zp, zfs_uio_offset(uio),
 		    zfs_uio_offset(uio) + dio_remaining_resid - 1)) {
 			error = mappedread(zp, dio_remaining_resid, uio);
@@ -534,6 +532,10 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		n += dio_remaining_resid;
 	}
 	int64_t nread = start_resid - n;
+
+	/* Interrupted while waiting for iolimit: return what we have. */
+	if (error == EINTR && nread > 0)
+		error = 0;
 
 	dataset_kstats_update_read_kstats(&zfsvfs->z_kstat, nread);
 out:
@@ -1288,6 +1290,10 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 		n = MIN(MIN(len, noff - off),
 		    DMU_MAX_ACCESS / 2 - P2PHASE(off, zp->z_blksz));
 
+		error = zfs_iolimit_data_read(zfsvfs->z_os, zp->z_blksz, n);
+		if (error != 0)
+			break;
+
 		dmu_tx_t *tx = dmu_tx_create(zfsvfs->z_os);
 		dmu_tx_hold_write_by_dnode(tx, dn, off, n);
 		error = dmu_tx_assign(tx, DMU_TX_WAIT);
@@ -1310,6 +1316,7 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 			dmu_tx_commit(tx);
 			break;
 		}
+		uint64_t onw = nw;
 		for (int i = 0; i < numbufs; i++) {
 			nr += dbp[i]->db_size;
 			if (dmu_buf_is_dirty(dbp[i], tx))
@@ -1328,6 +1335,10 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 		dmu_buf_rele_array(dbp, numbufs, FTAG);
 
 		dmu_tx_commit(tx);
+
+		/* Only now we know how much of it needed a rewrite. */
+		zfs_iolimit_data_write_nofail(zfsvfs->z_os, zp->z_blksz,
+		    nw - onw);
 
 		len -= n;
 		off += n;
@@ -1373,6 +1384,11 @@ zfs_setsecattr(znode_t *zp, vsecattr_t *vsecp, int flag, cred_t *cr)
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
+	error = zfs_iolimit_metadata_write(zfsvfs->z_os);
+	if (error != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
 	zilog = zfsvfs->z_log;
 	error = zfs_setacl(zp, vsecp, skipaclchk, cr);
 
@@ -1940,11 +1956,6 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 			break;
 		}
 
-		error = zfs_iolimit_data_copy(inos, outos, inblksz, size);
-		if (error != 0) {
-			break;
-		}
-
 		nbps = maxblocks;
 		last_synced_txg = spa_last_synced_txg(dmu_objset_spa(inos));
 		error = dmu_read_l0_bps(inos, inzp->z_id, inoff, size, bps,
@@ -1975,6 +1986,15 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 				error = SET_ERROR(EIO);
 			}
 
+			break;
+		}
+
+		/*
+		 * Not before we know that the blocks can be cloned: otherwise
+		 * the caller falls back to a copy, and that has its own charge.
+		 */
+		error = zfs_iolimit_data_copy(inos, outos, inblksz, size);
+		if (error != 0) {
 			break;
 		}
 
@@ -2310,6 +2330,13 @@ zfs_dedupe_range_copy_memcmp(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 			break;
 		}
 
+		error = zfs_iolimit_data_read(inos, inzp->z_blksz, n);
+		if (error != 0)
+			break;
+		error = zfs_iolimit_data_read(outos, outzp->z_blksz, n);
+		if (error != 0)
+			break;
+
 		error = dmu_read(inos, inzp->z_id, inoff, n, inbuf,
 		    DMU_READ_PREFETCH);
 		if (error != 0)
@@ -2420,6 +2447,13 @@ zfs_dedupe_range_memcmp(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 			error = SET_ERROR(EINTR);
 			break;
 		}
+
+		error = zfs_iolimit_data_read(inos, blksz, n);
+		if (error != 0)
+			break;
+		error = zfs_iolimit_data_read(outos, blksz, n);
+		if (error != 0)
+			break;
 
 		error = dmu_buf_hold_array_by_dnode(indn, inoff, n, TRUE,
 		    FTAG, &innum, &indbp, DMU_READ_PREFETCH);

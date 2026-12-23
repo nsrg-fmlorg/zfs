@@ -140,7 +140,7 @@ dsl_dir_evict_async(void *dbu)
 {
 	dsl_dir_t *dd = dbu;
 	int t;
-	dsl_pool_t *dp = dd->dd_pool;
+	dsl_pool_t *dp __maybe_unused = dd->dd_pool;
 
 	dd->dd_dbuf = NULL;
 
@@ -158,18 +158,11 @@ dsl_dir_evict_async(void *dbu)
 	if (dsl_deadlist_is_open(&dd->dd_livelist))
 		dsl_dir_livelist_close(dd);
 
-	rrm_enter_write(&dp->dp_spa->spa_iolimit_lock);
-	if (dd->dd_iolimit_root == dd) {
-		zfs_iolimit_free(dd->dd_iolimit);
-		dd->dd_iolimit = NULL;
-		dd->dd_iolimit_root = NULL;
-		/*
-		 * We don't have to recurse down, because there are no children.
-		 * If there were any, they will have a hold on us and we
-		 * couldn't be evicted.
-		 */
-	}
-	rrm_exit(&dp->dp_spa->spa_iolimit_lock, NULL);
+	/*
+	 * Nobody can be looking at our limits: whoever does has a hold on us
+	 * or on one of our children, and those have a hold on us.
+	 */
+	zfs_iolimit_free(dd->dd_iolimit);
 
 	dsl_prop_fini(dd);
 	cv_destroy(&dd->dd_activity_cv);
@@ -178,73 +171,54 @@ dsl_dir_evict_async(void *dbu)
 	kmem_free(dd, sizeof (dsl_dir_t));
 }
 
-static boolean_t
-dsl_dir_iolimit_read_properties(dsl_dir_t *dd, uint64_t *limits)
+/*
+ * Read the limits that are in effect for this very dsl_dir. The properties are
+ * not inheritable, so whatever we get has been set here, be it locally or by a
+ * receive.
+ */
+static void
+dsl_dir_iolimit_read(dsl_dir_t *dd, uint64_t *limits)
 {
-	char *myname, *setpoint;
-	boolean_t isset;
-	int type;
+	memset(limits, 0, sizeof (uint64_t) * ZFS_IOLIMIT_NTYPES);
 
-	myname = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
-	dsl_dir_name(dd, myname);
-	setpoint = kmem_alloc(MAXNAMELEN, KM_SLEEP);
+	if (dsl_dir_phys(dd)->dd_props_zapobj == 0) {
+		return;
+	}
 
-	isset = B_FALSE;
-	for (type = ZFS_IOLIMIT_FIRST; type <= ZFS_IOLIMIT_LAST; type++) {
-		const char *propname;
+	for (int i = ZFS_IOLIMIT_FIRST; i <= ZFS_IOLIMIT_LAST; i++) {
 		uint64_t limit;
 
-		propname = zfs_prop_to_name(zfs_iolimit_type_to_prop(type));
-		if (dsl_prop_get_dd(dd, propname, 8, 1, &limit, setpoint,
-		    B_FALSE) != 0) {
-			/* Property doesn't exist or unable to read. */
-			continue;
+		if (dsl_prop_get_dd(dd,
+		    zfs_prop_to_name(zfs_iolimit_type_to_prop(i)), 8, 1, &limit,
+		    NULL, B_FALSE) == 0) {
+			limits[i] = limit;
 		}
-		if (strcmp(myname, setpoint) != 0) {
-			/* Property is not set here. */
-			continue;
-		}
-		if (limit == 0) {
-			/* Property is set to none, but we treat it as unset. */
-			continue;
-		}
-		limits[type] = limit;
-		isset = B_TRUE;
 	}
-
-	kmem_free(setpoint, MAXNAMELEN);
-	kmem_free(myname, ZFS_MAX_DATASET_NAME_LEN);
-
-	return (isset);
 }
 
+/*
+ * Set up the limits of a dsl_dir that is not visible to others yet. Limits
+ * change in syncing context only, with the pool config held as a writer, so
+ * holding it as a reader is enough to rely on what our parent has.
+ */
 static void
-dsl_dir_iolimit_read(dsl_dir_t *dd)
+dsl_dir_iolimit_init(dsl_dir_t *dd)
 {
-	uint64_t limits[ZFS_IOLIMIT_NTYPES] = {0};
-	boolean_t isset, needlock;
+	uint64_t limits[ZFS_IOLIMIT_NTYPES];
 
-	isset = dsl_dir_iolimit_read_properties(dd, limits);
-	needlock = !RRM_WRITE_HELD(&dd->dd_pool->dp_spa->spa_iolimit_lock);
+	ASSERT(dsl_pool_config_held(dd->dd_pool));
 
-	if (needlock) {
-		rrm_enter_write(&dd->dd_pool->dp_spa->spa_iolimit_lock);
+	/* Hidden ($FREE, $MOS & $ORIGIN). */
+	if (dd->dd_myname[0] == '$') {
+		return;
 	}
-	ASSERT(dd->dd_iolimit == NULL);
-	ASSERT(dd->dd_iolimit_root == NULL);
-	if (isset) {
-		dd->dd_iolimit = zfs_iolimit_alloc(limits);
+
+	dsl_dir_iolimit_read(dd, limits);
+	dd->dd_iolimit = zfs_iolimit_update(NULL, limits);
+	if (dd->dd_iolimit != NULL) {
 		dd->dd_iolimit_root = dd;
-	} else {
-		dd->dd_iolimit = NULL;
-		if (dd->dd_parent == NULL) {
-			dd->dd_iolimit_root = NULL;
-		} else {
-			dd->dd_iolimit_root = dd->dd_parent->dd_iolimit_root;
-		}
-	}
-	if (needlock) {
-		rrm_exit(&dd->dd_pool->dp_spa->spa_iolimit_lock, NULL);
+	} else if (dd->dd_parent != NULL) {
+		dd->dd_iolimit_root = dd->dd_parent->dd_iolimit_root;
 	}
 }
 
@@ -371,6 +345,8 @@ dsl_dir_hold_obj(dsl_pool_t *dp, uint64_t ddobj,
 			dd->dd_snap_cmtime = t;
 		}
 
+		dsl_dir_iolimit_init(dd);
+
 		dmu_buf_init_user(&dd->dd_dbu, NULL, dsl_dir_evict_async,
 		    &dd->dd_dbuf);
 		winner = dmu_buf_set_user_ie(dbuf, &dd->dd_dbu);
@@ -379,6 +355,7 @@ dsl_dir_hold_obj(dsl_pool_t *dp, uint64_t ddobj,
 				dsl_dir_rele(dd->dd_parent, dd);
 			if (dsl_deadlist_is_open(&dd->dd_livelist))
 				dsl_dir_livelist_close(dd);
+			zfs_iolimit_free(dd->dd_iolimit);
 			dsl_prop_fini(dd);
 			cv_destroy(&dd->dd_activity_cv);
 			mutex_destroy(&dd->dd_activity_lock);
@@ -387,10 +364,6 @@ dsl_dir_hold_obj(dsl_pool_t *dp, uint64_t ddobj,
 			dd = winner;
 		} else {
 			spa_open_ref(dp->dp_spa, dd);
-
-			if (dd->dd_myname[0] != '$') {
-				dsl_dir_iolimit_read(dd);
-			}
 		}
 	}
 
@@ -2047,6 +2020,10 @@ would_change(dsl_dir_t *dd, int64_t delta, dsl_dir_t *ancestor)
 	return (would_change(dd->dd_parent, delta, ancestor));
 }
 
+/*
+ * Make the children that have no limits of their own use the same limits as dd,
+ * and so on down the tree.
+ */
 static void
 dsl_dir_iolimit_recurse(dsl_dir_t *dd)
 {
@@ -2066,29 +2043,24 @@ dsl_dir_iolimit_recurse(dsl_dir_t *dd)
 	    zap_cursor_retrieve(zc, za) == 0; zap_cursor_advance(zc)) {
 		dsl_dir_t *child_dd;
 
-		VERIFY0(dsl_dir_hold_obj(dp, za->za_first_integer, NULL, FTAG,
-		    &child_dd));
-
 		/*
-		 * Ignore hidden ($FREE, $MOS & $ORIGIN) objsets.
+		 * A child that is in use is in memory, so holding it does not
+		 * fail. One that cannot be read has nobody to limit.
 		 */
-		if (child_dd->dd_myname[0] == '$') {
-			dsl_dir_rele(child_dd, FTAG);
+		if (dsl_dir_hold_obj(dp, za->za_first_integer, NULL, FTAG,
+		    &child_dd) != 0) {
 			continue;
 		}
 
 		/*
-		 * Ratelimit properties are also set here, don't overwrite.
+		 * Leave alone the hidden ($FREE, $MOS & $ORIGIN) ones and those
+		 * with limits of their own.
 		 */
-		if (child_dd->dd_iolimit_root == child_dd) {
-			dsl_dir_rele(child_dd, FTAG);
-			continue;
+		if (child_dd->dd_myname[0] != '$' &&
+		    child_dd->dd_iolimit == NULL) {
+			child_dd->dd_iolimit_root = dd->dd_iolimit_root;
+			dsl_dir_iolimit_recurse(child_dd);
 		}
-
-		ASSERT(child_dd->dd_iolimit == NULL);
-		child_dd->dd_iolimit_root = dd->dd_iolimit_root;
-
-		dsl_dir_iolimit_recurse(child_dd);
 
 		dsl_dir_rele(child_dd, FTAG);
 	}
@@ -2098,71 +2070,38 @@ dsl_dir_iolimit_recurse(dsl_dir_t *dd)
 	zap_attribute_free(za);
 }
 
-int
-dsl_dir_set_iolimit(const char *dsname, zfs_prop_t prop, uint64_t limit)
+/*
+ * One of the iolimit properties of dd has changed on disk; follow it.
+ */
+void
+dsl_dir_iolimit_sync(dsl_dir_t *dd, dmu_tx_t *tx)
 {
-	spa_t *spa;
-	dsl_pool_t *dp;
-	dsl_dir_t *dd;
-	int err;
+	spa_t *spa = dd->dd_pool->dp_spa;
+	dsl_dir_t *root = dd->dd_iolimit_root;
+	uint64_t limits[ZFS_IOLIMIT_NTYPES];
 
-	spa_namespace_enter(FTAG);
+	ASSERT(dmu_tx_is_syncing(tx));
 
-	spa = spa_lookup(dsname);
-	if (spa == NULL) {
-		spa_namespace_exit(FTAG);
-		return (ENOENT);
-	}
-
-	dp = spa->spa_dsl_pool;
-	dsl_pool_config_enter(dp, FTAG);
-
-	spa_namespace_exit(FTAG);
-
-	err = dsl_dir_hold(spa->spa_dsl_pool, dsname, FTAG, &dd, NULL);
-	if (err != 0) {
-		dsl_pool_config_exit(dp, FTAG);
-		return (err);
-	}
+	dsl_dir_iolimit_read(dd, limits);
 
 	rrm_enter_write(&spa->spa_iolimit_lock);
 
-	if (dd->dd_iolimit_root == dd) {
-		/* We are the root. */
-		ASSERT(dd->dd_iolimit != NULL);
-
-		dd->dd_iolimit = zfs_iolimit_set(dd->dd_iolimit, prop, limit);
-		if (dd->dd_iolimit == NULL) {
-			if (dd->dd_parent == NULL) {
-				dd->dd_iolimit_root = NULL;
-			} else {
-				dd->dd_iolimit_root =
-				    dd->dd_parent->dd_iolimit_root;
-			}
-			dsl_dir_iolimit_recurse(dd);
-		}
-	} else if (limit != 0) {
-		/*
-		 * No limits are currently configured or we are not the root.
-		 * Allocate new structure and set the limit.
-		 */
-		dd->dd_iolimit = zfs_iolimit_set(NULL, prop, limit);
+	dd->dd_iolimit = zfs_iolimit_update(dd->dd_iolimit, limits);
+	if (dd->dd_iolimit != NULL) {
 		dd->dd_iolimit_root = dd;
-		dsl_dir_iolimit_recurse(dd);
+	} else if (dd->dd_parent != NULL) {
+		dd->dd_iolimit_root = dd->dd_parent->dd_iolimit_root;
 	} else {
-		/*
-		 * We are not the root and limits is set to none,
-		 * so nothing to do.
-		 */
+		dd->dd_iolimit_root = NULL;
+	}
+	if (dd->dd_iolimit_root != root) {
+		dsl_dir_iolimit_recurse(dd);
 	}
 
+	/* Let go those who wait for the limits as they were. */
+	atomic_inc_64(&spa->spa_iolimit_gen);
+
 	rrm_exit(&spa->spa_iolimit_lock, NULL);
-
-	dsl_dir_rele(dd, FTAG);
-
-	dsl_pool_config_exit(dp, FTAG);
-
-	return (0);
 }
 
 typedef struct dsl_dir_rename_arg {
@@ -2363,13 +2302,10 @@ dsl_dir_rename_check(void *arg, dmu_tx_t *tx)
 static void
 dsl_dir_iolimit_rename(dsl_dir_t *dd, dsl_dir_t *newparent)
 {
-
 	rrm_enter_write(&dd->dd_pool->dp_spa->spa_iolimit_lock);
 
-	if (dd->dd_iolimit_root != dd) {
-		ASSERT(dd->dd_iolimit == NULL);
+	if (dd->dd_iolimit == NULL) {
 		dd->dd_iolimit_root = newparent->dd_iolimit_root;
-
 		dsl_dir_iolimit_recurse(dd);
 	}
 

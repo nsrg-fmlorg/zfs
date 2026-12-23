@@ -163,7 +163,7 @@ zfs_exit(zfsvfs_t *zfsvfs, const char *tag)
 #define	ZFS_ACCESSTIME_STAMP(zfsvfs, zp) do {				\
 	if ((zfsvfs)->z_atime && !((zfsvfs)->z_vfs->vfs_flag & VFS_RDONLY) && \
 	    (!(zfsvfs)->z_relatime || zfs_relatime_need_update(zp))) {	\
-		zfs_iolimit_metadata_write((zfsvfs)->z_os);		\
+		zfs_iolimit_metadata_write_nofail((zfsvfs)->z_os);	\
 		zfs_tstamp_update_setup_ext(zp, ACCESSED, NULL, NULL, B_FALSE);\
 	}								\
 } while (0)

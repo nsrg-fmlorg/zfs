@@ -4019,12 +4019,6 @@ flush_write_batch_impl(struct receive_writer_arg *rwa)
 
 		ASSERT3U(drrw->drr_object, ==, rwa->last_object);
 
-		/*
-		 * zfs_iolimit_data_write_spin() will sleep in short periods
-		 * and return immediately when a signal is pending.
-		 */
-		zfs_iolimit_data_write_spin(rwa->os, 0, drrw->drr_logical_size);
-
 		if (drrw->drr_logical_size != dn->dn_datablksz) {
 			/*
 			 * The WRITE record is different than the object's block
@@ -4792,6 +4786,16 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			return (err);
 		}
 
+		/*
+		 * Wait here and not in the writer thread: that one waits with
+		 * a transaction open, and the whole pool would wait with it.
+		 * Besides, here we can be interrupted.
+		 */
+		err = zfs_iolimit_data_write(drc->drc_os, 0,
+		    drrw->drr_logical_size);
+		if (err != 0)
+			return (err);
+
 		uint64_t size = DRR_WRITE_PAYLOAD_SIZE(drrw);
 
 		abd_t *abd = abd_alloc_linear(size, B_FALSE);
@@ -4820,6 +4824,10 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			recv_report_stream_error(drc->drc_errors, errbuf);
 			return (err);
 		}
+
+		err = zfs_iolimit_data_write(drc->drc_os, 0, drrwe->drr_length);
+		if (err != 0)
+			return (err);
 
 		uint32_t size = P2ROUNDUP(drrwe->drr_psize, 8);
 

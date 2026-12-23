@@ -60,6 +60,32 @@ issig(void)
 	return (0);
 }
 
+/*
+ * Is the process about to be killed by a signal? Unlike with issig(), a system
+ * call that must not fail with EINTR can return early on this: there is nobody
+ * to see it.
+ */
+static __inline int
+issig_fatal(void)
+{
+	struct thread *td = curthread;
+	struct proc *p;
+	int fatal = 0;
+	int sig;
+
+	if (SIGPENDING(td)) {
+		p = td->td_proc;
+		PROC_LOCK(p);
+		mtx_lock(&p->p_sigacts->ps_mtx);
+		sig = cursig(td);
+		if (sig != 0)
+			fatal = !SIGISMEMBER(p->p_sigacts->ps_sigcatch, sig);
+		mtx_unlock(&p->p_sigacts->ps_mtx);
+		PROC_UNLOCK(p);
+	}
+	return (fatal);
+}
+
 #endif /* !_STANDALONE */
 
 #endif	/* _OPENSOLARIS_SYS_SIG_H_ */
