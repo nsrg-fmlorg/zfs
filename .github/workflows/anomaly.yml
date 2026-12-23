@@ -1,0 +1,129 @@
+name: anomaly
+on:
+  push:
+    branches: [anomaly-ci]
+concurrency:
+  group: anomaly
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 270
+    steps:
+    - uses: actions/checkout@v6
+    - name: Dependencies
+      run: |
+        sudo apt-get update -q
+        .github/workflows/scripts/debian-user-deps.sh ksh libelf-dev \
+          libudev-dev libaio-dev libattr1-dev libffi-dev python3 attr acl \
+          bc xxhash fio zstd rsync sqlite3 mandoc shellcheck lsscsi parted kpartx \
+          linux-headers-$(uname -r) >apt.log
+        df -h / /mnt; nproc; free -g; uname -r
+    - name: Build
+      timeout-minutes: 40
+      run: |
+        ./autogen.sh >/dev/null
+        ./configure --enable-debug --enable-debuginfo >configure.log 2>&1 ||
+          { tail -50 configure.log; exit 1; }
+        make -k -j$(nproc) >make.log 2>&1 ||
+          { grep -A6 "error:\|No rule\|undefined" make.log | head -90; exit 1; }
+        grep -nE "warning" make.log | head || true
+    - name: Style
+      if: "!cancelled()"
+      run: |
+        scripts/cstyle.pl -cpP cmd/zfs_anomalyd/*.[ch] \
+          module/zfs/dataset_kstats.c include/sys/dataset_kstats.h \
+          tests/unit/test_anomaly.c || true
+        make shellcheck 2>&1 | grep -A5 anomaly || true
+    - name: Unit tests
+      run: make unit T=anomaly
+    - name: Install
+      id: install
+      run: |
+        # "updates" comes before the zfs that the Ubuntu kernel brings.
+        sudo make install INSTALL_MOD_DIR=updates >install.log 2>&1 ||
+          { tail -30 install.log; exit 1; }
+        sudo ldconfig; sudo depmod
+        lsmod | grep -E "^(zfs|spl) " && sudo modprobe -r zfs spl
+        modinfo -F filename zfs
+        sudo modprobe zfs || { sudo dmesg | tail -20; exit 1; }
+        cat /sys/module/zfs/version
+        # Fails unless it is the module built above
+        cat /sys/module/zfs/parameters/zfs_dataset_sample_random
+        test "$(cat /sys/module/zfs/srcversion)" = \
+          "$(modinfo -F srcversion module/zfs.ko)"
+        zfs version
+    - name: ZTS anomaly
+      if: "!cancelled() && steps.install.conclusion == 'success'"
+      timeout-minutes: 35
+      run: |
+        # zdb looks for pools in /etc/zfs/zpool.cache
+        sudo mkdir -p /mnt/zts /etc/zfs && sudo chmod 1777 /mnt/zts
+        rc=0
+        timeout 2000 /usr/local/share/zfs/zfs-tests.sh -vx -d /mnt/zts \
+          -T anomaly >zts.log 2>&1 || rc=1
+        grep -aE "^Test|Results|^PASS|^FAIL|^SKIP" zts.log | tail -30
+        # Each failure, with what led to it
+        sudo cat /var/tmp/test_results/current/log >zts-full.log || true
+        grep -aE -B12 "ERROR|is .* and not|expected" zts-full.log |
+          cut -c1-220 | tail -200 || true
+        exit $rc
+    - name: Evaluate
+      # An hour, so only on request
+      if: "!cancelled() && steps.install.conclusion == 'success' &&
+        contains(github.event.head_commit.message, '[eval]')"
+      timeout-minutes: 140
+      run: |
+        set -o pipefail
+        sudo python3 .github/anomaly/eval.py 2>&1 | tee eval.log
+    - name: ZTS neighbours
+      if: "!cancelled() && steps.install.conclusion == 'success'"
+      timeout-minutes: 45
+      run: |
+        sudo ztest -T 120 -f /mnt/zts >ztest.log 2>&1 ||
+          { echo ztest failed; tail -20 ztest.log; }
+        timeout 2400 /usr/local/share/zfs/zfs-tests.sh -vx -d /mnt/zts \
+          -T rollback,renameat2,bclone,unlink,slog >zts2.log 2>&1 || true
+        grep -aE "^Test" zts2.log | sed 's/.*tests.functional.//' |
+          awk '{print $NF}' | sort | uniq -c
+        grep -aE "^Test.*\[(FAIL|KILLED|SKIP)" zts2.log || true
+        tail -3 zts2.log
+    - name: Control
+      if: "!cancelled() && steps.install.conclusion == 'success'"
+      timeout-minutes: 30
+      run: |
+        # The same neighbours on the tree this is based on
+        git fetch -q --depth 1 https://github.com/openzfs/zfs \
+          e6f6f641fa40918f680ccadb0bef59ddfb3e3fae
+        git worktree add -q ../base FETCH_HEAD
+        cd ../base
+        { ./autogen.sh && ./configure --enable-debug --enable-debuginfo &&
+          make -j$(nproc) && sudo make install INSTALL_MOD_DIR=updates; } \
+          >$OLDPWD/base.log 2>&1 || { tail $OLDPWD/base.log; exit 1; }
+        cd $OLDPWD
+        sudo ldconfig; sudo depmod; sudo zpool list
+        sudo modprobe -r zfs && sudo modprobe zfs
+        test ! -e /sys/module/zfs/parameters/zfs_dataset_sample_random
+        timeout 1200 /usr/local/share/zfs/zfs-tests.sh -vx -d /mnt/zts \
+          -T slog >zts3.log 2>&1 || true
+        grep -aE "^(PASS|FAIL)|FAIL.*expected" zts3.log
+    - name: Kernel log
+      if: always()
+      run: |
+        test ! -f eval-summary.md ||
+          cat eval-summary.md >>$GITHUB_STEP_SUMMARY
+        sudo journalctl -k --no-pager >dmesg.log; wc -l dmesg.log
+        grep -iE "warn|bug:|oops|panic|verify|blocked for|Call Trace" \
+          dmesg.log | tail -40 || true
+        sudo tar chzf results.tgz -C /var/tmp test_results || true
+        sudo chown $(id -u) results.tgz eval-* || true
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: logs
+        path: |
+          *.log
+          eval-*
+          results.tgz
