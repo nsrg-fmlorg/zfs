@@ -1,0 +1,2333 @@
+From fe6773b9a68b545d0364582c7263caa6bd83f2dd Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Thu, 24 Dec 2026 19:51:04 +0900
+Subject: [PATCH 4/4] Tests, and a README
+
+They make pools on files and need root and a module with the change
+epochs.  mutants.sh breaks one rule at a time and expects that the tests
+of the cache notice.  fuzz.sh talks to the server as a client with the
+key would, and to the clients as a server would.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Makefile         |   9 +-
+ README           |  54 +++++
+ tests/cache.sh   | 359 +++++++++++++++++++++++++++++++
+ tests/compare.sh |  51 +++++
+ tests/control.sh |  15 ++
+ tests/fuzz.sh    |  87 ++++++++
+ tests/lib.sh     |  53 +++++
+ tests/limit.sh   |  18 ++
+ tests/mutants.sh |  25 +++
+ tests/scale.sh   | 315 +++++++++++++++++++++++++++
+ tests/speed.sh   |  45 ++++
+ tests/suite.sh   |  19 ++
+ tests/t.py       | 438 +++++++++++++++++++++++++++++++++++++
+ tests/zfs.sh     | 141 ++++++++++++
+ tests/zfuzz.c    | 547 +++++++++++++++++++++++++++++++++++++++++++++++
+ 15 files changed, 2175 insertions(+), 1 deletion(-)
+ create mode 100644 README
+ create mode 100755 tests/cache.sh
+ create mode 100755 tests/compare.sh
+ create mode 100755 tests/control.sh
+ create mode 100755 tests/fuzz.sh
+ create mode 100755 tests/lib.sh
+ create mode 100755 tests/limit.sh
+ create mode 100755 tests/mutants.sh
+ create mode 100755 tests/scale.sh
+ create mode 100755 tests/speed.sh
+ create mode 100755 tests/suite.sh
+ create mode 100755 tests/t.py
+ create mode 100755 tests/zfs.sh
+ create mode 100644 tests/zfuzz.c
+
+diff --git a/Makefile b/Makefile
+index 150d8b5..00171b4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -17,6 +17,7 @@ PROGS =		zsod zcachefs zscalefs
+ zsod =		zsod origin guard member zso
+ zcachefs =	zcachefs store zso
+ zscalefs =	zscalefs cluster fsck zso
++zfuzz =		zfuzz zso
+ 
+ all: $(PROGS:%=$(O)/%)
+ 
+@@ -24,8 +25,14 @@ $(O)/%.o: %.c $(wildcard *.h)
+ 	@mkdir -p $(O)
+ 	$(CC) $(CFLAGS) -c -o $@ $<
+ 
++$(O)/zfuzz.o: tests/zfuzz.c $(wildcard *.h)
++	@mkdir -p $(O)
++	$(CC) $(CFLAGS) -I. -c -o $@ $<
++
+ $(O)/zsod: $(zsod:%=$(O)/%.o)
+ 	$(CC) $(CFLAGS) -pie -o $@ $^ $(LDLIBS)
++$(O)/zfuzz: $(zfuzz:%=$(O)/%.o)
++	$(CC) $(CFLAGS) -pie -o $@ $^ $(LDLIBS)
+ $(O)/zcachefs: $(zcachefs:%=$(O)/%.o)
+ 	$(CC) $(CFLAGS) -pie -o $@ $^ $(LDLIBS) $(FUSE_LIBS)
+ $(O)/zscalefs: $(zscalefs:%=$(O)/%.o)
+@@ -36,7 +43,7 @@ test-build:
+ 	$(MAKE) O=obj-test OPT="-O1 -g" HARDEN="-fPIE" \
+ 	    EXTRA="-DZSO_TEST_HOOKS -fsanitize=address,undefined \
+ 	    -fno-sanitize-recover=undefined -fno-omit-frame-pointer" \
+-	    all
++	    all obj-test/zfuzz
+ 
+ clean:
+ 	rm -rf obj obj-test
+diff --git a/README b/README
+new file mode 100644
+index 0000000..657faa3
+--- /dev/null
++++ b/README
+@@ -0,0 +1,54 @@
++Scale-out tools for ZFS (2026-12-24)
++
++  zsod       server: the origin of a cache, or one member of a cluster
++  zcachefs   FUSE client: a read cache of a directory on another machine
++  zscalefs   FUSE client: several members, each on its own pool, as one
++             directory; with -C it checks the cluster, with -r it repairs it
++
++All traffic is TLS 1.3.  Both sides hold the same 32 byte key file:
++
++	head -c 32 /dev/urandom > key; chmod 600 key
++
++They need the change epochs and ZFS_IOC_GETCHANGE, which come with the
++patches for OpenZFS, and Linux.  With Linux 6.19 or newer the origin takes
++delegations, and a cached file is read without a question to the origin.
++
++Build:	make			(OpenSSL and libfuse 3)
++Test:	make test-build		(ASan and UBSan; then tests/suite.sh as root,
++				 which creates pools on files)
++
++A cache
++
++  On the origin, for a dataset mounted at /tank/data:
++
++	zsod -k key -l 192.0.2.1:7878 -L 30 /tank/data
++
++  On the far machine:
++
++	zcachefs -k key -c /pool/cache 192.0.2.1:7878 /mnt/data
++
++  When the line is cut, reads work until the lease ends and then give
++  EHOSTUNREACH.  With -s they give the old data instead, and the extended
++  attribute user.zcache.state says so.
++
++A cluster
++
++  A cluster has an id of 32 hex digits, and its first members hold the names.
++  With two members, both holding names:
++
++	ID=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
++	zsod -F $ID:0:2 /tank0/m ; zsod -m -k key -l 192.0.2.1:7878 /tank0/m
++	zsod -F $ID:1:2 /tank1/m ; zsod -m -k key -l 192.0.2.2:7878 /tank1/m
++
++  The config file lists all members in the order of their index:
++
++	cluster <id>
++	member 192.0.2.1:7878
++	member 192.0.2.2:7878
++
++	zscalefs -k key -c config /mnt/all
++	zscalefs -C -k key -c config		check
++	zscalefs -C -r -k key -c config		check and repair
++
++  A member added later (index 2 of 2 name members) holds contents only.
++  Files on a member that is down give EHOSTDOWN, never ENOENT.
+diff --git a/tests/cache.sh b/tests/cache.sh
+new file mode 100755
+index 0000000..32fa162
+--- /dev/null
++++ b/tests/cache.sh
+@@ -0,0 +1,359 @@
++#!/bin/bash
++# The cache: cache.sh [test...]
++HERE=$(cd "$(dirname "$0")" && pwd)
++. "$HERE/lib.sh"
++T=$T/cache; KEY=$T/key
++PY="python3 $HERE/t.py"
++P=zsoc PORT=7878 L=4
++O=$T/o C=$T/c
++SRV= CLI=
++
++server() { # options
++	"$BIN/zsod" -k "$KEY" -L $L "$@" "$O" > "$T/zsod.out" 2>> "$T/zsod.log" &
++	SRV=$!
++	wait_for "$T/zsod.out" "zsod: ready"
++}
++client() { # options
++	# The options may ask for another store.
++	"$BIN/zcachefs" -k "$KEY" -c "$T/store" "$@" 127.0.0.1:$PORT "$C" \
++	    > "$T/zcachefs.out" 2>> "$T/zcachefs.log" &
++	CLI=$!
++	wait_for "$T/zcachefs.out" "zcachefs: ready"
++}
++stop_server() { # signal
++	[ -n "$SRV" ] && kill "$1" $SRV 2>/dev/null; wait $SRV 2>/dev/null; SRV=
++}
++gone() { flock -w $((L + 3)) "$1" true; }	# and its guard, too
++stop_client() {
++	[ -n "$CLI" ] || return
++	umount -l "$C" 2>/dev/null; kill $CLI 2>/dev/null
++	wait $CLI 2>/dev/null; CLI=
++}
++stop_all() { stop_client; stop_server -TERM; gone "$O"; }
++setup() {
++	rm -rf "${T:?}"; mkdir -p "$T/store" "$C" "$T/img"; chmod 700 "$T/store"
++	make_key; truncate -s 768M "$T/img/a"
++	zpool create -O mountpoint="$O" $P "$T/img/a"
++	echo 3600 > /sys/module/zfs/parameters/zfs_txg_timeout
++}
++teardown() {
++	stop_all; zpool destroy -f $P 2>/dev/null
++	echo 5 > /sys/module/zfs/parameters/zfs_txg_timeout
++}
++counter() { getfattr --only-values -n user.zcache.state "$C" 2>/dev/null; }
++
++t_basic() {
++	server; mkdir "$O/d"; echo one > "$O/d/f"; ln -s f "$O/d/l"
++	head -c 5000000 /dev/urandom > "$O/d/big"; mkfifo "$O/d/p"
++	: > "$O/d/empty"; truncate -s 3M "$O/d/hole"
++	for i in $(seq 1500); do echo "$i" > "$O/d/n$i"; done
++	client; sleep 1.5
++	same "contents" one "$(cat "$C/d/f")"
++	check "a file of several chunks" cmp "$O/d/big" "$C/d/big"
++	check "holes" cmp "$O/d/hole" "$C/d/hole"
++	same "empty" "" "$(cat "$C/d/empty")"
++	same "link" "f one" "$(readlink "$C/d/l") $(cat "$C/d/l")"
++	same "listing" "$(ls -a "$O/d" | md5sum)" "$(ls -a "$C/d" | md5sum)"
++	same "attributes" "$(stat -c '%n %a %s %Y %U %h' "$O"/d/n1* | md5sum)" \
++	    "$(cd "$C" && stat -c "$O/%n %a %s %Y %U %h" d/n1* | md5sum)"
++	check "no such file" [ ! -e "$C/d/none" ]
++	touch "$C/d/f" 2> "$T/err"; touch "$C/d/new" 2>> "$T/err"
++	same "read only" 2 "$(grep -c 'Read-only' "$T/err")"
++	echo "  stats: $(counter)"
++}
++
++# A read that starts after a write returned never sees the older contents.
++t_race() {
++	server; echo > "$O/f"; client
++	for how in open keep mmap rename; do
++		check "race, $how" $PY race "$O/f" "$C/f" $how 8
++	done
++	check "a store to a dirty page" $PY mmaphole "$O/m" "$C/m"
++	printf '%016d' 0 > "$O/s"
++	check "splice" $PY splice "$O/s" "$C/s" 0.05
++	[ "$ZSO_BREAK" = nodeleg ] ||
++	    check "splice with a grant" $PY splice "$O/s" "$C/s" 1.3
++}
++t_race_nodeleg() {
++	server -g 0; echo > "$O/f"; client
++	for how in open keep mmap rename; do
++		check "race without delegations, $how" \
++		    $PY race "$O/f" "$C/f" $how 5
++	done
++	printf '%016d' 0 > "$O/s"
++	check "splice without delegations" $PY splice "$O/s" "$C/s" 0.05
++}
++
++# GNU truncate opens with O_NONBLOCK, which does not wait for a delegation.
++trunc() {
++	for _i in 1 2 3; do truncate -s 0 "$1" 2>/dev/null && return
++		sleep 0.1; done
++}
++t_names() {
++	server; mkdir -p "$O/a/b" "$O/z"; echo 1 > "$O/a/f"; client; sleep 1.2
++	ls "$C/a" "$C/a/b" > /dev/null; cat "$C/a/f" > /dev/null
++	[ ! -e "$C/a/new" ]; echo n > "$O/a/new"
++	same "a name that did not exist" n "$(cat "$C/a/new")"
++	sleep 1.2; cat "$C/a/new" > /dev/null; rm "$O/a/new"
++	check "unlink" [ ! -e "$C/a/new" ]
++	sleep 1.2; cat "$C/a/f" > /dev/null; mv "$O/a/f" "$O/a/g"
++	check "rename" [ ! -e "$C/a/f" -a "$(cat "$C/a/g")" = 1 ]
++	sleep 1.2; stat "$C/a/g" > /dev/null; chmod 600 "$O/a/g"
++	same "chmod" 600 "$(stat -c %a "$C/a/g")"
++	sleep 1.2; stat "$C/a/g" > /dev/null; chown 5:6 "$O/a/g"
++	same "chown" 5:6 "$(stat -c %u:%g "$C/a/g")"
++	sleep 1.2; cat "$C/a/g" > /dev/null; trunc "$O/a/g"
++	same "truncate" 0 "$(stat -c %s "$C/a/g")"
++	sleep 1.2; ls "$C/a/b" > /dev/null; mv "$O/a/b" "$O/z/b"; mkdir "$O/a/b"
++	: > "$O/a/b/x"
++	same "a directory replaced" "x|" "$(ls "$C/a/b")|$(ls "$C/z/b")"
++	sleep 1.2; ls "$C/z" > /dev/null; ln "$O/a/g" "$O/z/g"
++	same "hard link" 2 "$(stat -c %h "$C/a/g")"
++	same "listing" "b g" "$(ls "$C/z" | xargs)"
++}
++
++t_rights() {
++	server; echo secret > "$O/s"; chmod 600 "$O/s"; mkdir "$O/pd"
++	echo x > "$O/pd/x"; chmod 700 "$O/pd"; chmod 755 "$T" "$O" "$C"
++	zfs set acltype=posix $P
++	echo acl > "$O/acl"; setfacl -m u:1:r-- "$O/acl"; client
++	N="setpriv --reuid=65534 --regid=65534 --clear-groups"
++	$N cat "$C/s" > /dev/null 2>&1; same "mode of a file" 1 $?
++	$N cat "$C/pd/x" > /dev/null 2>&1; same "mode of a directory" 1 $?
++	$N cat "$C/acl" > /dev/null 2>&1
++	same "a file with an ACL is for the owner only" 1 $?
++	same "for root" acl "$(cat "$C/acl")"
++	zfs create $P/child; echo c > "$O/child/f"
++	same "another dataset is not entered" "" "$(ls "$C/child" 2>/dev/null)"
++}
++
++# The same number of changes after a rollback, so that seq comes back.
++t_rollback() {
++	server $1; echo a0 > "$O/f"; client
++	zfs snapshot $P@s
++	echo b1 > "$O/f"; same "before" b1 "$(cat "$C/f")"
++	sleep 1.2; cat "$C/f" > /dev/null; V1=$($PY ver "$O/f" | grep seq=)
++	# No read in between, so what the cache has is still b1.
++	zfs rollback $P@s; echo c1 > "$O/f"
++	same "(seq is the same)" "$V1" "$($PY ver "$O/f" | grep seq=)"
++	same "rollback and as many writes" c1 "$(cat "$C/f")"
++	sleep 1.2; cat "$C/f" > /dev/null; zfs rollback $P@s
++	same "rollback" a0 "$(cat "$C/f")"
++	stop_all
++}
++t_rollback_nodeleg() { t_rollback "-g 0"; }
++# The cache is away while it happens.
++t_rollback_away() {
++	server; echo a0 > "$O/f"; client; zfs snapshot $P@s
++	echo b1 > "$O/f"; cat "$C/f" > /dev/null; stop_client
++	zfs rollback $P@s; echo c1 > "$O/f"; client
++	same "rollback while the cache was away" c1 "$(cat "$C/f")"
++}
++
++t_receive() {
++	server; echo a0 > "$O/f"; zfs snapshot $P@s
++	zfs send $P@s | zfs receive -o mountpoint="$T/r" $P/r
++	stop_server -TERM; O2=$O; O=$T/r; server; client
++	same "received" a0 "$(cat "$C/f")"; sleep 1.2; cat "$C/f" > /dev/null
++	echo b1 > "$O2/f"; zfs snapshot $P@s2
++	zfs send -i s $P@s2 | zfs receive -F $P/r
++	same "receive -F" b1 "$(cat "$C/f")"
++	O=$O2
++}
++
++# The disk as it was at the last txg, which is what a power cut leaves.
++t_crash() {
++	server; echo a0 > "$O/f"; client; cat "$C/f" > /dev/null
++	zpool sync $P; cp --sparse=always "$T/img/a" "$T/img.saved"
++	echo b1 > "$O/f"; same "before" b1 "$(cat "$C/f")"
++	V1=$($PY ver "$O/f" | grep seq=)
++	F1=$($PY ver "$O/f" | sed -n 's/flags=//p')
++	stop_server -9; gone "$O"; zpool export -f $P
++	cp --sparse=always "$T/img.saved" "$T/img/a"
++	zpool import -f -d "$T/img" $P; same "(the write is lost)" a0 "$(cat "$O/f")"
++	echo c1 > "$O/f"
++	same "(seq is the same, and was not synced)" "$V1 0x1" \
++	    "$($PY ver "$O/f" | grep seq=) $F1"
++	server; sleep 3
++	same "a crash and as many writes" c1 "$(cat "$C/f")"
++}
++t_rewind() {
++	server; echo a0 > "$O/f"; client; zpool checkpoint $P
++	echo b1 > "$O/f"; zpool sync $P; cat "$C/f" > /dev/null
++	sleep 1.2; same "before" b1 "$(cat "$C/f")"
++	V1=$($PY ver "$O/f" | grep seq=)
++	stop_server -9; gone "$O"; zpool export $P
++	zpool import -d "$T/img" --rewind-to-checkpoint $P; echo c1 > "$O/f"
++	same "(seq is the same)" "$V1" "$($PY ver "$O/f" | grep seq=)"
++	server; sleep 3
++	same "a rewind and as many writes" c1 "$(cat "$C/f")"
++}
++t_reimport() {
++	server; head -c 9000000 /dev/urandom > "$O/f"; zpool sync $P; client
++	# The first cmp sets the atime, and a version is good after an import
++	# only if the cache has seen that all of the file is on the disk.
++	cmp "$O/f" "$C/f"; zpool sync $P; sleep 1.2; cmp "$O/f" "$C/f"
++	stop_server -TERM; zpool export $P; zpool import -d "$T/img" $P
++	server; sleep 3; A=$(counter)
++	check "contents" cmp "$O/f" "$C/f"
++	B=$(counter); echo "  $A -> $B"
++	same "an orderly import keeps the cache" \
++	    "$(echo "$A" | tr ' ' '\n' | grep fetch)" \
++	    "$(echo "$B" | tr ' ' '\n' | grep fetch)"
++}
++
++# The cable is pulled while the cache holds a grant.
++t_cut() {
++	server; echo old > "$O/f"; client; sleep 1.2; cat "$C/f" > /dev/null
++	$PY watch "$C/f" "$T/watch.log" 25 & W=$!
++	sleep 1; cut_net $PORT
++	A=$(date +%s.%N); echo new > "$O/f"; B=$(date +%s.%N)
++	echo "  the writer waited $(echo "$B - $A" | bc) s (lease $L s)"
++	check "the writer waits, and not longer than needed" \
++	    [ "$(echo "$B - $A > 0.5 && $B - $A < $L + 3" | bc)" = 1 ]
++	sleep 5; same "cut off for long" "" "$(cat "$C/f" 2> "$T/err")"
++	check "EHOSTUNREACH" grep -q 'No route to host' "$T/err"
++	join_net $PORT; wait $W
++	check "no old contents after the write" \
++	    $PY judge "$T/watch.log" "$B" old
++	same "and it comes back" new "$(cat "$C/f")"
++	printf '%016d' 7 > "$O/s"; sleep 1.2
++	$PY splicecut "$C/s" $((L + 2)) & W=$!; sleep 1; cut_net $PORT
++	wait $W; same "pages of the kernel go as well" 0 $?; join_net $PORT
++}
++t_stale() {
++	server; echo old > "$O/f"; mkdir "$O/d"; : > "$O/d/x"; client -s
++	sleep 1.2; ls -l "$C" "$C/d" > /dev/null; cat "$C/f" > /dev/null
++	S0=$(getfattr --only-values -n user.zcache.state "$C/f")
++	cut_net $PORT; echo new > "$O/f"; echo "  state: $S0"
++	check "marked as current" [ "${S0#stale}" = "$S0" ]
++	same "-s: old contents" old "$(timeout 60 cat "$C/f")"
++	same "-s: listing" x "$(timeout 60 ls "$C/d")"
++	S1=$(getfattr --only-values -n user.zcache.state "$C/f")
++	echo "  state: $S1"
++	check "marked as stale" [ "${S1#stale}" != "$S1" ]
++	join_net $PORT; sleep 6; same "current again" new "$(cat "$C/f")"
++	S2=$(getfattr --only-values -n user.zcache.state "$C/f")
++	check "marked as current again" [ "${S2#stale}" = "$S2" ]
++}
++t_slowack() {
++	server; echo old > "$O/f"; export ZSO_SLOWACK=1; client
++	unset ZSO_SLOWACK; sleep 1.2; cat "$C/f" > /dev/null
++	$PY watch "$C/f" "$T/watch.log" 8 & W=$!
++	sleep 1; A=$(date +%s.%N); echo new > "$O/f"; B=$(date +%s.%N); wait $W
++	echo "  it waited $(echo "$B - $A" | bc) s"
++	check "the writer waits for the answer" \
++	    [ "$(echo "$B - $A > 2.5 && $B - $A < 2 * $L + 2" | bc)" = 1 ]
++	check "no old contents after the write" \
++	    $PY judge "$T/watch.log" "$B" old
++}
++# An orderly end does not make a writer wait.
++t_stop() {
++	server; echo old > "$O/f"; client; sleep 1.2; cat "$C/f" > /dev/null
++	stop_server -TERM; gone "$O"; A=$(date +%s.%N); echo new > "$O/f"
++	B=$(date +%s.%N); check "no wait after an orderly end" \
++	    [ "$(echo "$B - $A < 0.5" | bc)" = 1 ]
++	N=$(cat "$C/f" 2>&1); check "no old contents ($N)" [ "$N" != old ]
++	server; sleep 3; same "a new server" new "$(cat "$C/f")"
++}
++# The server is killed while a cache has a grant, once with the line cut too.
++killed() {
++	$PY watch "$C/f" "$T/watch.log" 14 & W=$!
++	sleep 1; [ -z "$1" ] || cut_net $PORT; kill -9 $SRV
++	A=$(date +%s.%N); echo new > "$O/f"; B=$(date +%s.%N)
++	echo "  the writer waited $(echo "$B - $A" | bc) s"
++	[ -z "$1" ] || join_net $PORT
++	server; wait $W
++	check "no old contents after the write" \
++	    $PY judge "$T/watch.log" "$B" old
++	same "a new server" new "$(cat "$C/f")"
++}
++t_killed() {
++	server; echo old > "$O/f"; client; sleep 1.2; killed ""
++	stop_all; echo old > "$O/f"; server; client; sleep 1.2; killed cut
++}
++t_store() {
++	server; for i in $(seq 40); do head -c 1000000 /dev/urandom > "$O/f$i"; done
++	zpool sync $P; client -m 10
++	for i in $(seq 40); do cmp "$O/f$i" "$C/f$i" || bad "f$i"; done
++	U=$(du -sm "$T/store" | cut -f1)
++	check "the limit of 10 MiB ($U)" [ "$U" -le 13 ]
++	stop_client
++	# Damage every file of the store, in a different way.
++	n=0; for f in $(find "$T/store" -type f); do n=$((n + 1)); case $((n % 5)) in
++	0) printf 'X' | dd of="$f" bs=1 seek=$((n * 37 % 4000)) conv=notrunc status=none ;;
++	1) truncate -s $((n * 1000 % 900000)) "$f" ;;
++	2) : > "$f" ;;
++	3) head -c 200000 /dev/urandom | dd of="$f" conv=notrunc status=none ;;
++	4) tail -c 1000 "$f" > "$f.t"; cat "$f.t" >> "$f" ; rm "$f.t" ;;
++	esac; done; echo "  damaged $n files"; check "(there were some)" [ $n -gt 3 ]
++	client -m 100; e=0
++	for i in $(seq 40); do cmp "$O/f$i" "$C/f$i" || e=1; done
++	same "damaged files of the store are not used" 0 $e
++	# And while it runs.
++	find "$T/store" -type f | while read -r f; do
++		head -c 4096 /dev/urandom | dd of="$f" bs=4096 seek=2 conv=notrunc status=none
++	done; e=0
++	for i in $(seq 40); do cmp "$O/f$i" "$C/f$i" || e=1; done
++	same "damaged while in use" 0 $e
++	kill -0 $CLI; same "still runs" 0 $?
++}
++t_grants() {
++	server -g 20; mkdir "$O/d"; for i in $(seq 200); do echo $i > "$O/d/$i"; done
++	client; e=0
++	for r in 1 2; do for i in $(seq 200); do
++		[ "$(cat "$C/d/$i")" = $i ] || e=1; done; done
++	same "more files than grants" 0 $e
++	for i in 1 100 200; do echo n$i > "$O/d/$i"; done
++	same "and changes" "n1 n100 n200" \
++	    "$(cat "$C/d/1" "$C/d/100" "$C/d/200" | xargs)"
++}
++# Two caches, and a write must tell both.
++t_two() {
++	server; echo 0 > "$O/f"; client; mkdir -p "$T/store2" "$T/c2"
++	chmod 700 "$T/store2"
++	"$BIN/zcachefs" -k "$KEY" -c "$T/store2" 127.0.0.1:$PORT "$T/c2" \
++	    > "$T/z2.out" 2>> "$T/z2.log" & Z2=$!
++	wait_for "$T/z2.out" ready; e=0
++	for i in $(seq 1 60); do echo $i > "$O/f"
++		[ "$(cat "$C/f" "$T/c2/f" | xargs)" = "$i $i" ] || e=1
++		sleep 0.1; done
++	same "two caches" 0 $e
++	umount -l "$T/c2"; wait $Z2
++}
++t_key() {
++	server; (umask 077; openssl rand -hex 32 > "$T/other"); export L
++	timeout 20 "$BIN/zcachefs" -k "$T/other" -c "$T/store" \
++	    127.0.0.1:$PORT "$C" > "$T/k.out" 2>&1
++	check "another key is refused" [ $? != 0 ]
++	check "and nothing is mounted" sh -c "! mountpoint -q '$C'"
++	chmod 644 "$T/other"
++	timeout 5 "$BIN/zcachefs" -k "$T/other" -c "$T/store" \
++	    127.0.0.1:$PORT "$C" > "$T/k.out" 2>&1
++	check "a key that others can read is refused" [ $? = 1 ]
++	(echo garbage; head -c 100000 /dev/urandom) | timeout 5 nc -q1 127.0.0.1 $PORT > /dev/null
++	echo x > "$O/f"; client; same "the server still runs" x "$(cat "$C/f")"
++}
++t_scrub() {
++	server; echo 1 > "$O/f"; client; sleep 1.2; cat "$C/f" > /dev/null
++	zfs snapshot $P@x; zfs send $P@x > "$T/stream"; zpool scrub -w $P
++	same "snapshot, send and scrub do not disturb" 1 "$(cat "$C/f")"
++	same "no errors" 1 "$(zpool status $P | grep -c 'No known data errors')"
++	zpool export $P 2> /dev/null; check "export is refused while served" [ $? != 0 ]
++}
++
++ALL="basic race race_nodeleg names rights rollback rollback_nodeleg
++    rollback_away receive crash rewind reimport cut stale slowack stop
++    killed store grants two key scrub"
++[ $# -gt 0 ] || set -- $ALL
++trap 'join_net $PORT 2>/dev/null; teardown' EXIT
++mkdir -p "$T.logs"
++for t in "$@"; do
++	echo "== $t"; BEFORE=$FAILS; setup; "t_$t"; teardown
++	[ $FAILS = $BEFORE ] || tail -n 20 "$T"/*.log
++	for l in zsod zcachefs z2; do
++		[ -s "$T/$l.log" ] && { echo "# $t"; cat "$T/$l.log"; } >> "$T.logs/$l.log"
++	done
++done
++T=$T.logs; touch "$T/x.log"
++finish
+diff --git a/tests/compare.sh b/tests/compare.sh
+new file mode 100755
+index 0000000..60dad47
+--- /dev/null
++++ b/tests/compare.sh
+@@ -0,0 +1,51 @@
++#!/bin/bash
++# What existing programs do in the same situations.  Nothing here can fail; it
++# prints what happens.
++HERE=$(cd "$(dirname "$0")" && pwd)
++. "$HERE/lib.sh"
++T=${T:?}/compare; P=zsow
++rm -rf "${T:?}"; mkdir -p "$T/n" "$T/u"
++truncate -s 256M "$T/1"; truncate -s 256M "$T/2"
++trap 'umount -lf "$T/n" "$T/u" 2>/dev/null
++    exportfs -u 127.0.0.1:$T/m1 2>/dev/null; sleep 1
++    zpool destroy -f ${P}1; zpool destroy -f ${P}2' EXIT
++zpool create -O mountpoint="$T/m1" ${P}1 "$T/1"
++zpool create -O mountpoint="$T/m2" ${P}2 "$T/2"
++
++echo "== NFSv4.2 and a rollback"
++if exportfs -o rw,no_root_squash,fsid=78 127.0.0.1:"$T/m1" &&
++    mount -t nfs4 -o vers=4.2 127.0.0.1:"$T/m1" "$T/n"; then
++	F=$T/m1/f N=$T/n/f
++	echo a0 > "$F"; zfs snapshot ${P}1@s
++	echo b1 > "$F"; echo "read: $(cat "$N")"; cat "$N" > /dev/null
++	zfs rollback ${P}1@s
++	echo "after a rollback to a0, NFS reads: $(cat "$N")"
++	echo c1 > "$F"; echo "after a write of c1, NFS reads: $(cat "$N")"
++	exec 5< "$N"; head -c 1 <&5 > /dev/null; zfs rollback ${P}1@s
++	echo "open during the rollback to a0: $(cat /proc/self/fd/5 2>&1)"
++	exec 5<&-; cat "$N" > /dev/null; cut_net 2049
++	timeout -s KILL 15 cat "$N" > "$T/x" 2>&1
++	echo "server cut off, a cached file, at most 15 s: status $?, $(cat "$T/x")"
++	join_net 2049; umount -lf "$T/n"
++else echo "no NFS here"; fi
++
++echo "== mergerfs and a branch that is gone"
++mkdir -p "$T/m1/b" "$T/m2/b"
++if mergerfs -o category.create=rand,cache.files=off,minfreespace=1M \
++    "$T/m1/b=RW:$T/m2/b=RW" "$T/u"; then
++	for i in $(seq 100); do echo old > "$T/u/f$i"; done
++	echo "files: $(ls "$T/u" | wc -l)"; zfs unmount ${P}2
++	ls "$T/u" > "$T/ls" 2> "$T/err"; E=$?
++	echo "one gone: ls gives $(wc -l < "$T/ls"), status $E, $(cat "$T/err")"
++	# Again, as after a boot at which one pool did not come.
++	umount -l "$T/u"; sleep 1
++	mergerfs -o category.create=ff,cache.files=off,minfreespace=1M \
++	    "$T/m1/b=RW:$T/m2/b=RW" "$T/u"; echo "mounted again: $?"
++	i=1; while [ -e "$T/u/f$i" ] && [ $i -lt 100 ]; do i=$((i + 1)); done
++	echo "f$i: $(cat "$T/u/f$i" 2>&1)"
++	echo new > "$T/u/f$i" && echo "made again: $(cat "$T/u/f$i")"
++	zfs mount ${P}2; sleep 1
++	echo "back: branches have $(cat "$T/m1/b/f$i" "$T/m2/b/f$i" | xargs)," \
++	    "mergerfs reads $(cat "$T/u/f$i")"
++else echo "no mergerfs"; fi
++exit 0
+diff --git a/tests/control.sh b/tests/control.sh
+new file mode 100755
+index 0000000..2e2517a
+--- /dev/null
++++ b/tests/control.sh
+@@ -0,0 +1,15 @@
++#!/bin/bash
++# The same rollback with a ZFS that does not have our changes: nobody tells
++# the holder of a lease or delegation.
++HERE=$(cd "$(dirname "$0")" && pwd)
++T=${T:-/var/tmp/zso}/control; mkdir -p "$T"; cd "$T" || exit 1
++P=zsoctl; trap 'zpool destroy -f $P' EXIT
++echo "module $(cat /sys/module/zfs/version), $(zfs version | xargs)"
++truncate -s 256M a; zpool create -O mountpoint="$T/m" $P "$T/a"
++for kind in lease deleg; do
++	rm -f ready; echo old > m/f; zfs snapshot $P@$kind; echo new > m/f
++	python3 "$HERE/t.py" lease m/f ready $kind > out & W=$!
++	while [ ! -e ready ]; do sleep 0.1; done
++	zfs rollback $P@$kind; echo "$kind: the file is '$(cat m/f)' again"
++	wait $W; echo "$kind: $(cat out)"
++done
+diff --git a/tests/fuzz.sh b/tests/fuzz.sh
+new file mode 100755
+index 0000000..eb09a68
+--- /dev/null
++++ b/tests/fuzz.sh
+@@ -0,0 +1,87 @@
++#!/bin/bash
++# Garbage from a peer that has the key, in both directions.
++HERE=$(cd "$(dirname "$0")" && pwd)
++. "$HERE/lib.sh"
++T=${T:?}/fuzz; KEY=$T/key; ID=0123456789abcdef0123456789abcdef
++N=${N:-40000} mounted=0 smounted=0
++rm -rf "${T:?}"; mkdir -p "$T/store" "$T/c"; chmod 700 "$T/store"; make_key
++truncate -s 512M "$T/a"
++trap 'kill $S $F 2>/dev/null; umount -l "$T/c" 2>/dev/null; sleep 1
++    zpool destroy -f zsof 2>/dev/null' EXIT
++zpool create -O mountpoint="$T/m" zsof "$T/a"
++zfs create zsof/o; zfs create zsof/s
++echo x > "$T/m/o/f"; echo 1 > "$T/m/outside"
++outside() { (find "$T/m/outside" /etc /root -newer "$T/stamp" -type f \
++    2>/dev/null; ls -a "$T/m") | md5sum; }
++
++touch "$T/stamp"; BEFORE=$(outside)
++"$BIN/zsod" -k "$KEY" -L 5 -l 127.0.0.1:7895 "$T/m/o" > "$T/o.out" \
++    2> "$T/o.log" & S=$!
++wait_for "$T/o.out" "zsod: ready"
++check "origin" "$BIN/zfuzz" client "$KEY" 127.0.0.1:7895 1 $N origin
++kill -0 $S; same "the origin still runs" 0 $?
++same "and its file is the same" x "$(cat "$T/m/o/f")"
++kill $S; wait $S
++
++"$BIN/zsod" -F $ID:0:1 "$T/m/s"
++"$BIN/zsod" -m -k "$KEY" -l 127.0.0.1:7896 "$T/m/s" > "$T/s.out" \
++    2> "$T/s.log" & S=$!
++wait_for "$T/s.out" "zsod: ready"
++for seed in 1 2 3; do
++	check "member, seed $seed" "$BIN/zfuzz" client "$KEY" \
++	    127.0.0.1:7896 $seed $N $ID
++done
++kill -0 $S; same "the member still runs" 0 $?
++printf 'cluster %s\nmember 127.0.0.1:7896\n' $ID > "$T/config"
++"$BIN/zscalefs" -C -k "$KEY" -c "$T/config" 2> "$T/fsck.log" | tail -1
++kill $S; wait $S
++same "nothing outside was touched" "$BEFORE" "$(outside)"
++
++use() { # mount point: anything, as long as it returns
++	for i in 1 2 3; do
++		timeout 20 ls -lR "$1"; timeout 20 cat "$1/a" "$1/b/c"
++		timeout 20 stat -f "$1"; timeout 20 getfattr -d "$1"
++		echo x | timeout 20 tee "$1/new"; timeout 20 mkdir "$1/d"
++		timeout 20 mv "$1/a" "$1/b"; timeout 20 rmdir "$1/zz"
++	done > /dev/null 2>&1
++}
++serve() { # seed
++	"$BIN/zfuzz" server "$KEY" 7897 "$1" > "$T/f.out" 2>> "$T/f.log" & F=$!
++	wait_for "$T/f.out" ready
++}
++for seed in $(seq 1 12); do
++	serve $seed
++	"$BIN/zcachefs" -k "$KEY" -c "$T/store" 127.0.0.1:7897 "$T/c" \
++	    >> "$T/zc.log" 2>&1 & S=$!
++	i=0
++	until grep -q " $T/c " /proc/mounts || ! kill -0 $S 2>/dev/null || [ $i -gt 100 ]
++	do sleep 0.1; i=$((i + 1)); done
++	if grep -q " $T/c " /proc/mounts; then
++		use "$T/c"; kill -0 $S 2>/dev/null; same "zcachefs, seed $seed" 0 $?
++		mounted=$((mounted + 1))
++	else
++		echo "  seed $seed: not mounted, $(tail -1 "$T/zc.log")"
++	fi
++	umount -l "$T/c" 2>/dev/null; kill $S 2>/dev/null; wait $S 2>/dev/null
++	kill $F; wait $F 2>/dev/null
++done
++printf 'cluster %s\nmember 127.0.0.1:7897\n' $ID > "$T/config"
++for seed in $(seq 1 30); do
++	serve $seed
++	timeout 20 "$BIN/zscalefs" -C -r -k "$KEY" -c "$T/config" \
++	    >> "$T/sc.log" 2>&1
++	E=$?; check "zscalefs -C, seed $seed ($E)" [ $E -le 1 -o $E = 124 ]
++	[ $((seed % 5)) = 0 ] && {
++	"$BIN/zscalefs" -k "$KEY" -c "$T/config" "$T/c" >> "$T/sc.log" 2>&1 & S=$!
++	i=0; until grep -q " $T/c " /proc/mounts || ! kill -0 $S 2>/dev/null ||
++	    [ $i -gt 100 ]; do sleep 0.1; i=$((i + 1)); done
++	if grep -q " $T/c " /proc/mounts; then
++		use "$T/c"; kill -0 $S 2>/dev/null; same "zscalefs, seed $seed" 0 $?
++		smounted=$((smounted + 1))
++	fi
++	umount -l "$T/c" 2>/dev/null; kill $S 2>/dev/null; wait $S 2>/dev/null; }
++	kill $F; wait $F 2>/dev/null
++done
++check "(enough of them were mounted: $mounted and $smounted)" \
++    [ $mounted -gt 6 -a $smounted -gt 2 ]
++finish
+diff --git a/tests/lib.sh b/tests/lib.sh
+new file mode 100755
+index 0000000..5745924
+--- /dev/null
++++ b/tests/lib.sh
+@@ -0,0 +1,53 @@
++# Common part of the tests.  Run as root.  BIN is the directory with the
++# programs, ZFS the directory with zfs and zpool.
++
++: "${BIN:=$PWD/obj-test}" "${T:=/var/tmp/zso}"
++export BIN T ASAN_OPTIONS=detect_leaks=0:abort_on_error=0
++KEY=$T/key
++FAILS=0 PASSES=0
++
++ok() { PASSES=$((PASSES + 1)); echo "  ok    $*"; }
++bad() { FAILS=$((FAILS + 1)); echo "  FAIL  $*"; }
++check() { # name, command...
++	_n=$1; shift
++	if "$@"; then ok "$_n"; else bad "$_n"; fi
++}
++same() { # name, wanted, got
++	if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: want '$2', got '$3'"; fi
++}
++finish() {
++	# A sanitizer, or an exit that nobody asked for.
++	if grep -l -E 'ERROR: AddressSanitizer|runtime error:' "$T"/*.log
++	then
++		bad "sanitizer report"
++		grep -h -A25 -E 'ERROR: AddressSanitizer|runtime error:' \
++		    "$T"/*.log | head -80
++	fi
++	echo "$0: $PASSES passed, $FAILS failed"
++	[ "$FAILS" = 0 ]
++}
++wait_for() { # file, text
++	_i=0
++	until grep -q "$2" "$1" 2>/dev/null; do
++		_i=$((_i + 1))
++		[ $_i -gt 150 ] && { echo "no '$2' in $1"; cat "$1"; return 1; }
++		sleep 0.1
++	done
++}
++wait_mount() {
++	_i=0
++	until mountpoint -q "$1"; do
++		_i=$((_i + 1))
++		[ $_i -gt 150 ] && { echo "$1 is not mounted"; return 1; }
++		sleep 0.1
++	done
++}
++make_key() { (umask 077; openssl rand -hex 32 > "$KEY"); }
++cut_net() { # port: both directions, as if the cable were pulled
++	iptables -w -I INPUT -p tcp --dport "$1" -j DROP
++	iptables -w -I INPUT -p tcp --sport "$1" -j DROP
++}
++join_net() {
++	iptables -w -D INPUT -p tcp --dport "$1" -j DROP
++	iptables -w -D INPUT -p tcp --sport "$1" -j DROP
++}
+diff --git a/tests/limit.sh b/tests/limit.sh
+new file mode 100755
+index 0000000..90b9581
+--- /dev/null
++++ b/tests/limit.sh
+@@ -0,0 +1,18 @@
++#!/bin/bash
++# limit.sh seconds command...: when it takes too long, show where it waits.
++N=$1; shift
++setsid "$@" & P=$!
++i=0
++while kill -0 $P 2>/dev/null; do
++	sleep 1; i=$((i + 1))
++	[ $i -lt "$N" ] && continue
++	echo "limit.sh: $1 did not finish in $N s"
++	for p in $(ps -o pid= -s $P); do
++		echo "== $p $(tr '\0' ' ' < /proc/$p/cmdline)"
++		for t in /proc/$p/task/*; do echo "-- $(cat $t/comm)"
++			head -12 $t/stack; done
++	done 2>/dev/null | head -400
++	echo "== blocked"; echo w > /proc/sysrq-trigger; sleep 1
++	kill -KILL -- -$P; wait $P; exit 124
++done
++wait $P
+diff --git a/tests/mutants.sh b/tests/mutants.sh
+new file mode 100755
+index 0000000..a606cd0
+--- /dev/null
++++ b/tests/mutants.sh
+@@ -0,0 +1,25 @@
++#!/bin/bash
++# Break one rule at a time.  The tests must notice, or they show nothing.
++HERE=$(cd "$(dirname "$0")" && pwd)
++missed=0
++try() { # rule, test, what must fail
++	out=$(ZSO_BREAK=$1 "$HERE/cache.sh" $2 2>&1)
++	if echo "$out" | grep -q "FAIL  $3"; then
++		echo "  ok    without '$1', $2 fails: $(echo "$out" |
++		    grep "FAIL  $3" | head -1)"
++	else
++		echo "  FAIL  without '$1', $2 does not notice"; echo "$out" | tail -30
++		missed=$((missed + 1))
++	fi
++}
++try noinval race "race, open"
++try noinval rollback "rollback: "
++try seq race_nodeleg "race without delegations, open"
++try epoch rollback_nodeleg "rollback and as many writes"
++try epoch rollback_away "rollback while the cache was away"
++try synced crash "a crash and as many writes"
++try epoch rewind "a rewind and as many writes"
++try expiry cut "no old contents after the write"
++try noguard killed "no old contents after the write"
++echo "$missed rules without a test"
++[ $missed = 0 ]
+diff --git a/tests/scale.sh b/tests/scale.sh
+new file mode 100755
+index 0000000..f546983
+--- /dev/null
++++ b/tests/scale.sh
+@@ -0,0 +1,315 @@
++#!/bin/bash
++# The cluster: scale.sh [test...]
++HERE=$(cd "$(dirname "$0")" && pwd)
++. "$HERE/lib.sh"
++T=${T:?}/scale; KEY=$T/key
++PY="python3 $HERE/t.py"
++ID=0123456789abcdef0123456789abcdef
++NNAME=3
++declare -a PID
++CLI1= CLI2=
++A=$T/c1 B=$T/c2 R=$T/ref
++
++pool() { # member
++	truncate -s 512M "$T/img$1/a"
++	zpool create -O mountpoint="$T/m$1" -O xattr=sa zsos$1 "$T/img$1/a"
++}
++start() { # member
++	"$BIN/zsod" -m -k "$KEY" -l 127.0.0.1:$((7880 + $1)) "$T/m$1" \
++	    > "$T/zsod$1.out" 2>> "$T/zsod$1.log" & PID[$1]=$!
++	wait_for "$T/zsod$1.out" "zsod: ready"
++}
++stop() { kill -9 ${PID[$1]}; wait ${PID[$1]} 2>/dev/null; PID[$1]=; }
++config() { # members, in the order of their index
++	echo "cluster $ID"
++	for _m in "$@"; do echo "member 127.0.0.1:$((7880 + _m))"; done
++}
++mnt() { # 1 or 2, options
++	_c=$1; shift
++	"$BIN/zscalefs" "$@" -k "$KEY" -c "$T/config" "$T/c$_c" \
++	    >> "$T/client$_c.log" 2>&1 &
++	eval "CLI$_c=$!"; wait_mount "$T/c$_c"
++}
++umnt() {
++	eval "_p=\$CLI$1"; [ -n "$_p" ] || return
++	umount -l "$T/c$1" 2>/dev/null; wait $_p 2>/dev/null
++	eval "CLI$1="
++}
++fsck() { "$BIN/zscalefs" -C "$@" -k "$KEY" -c "$T/config" 2>> "$T/fsck.log"; }
++setup() {
++	rm -rf "${T:?}"; mkdir -p "$A" "$B" "$R"; make_key
++	for m in 0 1 2 3; do mkdir "$T/img$m"; done
++	for m in 0 1 2; do
++		pool $m; "$BIN/zsod" -F $ID:$m:$NNAME "$T/m$m"; start $m
++	done
++	config 0 1 2 > "$T/config"
++}
++teardown() {
++	umnt 1; umnt 2
++	for m in 0 1 2 3; do [ -n "${PID[$m]}" ] && stop $m
++		zpool destroy -f zsos$m 2>/dev/null; done
++}
++files() { # count: the same files in the cluster and in the reference
++	for i in $(seq 0 $(($1 - 1))); do
++		head -c $((i * 97 + 1)) /dev/urandom | tee "$R/f$i" > "$A/f$i"
++	done
++}
++clean() { # a check that finds nothing
++	OUT=$(fsck); E=$?
++	same "fsck: $(echo "$OUT" | tail -1)" 0 $E
++	[ $E = 0 ] || echo "$OUT" | head -20
++}
++per_member() { for m in 0 1 2; do
++	find "$T/m$m/d" "$T/m$m/o" -type f -size +0 | wc -l; done | xargs; }
++
++# Each seed works in a directory of its own.
++t_model() {
++	mnt 1
++	for seed in 1 2 3; do mkdir "$A/s$seed" "$R/s$seed"
++		check "as a local file system, seed $seed" \
++		    $PY model "$R/s$seed" $seed 4000 "$A/s$seed"; done
++	clean
++}
++t_model_two() {
++	mnt 1; mnt 2
++	for seed in 11 12; do mkdir "$A/s$seed" "$R/s$seed"
++		check "the same by two clients in turn, seed $seed" $PY model \
++		    "$R/s$seed" $seed 4000 "$A/s$seed" "$B/s$seed"; done
++	clean
++}
++t_spread() {
++	mnt 1; files 300; N=$(per_member); echo "  files per member: $N"
++	set -- $N
++	check "every member has a share" [ $1 -gt 60 -a $2 -gt 60 -a $3 -gt 60 ]
++	check "contents" diff -r "$R" "$A"
++	S=$(df -k --output=size "$A" | tail -1)
++	W=0; for m in 0 1 2; do
++		W=$((W + $(df -k --output=size "$T/m$m" | tail -1))); done
++	check "the size is the sum ($S of $W)" \
++	    [ $((W - S)) -lt 1000 -a $((S - W)) -lt 1000 ]
++	head -c 20000000 /dev/urandom > "$T/big"; cp "$T/big" "$A/big"
++	check "a large file" cmp "$T/big" "$A/big"
++	flock -n "$A/f1" true 2>/dev/null; check "locks are refused" [ $? != 0 ]
++	ln "$A/f1" "$A/hl" 2>/dev/null; check "hard links are refused" [ $? != 0 ]
++	clean
++}
++t_down() {
++	mnt 1; files 300; mkdir "$A/sub" "$A/new"; stop 1
++	check "right data or EHOSTDOWN" $PY down "$A" 300 "$R"
++	ls "$A" > "$T/ls.out" 2> "$T/ls.err"; E=$?
++	N=$(grep -c '^f' "$T/ls.out")
++	check "ls gives the others ($N) and fails" \
++	    [ $E != 0 -a "$N" -gt 100 -a "$N" -lt 300 ]
++	e=0; made=0; for i in $(seq 40); do
++		if (echo new > "$A/new$i") 2>> "$T/new.err"; then
++			made=$((made + 1)); echo new > "$R/new$i"
++			[ "$(cat "$A/new$i")" = new ] || e=1
++		fi
++	done
++	same "the others say EHOSTDOWN" $((40 - made)) \
++	    "$(grep -c 'Host is down' "$T/new.err")"
++	check "new files go on on the others ($made of 40)" \
++	    [ $e = 0 -a $made -gt 10 -a $made -lt 40 ]
++	rmdir "$A/sub" 2>/dev/null; check "rmdir needs all" [ $? != 0 ]
++	$PY rewrite "$A" 300 "$R" while-down
++	start 1; sleep 2.5; rmdir "$A/sub" "$A/new"
++	check "after it came back" diff -r "$R" "$A"
++	clean
++}
++# The pool itself goes away below a server that stays.
++t_pool_gone() {
++	mnt 1; files 100; stop 2; zpool export -f zsos2
++	check "right data or EHOSTDOWN" $PY down "$A" 100 "$R"
++	zpool import -d "$T/img2" zsos2; start 2; sleep 2.5
++	check "after import" diff -r "$R" "$A"; clean
++}
++t_cut() {
++	mnt 1; files 60; cut_net 7881; A0=$(date +%s)
++	check "right data or EHOSTDOWN" $PY down "$A" 60 "$R"
++	N=$(($(date +%s) - A0)); echo "  60 reads took $N s"
++	check "no long wait" [ $N -lt 60 ]
++	join_net 7881; sleep 3
++	check "after it came back" diff -r "$R" "$A"; clean
++}
++# Members are killed and started while clients rename files.
++t_chaos() {
++	mnt 1; mnt 2; mkdir "$A/d0" "$A/d1" "$A/d2" "$A/d3"
++	for d in 0 1 2 3; do for i in $(seq 0 99); do
++		echo "$d/$i" > "$A/d$d/$i"; done; done
++	$PY shuffle "$A" 1 & W1=$!; $PY shuffle "$B" 2 & W2=$!
++	for m in 1 0 2 1 2 0; do sleep 1.5; stop $m; sleep 1; start $m; done
++	sleep 2; kill -9 $W1 $W2; wait $W1 $W2 2>/dev/null; sleep 3
++	OUT=$($PY contents "$A"); echo "  $OUT"
++	check "no file is lost" [ "${OUT#*different=400 }" != "$OUT" ]
++	umnt 1; umnt 2
++	ZSO_FSCK_YOUNG=1 fsck -r | tail -5; mnt 1
++	OUT=$($PY contents "$A"); echo "  after fsck: $OUT"
++	check "nor by fsck" [ "${OUT#*different=400 }" != "$OUT" ]
++	N=$(ZSO_FSCK_YOUNG=1 fsck | tail -1); echo "  $N"
++}
++t_crash_rename() {
++	export ZSO_CRASH_RENAME=1; mnt 1; unset ZSO_CRASH_RENAME
++	mkdir "$A/x"; for i in $(seq 0 9); do echo "$i" > "$A/x/$i"; done
++	for i in $(seq 0 9); do
++		mv "$A/x/$i" "$A/x/to$i" 2>/dev/null || break
++	done
++	check "(the client died in a rename)" [ $i -lt 9 ]
++	umnt 1; mnt 1
++	same "both names, the same file" "$i $i" \
++	    "$(cat "$A/x/$i" "$A/x/to$i" | xargs)"
++	OUT=$(ZSO_FSCK_YOUNG=1 fsck -r); echo "$OUT" | sed 's/^/  /'
++	check "fsck finds it" [ "$(echo "$OUT" | grep -c 'second name')" = 1 ]
++	same "and one name is left" "$i" \
++	    "$(cat "$A/x/$i" "$A/x/to$i" 2>/dev/null | xargs)"
++	clean
++	OUT=$($PY contents "$A"); check "no file is lost: $OUT" \
++	    [ "${OUT#*different=10 }" != "$OUT" ]
++}
++t_races() {
++	mnt 1; mnt 2; check "O_EXCL has one winner" $PY excl "$A" "$B" 200
++	check "splice sees the writes of another" \
++	    sh -c "printf %016d 0 > '$A/s'; $PY splice '$A/s' '$B/s' 0.05"
++	$PY append "$A/log" one 500 & W1=$!
++	$PY append "$B/log" two 500 & W2=$!
++	wait $W1 $W2
++	same "two clients append" "1000 1000" \
++	    "$(wc -l < "$A/log") $(grep -cE '^(one|two) [0-9]{6}$' "$A/log")"
++	# A directory is removed while another client makes files in it.
++	lost=0; for i in $(seq 60); do
++		mkdir "$A/r$i"; (echo x > "$B/r$i/f") 2>/dev/null & W=$!
++		rmdir "$A/r$i" 2>/dev/null; wait $W; M=$?
++		if [ $M = 0 ] && [ "$(cat "$A/r$i/f" 2>/dev/null)" != x ]; then
++			lost=$((lost + 1)); fi
++	done; same "rmdir against create" 0 $lost
++	# Two renames that would make a loop.
++	loop=0; for i in $(seq 40); do
++		mkdir -p "$A/p$i/a" "$A/q$i/b"
++		mv -T "$A/p$i" "$A/q$i/b/p" 2>/dev/null & W=$!
++		mv -T "$B/q$i" "$B/p$i/a/q" 2>/dev/null; wait $W
++		[ -d "$A/p$i" -o -d "$A/q$i" ] || loop=$((loop + 1))
++	done; same "directories do not go into each other" 0 $loop
++	clean
++}
++t_add() {
++	mnt 1; files 60; umnt 1
++	pool 3; "$BIN/zsod" -F $ID:3:$NNAME "$T/m3"; start 3
++	config 0 1 2 3 > "$T/config"
++	# The others are half full, so that the new one is preferred.
++	for m in 0 1 2; do
++		head -c 200M /dev/urandom > "$T/m$m/fill"; zpool sync zsos$m
++	done
++	mnt 1; for i in $(seq 60 159); do
++		echo "late $i" | tee "$R/f$i" > "$A/f$i"; done
++	N=$(find "$T/m3/o" -type f | wc -l)
++	check "the new member gets files ($N of 100)" [ $N -gt 80 ]
++	check "contents" diff -r "$R" "$A"; clean
++	for i in $(seq 60 99); do
++		mv "$A/f$i" "$A/g$i"; mv "$R/f$i" "$R/g$i"; done
++	for i in $(seq 100 119); do rm "$A/f$i"; rm "$R/f$i"; done
++	check "renamed and removed" diff -r "$R" "$A"
++	same "objects" 80 "$(find "$T/m3/o" -type f | wc -l)"; clean
++	stop 3
++	echo later > "$A/later"; same "new files go on" later "$(cat "$A/later")"
++	same "EHOSTDOWN for its files" 1 \
++	    "$(cat "$A/g60" 2>&1 | grep -c 'Host is down')"
++	start 3; sleep 2.5; same "and back" "late 60" "$(cat "$A/g60")"
++}
++again() { # writes a script that starts member m again, with a step before
++	cat <<E
++kill -9 ${PID[$m]}; sleep 0.5; $1
++"$BIN/zsod" -m -k "$KEY" -l 127.0.0.1:$((7880 + m)) "$T/m$m" \
++    > "$T/again.out" 2>> "$T/zsod$m.log" &
++echo \$! > "$T/again.pid"; sleep 3
++E
++}
++t_fsync() {
++	mnt 1; echo x > "$A/f"
++	m=0; for i in 0 1 2; do
++		[ -n "$(find "$T/m$i/d" -name f)" ] && m=$i; done
++	same "nothing happened" "fsync: ok" "$($PY fsync "$A/f" "true")"
++	again "zpool export -f zsos$m && zpool import -d '$T/img$m' zsos$m" \
++	    > "$T/reboot.sh"
++	same "the member was started again" "fsync: EIO" \
++	    "$($PY fsync "$A/f" "sh $T/reboot.sh")"
++	PID[$m]=$(cat "$T/again.pid"); again true > "$T/restart.sh"
++	same "only the server was, and the data is safe" "fsync: ok" \
++	    "$($PY fsync "$A/f" "sh $T/restart.sh")"
++	PID[$m]=$(cat "$T/again.pid")
++}
++# What ZFS does with a member goes on as before.
++t_zfs() {
++	mnt 1; files 100; zfs snapshot zsos1@a
++	echo changed > "$A/f1"; echo changed > "$R/f1"
++	stop 1; zfs snapshot zsos1@b
++	truncate -s 512M "$T/img3/a"; zpool create zsos3 "$T/img3/a"
++	zfs send -R zsos1@b | zfs receive -F -o mountpoint="$T/m3" zsos3/m
++	zpool destroy zsos1; mkdir -p "$T/m1"
++	zfs set mountpoint="$T/m1" zsos3/m; start 1; sleep 2.5
++	check "a member moved to another pool with send and receive" \
++	    diff -r "$R" "$A"
++	zpool scrub -w zsos0
++	same "scrub" 1 "$(zpool status zsos0 | grep -c 'No known data')"
++	clean; stop 1
++}
++t_wrong() {
++	"$BIN/zsod" -F $ID:0:3 "$T/m0" 2>/dev/null
++	check "a directory in use is not formatted" [ $? != 0 ]
++	mkdir "$T/e"
++	timeout 3 "$BIN/zsod" -m -k "$KEY" -l 127.0.0.1:7890 "$T/e" 2>/dev/null
++	check "a directory without a format is not served" [ $? = 1 ]
++	timeout 3 "$BIN/zsod" -m -k "$KEY" -l 127.0.0.1:7890 "$T/m0" 2>/dev/null
++	check "nor one that another server has" [ $? = 1 ]
++	for spec in "x" "$ID:0" "$ID:9999:3" "$ID:0:0" "../../../../../../:0:3"; do
++		"$BIN/zsod" -F "$spec" "$T/e" 2>/dev/null
++		same "format '$spec' is refused" 1 $?
++	done
++	config 1 0 2 > "$T/c.swap"; config 0 1 > "$T/c.few"
++	sed "s/$ID/ffffffffffffffffffffffffffffffff/" "$T/config" > "$T/c.other"
++	printf 'cluster %s\nmember\nfoo bar\n' $ID > "$T/c.junk"
++	head -c 3000 /dev/urandom > "$T/c.rand"
++	for c in swap other few junk rand; do
++		timeout 20 "$BIN/zscalefs" -k "$KEY" -c "$T/c.$c" "$A" \
++		    2> "$T/wrong.err"; E=$?
++		same "configuration '$c' is refused" 1 $E
++	done
++}
++# Bad contents of a member.
++t_damage() {
++	export ZSO_FSCK_YOUNG=1; mnt 1; mkdir "$A/dir"; files 40
++	top=d/00000000000000000000000000000000; n=0
++	for m in 0 1 2; do for f in $(cd "$T/m$m/$top" && ls -d f* | head -4); do
++		n=$((n + 1)); case $((n % 6)) in
++		0) V=junk ;; 1) V="99 $ID" ;; 2) V="1 ../../../../etc/passwd" ;;
++		3) V="4294967296 $ID" ;; 4) V="1 $ID" ;;
++		5) V=$(head -c 200 /dev/zero | tr '\0' 9) ;; esac
++		: > "$T/m$m/$top/$f"
++		setfattr -n trusted.zso.ptr -v "$V" "$T/m$m/$top/$f"
++		: > "$R/$f.skip"
++		cat "$A/$f" > "$T/x" 2>&1; E=$?
++		check "pointer '$(echo "$V" | head -c 40)' is refused" [ $E != 0 ]
++	done; done
++	for m in 0 1 2; do [ -e "$T/m$m/$top/dir" ] &&
++	    setfattr -n trusted.zso.dir -v "../../../../root" "$T/m$m/$top/dir"
++	done
++	ls "$A/dir" > "$T/x" 2>&1; check "a bad directory is refused" [ $? != 0 ]
++	e=0; for i in $(seq 0 39); do [ -e "$R/f$i.skip" ] ||
++	    cmp "$R/f$i" "$A/f$i" || e=1; done
++	same "the others are as before" 0 $e
++	fsck | tail -1; unset ZSO_FSCK_YOUNG
++	for m in 0 1 2; do kill -0 ${PID[$m]}; same "member $m runs" 0 $?; done
++}
++
++ALL="model model_two spread down pool_gone cut chaos crash_rename races add
++    fsync zfs wrong damage"
++[ $# -gt 0 ] || set -- $ALL
++trap 'join_net 7881 2>/dev/null; teardown' EXIT
++mkdir -p "$T.logs"
++for t in "$@"; do
++	echo "== $t"; BEFORE=$FAILS; setup; "t_$t"; teardown
++	[ $FAILS = $BEFORE ] || tail -n 20 "$T"/*.log
++	for l in "$T"/*.log; do
++		[ -s "$l" ] && { echo "# $t"; cat "$l"; } >> "$T.logs/${l##*/}"
++	done
++done
++T=$T.logs; touch "$T/x.log"
++finish
+diff --git a/tests/speed.sh b/tests/speed.sh
+new file mode 100755
+index 0000000..594abac
+--- /dev/null
++++ b/tests/speed.sh
+@@ -0,0 +1,45 @@
++#!/bin/bash
++# What the cache gives over a slow line, next to NFS and to asking each time.
++HERE=$(cd "$(dirname "$0")" && pwd)
++. "$HERE/lib.sh"
++T=${T:?}/speed; KEY=$T/key; P=zsov
++rm -rf "${T:?}"; mkdir -p "$T/c" "$T/n"; make_key
++truncate -s 1G "$T/a"
++trap 'tc qdisc del dev lo root 2>/dev/null; umount -lf "$T/n" 2>/dev/null
++    exportfs -u 127.0.0.1:$T/m 2>/dev/null; kill $S $C 2>/dev/null
++    umount -l "$T/c" 2>/dev/null; sleep 1
++    zpool destroy -f $P 2>/dev/null' EXIT
++zpool create -O mountpoint="$T/m" $P "$T/a"
++mkdir "$T/m/small"; for i in $(seq 300); do echo $i > "$T/m/small/$i"; done
++head -c 100000000 /dev/urandom > "$T/m/big"; zpool sync $P
++NFS=0
++if exportfs -o rw,no_root_squash,fsid=77 127.0.0.1:"$T/m" &&
++    mount -t nfs4 -o vers=4.2 127.0.0.1:"$T/m" "$T/n"; then NFS=1; else
++	echo "no NFS here"; fi
++tc qdisc add dev lo root netem delay 10ms
++t() {
++	local a; a=$(date +%s.%N); "$@" > /dev/null || echo "failed: $*"
++	echo "$(date +%s.%N) - $a" | bc | xargs printf '%.2f s'
++}
++big() { dd if="$1/big" bs=1M status=none; }
++small() { cat "$1"/small/*; }
++measure() {
++	echo "$1: 300 small files $(t small "$2"), again $(t small "$2");" \
++	    "100 MB $(t big "$2"), again $(t big "$2")," \
++	    "with cat $(t cat "$2/big")"
++}
++ping -c 3 -q 127.0.0.1 | tail -1
++for g in 10000 0; do
++	mkdir "$T/store$g"; chmod 700 "$T/store$g"
++	"$BIN/zsod" -g $g -k "$KEY" -l 127.0.0.1:7898 "$T/m" > "$T/o.out" \
++	    2> "$T/o.log" & S=$!
++	wait_for "$T/o.out" "zsod: ready"
++	"$BIN/zcachefs" -k "$KEY" -c "$T/store$g" 127.0.0.1:7898 "$T/c" \
++	    > "$T/c.out" 2> "$T/c.log" & C=$!
++	wait_for "$T/c.out" "zcachefs: ready"
++	measure "zcachefs, at most $g delegations" "$T/c"
++	echo "  $(getfattr --only-values -n user.zcache.state "$T/c")"
++	umount -l "$T/c"; wait $C; kill $S; wait $S 2>/dev/null
++done
++[ $NFS = 1 ] && measure "NFSv4.2" "$T/n"
++exit 0
+diff --git a/tests/suite.sh b/tests/suite.sh
+new file mode 100755
+index 0000000..50300d1
+--- /dev/null
++++ b/tests/suite.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# The parts that CI runs next to each other.  BIN has the test build.
++HERE=$(cd "$(dirname "$0")" && pwd)
++L=$HERE/limit.sh
++case $1 in
++zfs)	exec $L 300 "$HERE/zfs.sh" ;;
++old)	# older programs, and what is left without F_SETDELEG
++	$L 300 "$HERE/zfs.sh"; E=$?
++	$L 1200 "$HERE/cache.sh" || E=1
++	ZSO_BREAK=nodeleg $L 600 "$HERE/cache.sh" basic race names rights rollback receive \
++	    crash rewind reimport store key && exit $E ;;
++cache)	exec $L 1200 "$HERE/cache.sh" ;;
++mutants)
++	exec $L 1500 "$HERE/mutants.sh" ;;
++scale)	exec $L 1800 "$HERE/scale.sh" ;;
++fuzz)	exec $L 1500 "$HERE/fuzz.sh" ;;
++speed)	export BIN=${BIN%-test}
++	$L 600 "$HERE/speed.sh"; $L 200 "$HERE/compare.sh" ;;
++esac
+diff --git a/tests/t.py b/tests/t.py
+new file mode 100755
+index 0000000..73d2c07
+--- /dev/null
++++ b/tests/t.py
+@@ -0,0 +1,438 @@
++#!/usr/bin/python3
++"""Helpers for the tests that a shell is too slow or too coarse for."""
++import errno
++import fcntl
++import mmap
++import multiprocessing
++import os
++import random
++import signal
++import struct
++import sys
++import time
++
++GETCHANGE = 0x80408305		# _IOR(0x83, 5, 64 bytes)
++SETDELEG = 1024 + 16
++
++
++def getchange(path):
++    fd = os.open(path, os.O_RDONLY)
++    try:
++        return struct.unpack("8Q", fcntl.ioctl(fd, GETCHANGE, bytes(64)))
++    finally:
++        os.close(fd)
++
++
++def cmd_ver(path):
++    names = "pool_epoch ds_guid ds_epoch mount_id object gen seq flags"
++    for name, value in zip(names.split(), getchange(path)):
++        print("%s=%#x" % (name, value))
++
++
++def cmd_ctime(path, count="2000"):
++    """How often do two writes leave the same ctime?  And the same seq?"""
++    same_time = same_seq = 0
++    last = None
++    for i in range(int(count)):
++        with open(path, "wb") as f:
++            f.write(b"%08d" % i)
++        now = (os.stat(path).st_ctime_ns, getchange(path)[6])
++        if last is not None:
++            same_time += now[0] == last[0]
++            same_seq += now[1] == last[1]
++        last = now
++    print("writes=%s same_ctime=%d same_seq=%d" % (count, same_time, same_seq))
++    return same_seq != 0
++
++
++def write_open(path, n, state):
++    with open(path, "r+b", buffering=0) as f:
++        f.write(b"%016d" % n)
++
++
++def write_keep(path, n, state):
++    if "f" not in state:
++        state["f"] = open(path, "r+b", buffering=0)
++    os.pwrite(state["f"].fileno(), b"%016d" % n, 0)
++
++
++def write_mmap(path, n, state):
++    with open(path, "r+b") as f:
++        m = mmap.mmap(f.fileno(), 16)
++        m[0:16] = b"%016d" % n
++        m.close()
++
++
++def write_rename(path, n, state):
++    with open(path + ".new", "wb") as f:
++        f.write(b"%016d" % n)
++    os.rename(path + ".new", path)
++
++
++WRITERS = {"open": write_open, "keep": write_keep, "mmap": write_mmap,
++           "rename": write_rename}
++
++
++def race_writer(path, how, shared, stop):
++    state = {}
++    n = 1
++    while not stop.is_set():
++        WRITERS[how](path, n, state)
++        shared.value = n
++        n += 1
++        if how != "keep" or random.random() < 0.01:
++            time.sleep(random.random() * 0.02)
++
++
++def cmd_race(origin, cache, how, seconds="10"):
++    """A read that starts after a write returned must not see less."""
++    with open(origin, "wb") as f:
++        f.write(b"%016d" % 0)
++    shared = multiprocessing.Value("Q", 0)
++    stop = multiprocessing.Event()
++    w = multiprocessing.Process(target=race_writer,
++                                args=(origin, how, shared, stop))
++    w.start()
++    reads = old = gone = 0
++    top = -1
++    end = time.time() + float(seconds)
++    while time.time() < end:
++        before = shared.value
++        try:
++            with open(cache, "rb", buffering=0) as f:
++                got = int(f.read(16))
++        except OSError as e:
++            # Replaced between the lookup and the open.
++            if e.errno in (errno.ESTALE, errno.ENOENT) and how == "rename":
++                gone += 1
++                continue
++            raise
++        reads += 1
++        if got < before or got < top:
++            old += 1
++            if old <= 3:
++                print("read %d, but %d was written (last %d)" %
++                      (got, before, top))
++        top = max(top, got)
++    stop.set()
++    w.join()
++    print("%s: writes=%d reads=%d old=%d retried=%d" %
++          (how, shared.value, reads, old, gone))
++    return old != 0 or reads < 100 or shared.value < 50
++
++
++def cmd_mmaphole(origin, cache):
++    """A page that is still dirty takes a second store without a page fault."""
++    size = 65536
++    with open(origin, "wb") as f:
++        f.write(b"0" * size)
++    bad = 0
++    for i in range(1, 30):
++        for letter in (b"A", b"B"):
++            with open(origin, "r+b") as f:
++                m = mmap.mmap(f.fileno(), size)
++                m[0:8] = letter + b"%07d" % i
++                m.close()
++            with open(cache, "rb") as f:
++                got = f.read(8)
++            bad += got != letter + b"%07d" % i
++    print("mmaphole: bad=%d" % bad)
++    return bad != 0
++
++
++def splice_read(fd):
++    r, w = os.pipe()
++    try:
++        os.splice(fd, w, 16, offset_src=0)
++        return int(os.read(r, 16))
++    finally:
++        os.close(r)
++        os.close(w)
++
++
++def cmd_splice(origin, cache, wait="0"):
++    """splice() on a descriptor that stays open uses pages of the kernel.
++
++    After more than a second there is a grant, and then what a write replaced
++    is gone when it returns.  Without one the pages live for some ms."""
++    write_open(origin, 0, {})
++    fd = os.open(cache, os.O_RDONLY)
++    wait = float(wait)
++    old = 0
++    for i in range(1, 11 if wait > 1 else 101):
++        time.sleep(wait if wait > 1 else 0)
++        splice_read(fd)
++        write_open(origin, i, {})
++        time.sleep(0 if wait > 1 else wait)
++        old += splice_read(fd) != i
++        old += splice_read(fd) != i
++    print("splice: old=%d" % old)
++    return old != 0
++
++
++def cmd_splicecut(cache, seconds):
++    """The same when the origin goes away: an error, not what it was."""
++    fd = os.open(cache, os.O_RDONLY)
++    print("before: %d" % splice_read(fd))
++    time.sleep(float(seconds))
++    got = outcome(splice_read, fd)
++    print("after: %s" % (got,))
++    return got[0] != "error"
++
++
++def cmd_watch(cache, log, seconds):
++    """Read again and again.  Log the time, and the value or the error."""
++    end = time.time() + float(seconds)
++    with open(log, "w", buffering=1) as out:
++        while time.time() < end:
++            start = time.time()
++            try:
++                with open(cache, "rb", buffering=0) as f:
++                    got = f.read(64).decode().strip()
++            except OSError as e:
++                got = "E:" + errno.errorcode[e.errno]
++            out.write("%.3f %.3f %s\n" % (start, time.time(), got))
++            time.sleep(0.05)
++
++
++def cmd_judge(log, done, old):
++    """No read that started after `done` may have returned `old`."""
++    late = served = 0
++    kinds = {}
++    slowest = 0
++    for line in open(log):
++        start, stop, got = line.split(None, 2)
++        got = got.strip()
++        kinds[got] = kinds.get(got, 0) + 1
++        slowest = max(slowest, float(stop) - float(start))
++        if got == old:
++            served += 1
++            late += float(start) > float(done)
++    print("judge: %s, slowest %.1f s, old after the write: %d" %
++          (kinds, slowest, late))
++    return late != 0 or served == 0
++
++
++def cmd_lease(path, ready, kind="lease"):
++    """Hold a lease or delegation and tell when the kernel wants it back."""
++    fd = os.open(path, os.O_RDONLY)
++    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGIO])
++    if kind == "deleg":
++        fcntl.fcntl(fd, SETDELEG, struct.pack("IHH", 0, fcntl.F_RDLCK, 0))
++    else:
++        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
++    open(ready, "w").close()
++    got = signal.sigtimedwait([signal.SIGIO], 15)
++    print("broken" if got else "not broken")
++    if kind == "deleg":
++        fcntl.fcntl(fd, SETDELEG, struct.pack("IHH", 0, fcntl.F_UNLCK, 0))
++    else:
++        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
++
++
++def cmd_fsync(path, script):
++    """write, run the script, fsync: it must tell that data may be lost."""
++    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
++    os.write(fd, b"first\n")
++    os.fsync(fd)
++    os.write(fd, b"second\n")
++    if os.system(script) != 0:
++        raise SystemExit("script failed")
++    try:
++        os.fsync(fd)
++        print("fsync: ok")
++    except OSError as e:
++        print("fsync: " + errno.errorcode[e.errno])
++
++
++def cmd_append(path, tag, count):
++    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
++    for i in range(int(count)):
++        os.write(fd, b"%s %06d\n" % (tag.encode(), i))
++    os.close(fd)
++
++
++def excl_one(args):
++    path, who = args
++    try:
++        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
++        return who
++    except FileExistsError:
++        return None
++
++
++def cmd_excl(a, b, count):
++    """Two clients make the same names.  Each name has one winner."""
++    wrong = 0
++    with multiprocessing.Pool(2) as pool:
++        for i in range(int(count)):
++            r = pool.map(excl_one, [("%s/x%d" % (a, i), "a"),
++                                    ("%s/x%d" % (b, i), "b")], 1)
++            wrong += sum(x is not None for x in r) != 1
++    print("excl: wrong=%s" % wrong)
++    return wrong != 0
++
++
++def outcome(func, *args, **kw):
++    try:
++        return ("ok", func(*args, **kw))
++    except OSError as e:
++        return ("error", errno.errorcode.get(e.errno, e.errno))
++
++
++def slurp(path):
++    with open(path, "rb") as f:
++        return f.read()
++
++
++def put(path, off, data):
++    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
++    try:
++        os.pwrite(fd, data, off)
++    finally:
++        os.close(fd)
++
++
++def renameat2(a, b, flags):
++    import ctypes
++    libc = ctypes.CDLL(None, use_errno=True)
++    if libc.renameat2(-100, a.encode(), -100, b.encode(), flags) != 0:
++        e = ctypes.get_errno()
++        raise OSError(e, os.strerror(e))
++
++
++def look(path):
++    st = os.lstat(path)
++    kind = st.st_mode
++    size = 0 if os.path.isdir(path) and not os.path.islink(path) \
++        else st.st_size
++    return (oct(kind), size, st.st_uid, st.st_gid)
++
++
++def model_step(rng, roots, ref, sizes):
++    """One random operation, on the reference and on one of the mounts."""
++    top = rng.choice(roots)
++    def name():
++        depth = rng.choice((1, 1, 2, 2, 3))
++        return "/".join(rng.choice("abcdefgh") for _ in range(depth))
++    p, q = name(), name()
++    data = os.urandom(rng.choice(sizes))
++    off = rng.choice((0, 0, 1, 4096, 131072, 1048570))
++    mode = rng.choice((0o600, 0o644, 0o755))
++    op, func = rng.choice((
++        ("put", lambda r: put(r + p, off, data)),
++        ("put", lambda r: put(r + p, off, data)),
++        ("read", lambda r: slurp(r + p)),
++        ("read", lambda r: slurp(r + p)),
++        ("mkdir", lambda r: os.mkdir(r + p, mode)),
++        ("mkdir", lambda r: os.mkdir(r + p, mode)),
++        ("rmdir", lambda r: os.rmdir(r + p)),
++        ("unlink", lambda r: os.unlink(r + p)),
++        ("rename", lambda r: os.rename(r + p, r + q)),
++        ("rename", lambda r: os.rename(r + p, r + q)),
++        ("rename", lambda r: os.rename(r + p, r + q)),
++        ("renamex", lambda r: renameat2(r + p, r + q, 1)),
++        ("symlink", lambda r: os.symlink(q, r + p)),
++        ("readlink", lambda r: os.readlink(r + p)),
++        ("chmod", lambda r: os.chmod(r + p, mode)),
++        ("truncate", lambda r: os.truncate(r + p, off)),
++        ("list", lambda r: sorted(os.listdir(r + p))),
++        ("stat", lambda r: look(r + p)),
++    ))
++    want = outcome(func, ref + "/")
++    got = outcome(func, top + "/")
++    return op, p, q, want, got
++
++
++def tree(top):
++    out = {}
++    for d, dirs, files in os.walk(top):
++        for n in dirs + files:
++            p = os.path.join(d, n)
++            out[os.path.relpath(p, top)] = (
++                look(p), os.readlink(p) if os.path.islink(p)
++                else slurp(p) if os.path.isfile(p) else None)
++    return out
++
++
++def cmd_model(ref, seed, count, *roots):
++    """Do the same on a local file system, and compare each answer."""
++    rng = random.Random(int(seed))
++    wrong = 0
++    ops = {}
++    for i in range(int(count)):
++        op, p, q, want, got = model_step(rng, roots, ref, (0, 5, 5000, 70000))
++        ops[op, want[0]] = ops.get((op, want[0]), 0) + 1
++        if want != got:
++            wrong += 1
++            if wrong <= 10:
++                print("%d %s %s %s: want %.80r, got %.80r" %
++                      (i, op, p, q, want, got))
++    a, b = tree(ref), tree(roots[0])
++    if a != b:
++        wrong += 1
++        print("trees differ:", sorted(k for k in set(a) | set(b)
++                                      if a.get(k) != b.get(k))[:10])
++    done = sum(v for k, v in ops.items() if k[1] == "ok")
++    print("model: ops=%s ok=%d wrong=%d files=%d" % (count, done, wrong,
++                                                   len(a)))
++    return wrong != 0 or done < int(count) // 10
++
++
++def cmd_down(top, count, reference):
++    """With a member down: right data or EHOSTDOWN, and nothing else."""
++    kinds = {}
++    for i in range(int(count)):
++        p = "%s/f%d" % (top, i)
++        r = outcome(slurp, p)
++        if r[0] == "ok":
++            r = ("ok", r[1] == slurp("%s/f%d" % (reference, i)))
++        kinds[r] = kinds.get(r, 0) + 1
++    print("down: %s" % kinds)
++    return not (set(kinds) == {("ok", True), ("error", "EHOSTDOWN")})
++
++
++def cmd_rewrite(top, count, reference, tag):
++    """Replace what can be replaced, and keep the reference in step."""
++    done = 0
++    for i in range(int(count)):
++        data = b"%s %d\n" % (tag.encode(), i)
++        r = outcome(put_new, "%s/f%d" % (top, i), data)
++        if r[0] == "ok":
++            put_new("%s/f%d" % (reference, i), data)
++            done += 1
++        elif r[1] != "EHOSTDOWN":
++            print("f%d: %s" % (i, r[1]))
++            return 1
++    print("rewrite: %d of %s" % (done, count))
++
++
++def put_new(path, data):
++    with open(path, "wb") as f:
++        f.write(data)
++
++
++def cmd_shuffle(top, seed):
++    """Rename files at random until killed."""
++    rng = random.Random(int(seed))
++    while True:
++        a = "%s/d%d/%d" % (top, rng.randrange(4), rng.randrange(400))
++        b = "%s/d%d/%d" % (top, rng.randrange(4), 1000 + rng.randrange(10**6))
++        outcome(os.rename, a, b)
++        c = b.rsplit("/", 1)[0] + "/%d" % rng.randrange(400)
++        if not os.path.lexists(c):
++            outcome(renameat2, b, c, 1)
++
++
++def cmd_contents(top):
++    """All different contents below top."""
++    seen = {}
++    for d, _, files in os.walk(top):
++        for n in files:
++            data = slurp(os.path.join(d, n))
++            seen[data] = seen.get(data, 0) + 1
++    print("contents: different=%d files=%d" % (len(seen), sum(seen.values())))
++
++
++if __name__ == "__main__":
++    sys.exit(globals()["cmd_" + sys.argv[1]](*sys.argv[2:]) or 0)
+diff --git a/tests/zfs.sh b/tests/zfs.sh
+new file mode 100755
+index 0000000..9b70fe8
+--- /dev/null
++++ b/tests/zfs.sh
+@@ -0,0 +1,141 @@
++#!/bin/bash
++# The part in ZFS: the version of a file, the epochs, leases at a rollback.
++HERE=$(cd "$(dirname "$0")" && pwd)
++. "$HERE/lib.sh"
++PY="python3 $HERE/t.py"
++T=$T/zfs; rm -rf "${T:?}"; mkdir -p "$T"; cd "$T" || exit 1
++P=zsoz
++trap 'zpool destroy -f $P 2>/dev/null; zpool destroy -f ${P}2 2>/dev/null' EXIT
++trap 'echo "line $LINENO: a command failed" >&2' ERR
++
++v() { $PY ver "$1" | sed -n "s/^$2=//p"; }
++enable() { python3 - "$1" <<'E'
++import fcntl, os, sys, errno
++try:
++    fcntl.ioctl(os.open(sys.argv[1], os.O_RDONLY), 0x8306)
++    print("ok")
++except OSError as e:
++    print(errno.errorcode[e.errno])
++E
++}
++
++truncate -s 256M a b
++zpool create -O mountpoint="$T/m" $P "$T/a"
++zfs create $P/d; F=$T/m/d/f; echo one > "$F"
++
++echo "off by default"
++same "no epoch of the dataset" 0x0 "$(v "$F" ds_epoch)"
++same "no epoch of the pool" 0x0 "$(v "$F" pool_epoch)"
++zfs snapshot $P/d@s0; zfs send $P/d@s0 | md5sum > s0.sum
++same "nothing in the MOS" 0 "$(zdb -dddd $P | grep -c change_epoch)"
++
++echo "enable"
++chmod 755 "$T" "$T/m" "$T/m/d"
++same "only root enables" EACCES "$(setpriv --reuid=65534 --regid=65534 \
++    --clear-groups python3 -c 'import fcntl,os,sys,errno
++try: fcntl.ioctl(os.open(sys.argv[1], os.O_RDONLY), 0x8306); print("ok")
++except OSError as e: print(errno.errorcode[e.errno])' "$F")"
++same "not on a snapshot" EROFS "$(enable "$T/m/d/.zfs/snapshot/s0")"
++zfs set readonly=on $P/d
++same "not when readonly" EROFS "$(enable "$F")"
++zfs set readonly=off $P/d
++same "enable" ok "$(enable "$F")"
++E=$(v "$F" ds_epoch) PE=$(v "$F" pool_epoch)
++check "epoch of the dataset" [ "$E" != 0x0 ]
++check "epoch of the pool" [ "$PE" != 0x0 ]
++same "enable again" ok "$(enable "$F")"
++same "it stays" "$E" "$(v "$F" ds_epoch)"
++zfs send $P/d@s0 | md5sum | cmp - s0.sum
++same "the send stream is the same" 0 $?
++
++echo "seq"
++S=$(v "$F" seq); echo two > "$F"
++check "a write counts" [ "$(v "$F" seq)" != "$S" ]
++S=$(v "$F" seq); chmod 600 "$F"
++check "chmod counts" [ "$(v "$F" seq)" != "$S" ]
++S=$(v "$F" seq); cat "$F" > /dev/null
++same "a read does not" "$S" "$(v "$F" seq)"
++D=$T/m/d; S=$(v "$D" seq); touch "$D/x"
++check "a new name counts for the directory" [ "$(v "$D" seq)" != "$S" ]
++zpool sync $P
++same "synced" 0x3 "$(v "$F" flags)"
++$PY ctime "$F" && ok "each write has another seq" || bad "seq repeats"
++
++echo "epoch"
++zfs snapshot $P/d@s1; echo three > "$F"
++zfs rollback $P/d@s1
++E2=$(v "$F" ds_epoch)
++check "rollback replaces it" [ "$E2" != "$E" ]
++M=$(v "$F" mount_id)
++zpool export $P; zpool import -d "$T" $P
++same "export and import keep it" "$E2" "$(v "$F" ds_epoch)"
++same "and that of the pool" "$PE" "$(v "$F" pool_epoch)"
++check "but not the mount id" [ "$(v "$F" mount_id)" != "$M" ]
++zfs clone $P/d@s1 $P/c
++same "a clone starts without" 0x0 "$(v "$T/m/c/f" ds_epoch)"
++
++zpool checkpoint $P; echo four > "$F"; zpool export $P
++zpool import -d "$T" --rewind-to-checkpoint $P
++check "a rewind replaces that of the pool" [ "$(v "$F" pool_epoch)" != "$PE" ]
++PE=$(v "$F" pool_epoch)
++zpool export $P; zpool import -F -d "$T" $P
++check "so does import -F" [ "$(v "$F" pool_epoch)" != "$PE" ]
++
++echo "receive"
++zpool create -O mountpoint="$T/m2" ${P}2 "$T/b"
++zfs send $P/d@s1 | zfs receive ${P}2/r
++same "a received dataset starts without" 0x0 "$(v "$T/m2/r/f" ds_epoch)"
++enable "$T/m2/r/f" > /dev/null
++E=$(v "$T/m2/r/f" ds_epoch)
++echo five > "$F"; zfs snapshot $P/d@s2
++zfs send -i s1 $P/d@s2 | zfs receive -F ${P}2/r
++same "contents" five "$(cat "$T/m2/r/f")"
++check "a receive replaces it" [ "$(v "$T/m2/r/f" ds_epoch)" != "$E" ]
++
++echo "leases"
++KINDS="lease deleg"
++python3 -c 'import fcntl, os, sys
++fcntl.fcntl(os.open(sys.argv[1], os.O_RDONLY), 1024 + 15, bytes(8))' "$F" \
++    2>/dev/null || { KINDS=lease; echo "  no F_SETDELEG in this kernel"; }
++for kind in $KINDS; do
++	for what in "rollback" "receive"; do
++		rm -f ready
++		if [ $what = rollback ]; then
++			zfs snapshot $P/d@l; G=$F
++			$PY lease "$G" ready $kind > out & W=$!
++			while [ ! -e ready ]; do sleep 0.1; done
++			timeout 60 zfs rollback $P/d@l; R=$?
++			wait $W; zfs destroy $P/d@l
++		else
++			echo $kind > "$F"; zfs snapshot $P/d@r$kind
++			L=$(zfs list -Ht snapshot -o name -s createtxg ${P}2/r |
++			    tail -1); G=$T/m2/r/f
++			$PY lease "$G" ready $kind > out & W=$!
++			while [ ! -e ready ]; do sleep 0.1; done
++			zfs send -i "@${L#*@}" $P/d@r$kind |
++			    timeout 60 zfs receive -F ${P}2/r; R=$?
++			wait $W
++		fi
++		same "$what breaks a $kind" "broken 0" "$(cat out) $R"
++	done
++done
++# A holder that does not answer costs lease-break-time, not more.
++B=$(cat /proc/sys/fs/lease-break-time); echo 3 > /proc/sys/fs/lease-break-time
++python3 -c 'import fcntl,os,signal,sys,time
++signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGIO])
++fd = os.open(sys.argv[1], os.O_RDONLY); fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
++open("held", "w").close(); time.sleep(12)' "$F" & W=$!
++while [ ! -e held ]; do sleep 0.1; done
++zfs snapshot $P/d@l; A=$(date +%s); zfs rollback $P/d@l; N=$(($(date +%s) - A))
++check "a silent holder delays a rollback for 3 s ($N s)" [ $N -ge 2 -a $N -le 7 ]
++wait $W; echo "$B" > /proc/sys/fs/lease-break-time
++
++echo "pool"
++zpool scrub -w $P; zpool scrub -w ${P}2
++same "scrub" 2 "$(zpool status $P ${P}2 | grep -c 'errors: No known data errors')"
++timeout 60 zdb -d $P > zdb.out 2>&1; same "zdb" 0 $?
++zfs promote $P/c; echo x > "$T/m/c/f"; echo "promoted"
++timeout 60 zfs destroy -r $P/d; same "destroy" 0 $?
++same "promote and destroy" x "$(cat "$T/m/c/f")"
++trap - ERR
++finish
+diff --git a/tests/zfuzz.c b/tests/zfuzz.c
+new file mode 100644
+index 0000000..d2d0b00
+--- /dev/null
++++ b/tests/zfuzz.c
+@@ -0,0 +1,547 @@
++/*
++ * zfuzz - send garbage, as a client that has the key or as a server.
++ *
++ *	zfuzz client keyfile host:port seed count origin|cluster-id
++ *	zfuzz server keyfile port seed
++ *
++ * The bodies are partly well-formed, so that they get past the first check.
++ */
++#include <sys/socket.h>
++
++#include <netinet/in.h>
++
++#include <arpa/inet.h>
++#include <err.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "zso.h"
++
++static SSL_CTX *ctx;
++
++static uint64_t
++odd_number(unsigned int *seed)
++{
++	static const uint64_t n[] = { 0, 1, 2, 127, 128, 129, 4095, 4096,
++	    1 << 20, (1 << 20) + 1, INT32_MAX, UINT32_MAX, INT64_MAX,
++	    1ULL << 63, UINT64_MAX, UINT64_MAX - 4096 };
++
++	return n[(size_t)rand_r(seed) % (sizeof(n) / sizeof(n[0]))];
++}
++
++static void
++odd_string(struct buf *b, unsigned int *seed)
++{
++	static const char *const s[] = { "", ".", "..", "a", "a/b",
++	    "../../etc/passwd", ".zfs", "00000000000000000000000000000000",
++	    "0123456789abcdef0123456789abcdef",
++	    "0123456789abcdef0123456789abcdeg", "%s%n", "\xff\xfe" };
++	char longer[2000];
++
++	if (rand_r(seed) % 8 == 0) {
++		memset(longer, 'x', sizeof(longer));
++		put_data(b, longer, (size_t)rand_r(seed) % sizeof(longer));
++	} else
++		put_str(b, s[(size_t)rand_r(seed) %
++		    (sizeof(s) / sizeof(s[0]))]);
++}
++
++static void
++garbage(struct buf *b, unsigned int *seed)
++{
++	int i, n = rand_r(seed) % 12;
++
++	buf_reset(b);
++	for (i = 0; i < n; i++) {
++		switch (rand_r(seed) % 5) {
++		case 0:
++			put_u8(b, (uint8_t)rand_r(seed) % 4);
++			break;
++		case 1:
++			put_u32(b, (uint32_t)odd_number(seed));
++			break;
++		case 2:
++			put_u64(b, odd_number(seed));
++			break;
++		default:
++			odd_string(b, seed);
++		}
++	}
++	if (b->len != 0 && rand_r(seed) % 4 == 0)
++		b->len = (size_t)rand_r(seed) % b->len;
++}
++
++/*
++ * What the peer has told us, to be used again, so that the messages are
++ * about things that exist.
++ */
++#define	NSEEN	16
++
++struct seen {
++	char		id[NSEEN][ZSO_IDHEX];
++	uint8_t		fh[NSEEN][ZSO_HANDLEMAX];
++	uint32_t	type[NSEEN];
++	size_t		len[NSEEN];
++};
++
++static void
++see_id(struct seen *k, const char *id, unsigned int *seed)
++{
++
++	if (id_ok(id))
++		(void)strcpy(k->id[(size_t)rand_r(seed) % NSEEN], id);
++}
++
++static bool
++see_handle(struct seen *k, struct buf *b, unsigned int *seed)
++{
++	size_t n, i = (size_t)rand_r(seed) % NSEEN;
++	uint32_t type = get_u32(b);
++	const void *p = get_data(b, &n, ZSO_HANDLEMAX);
++
++	if (p == NULL)
++		return false;
++	k->type[i] = type;
++	k->len[i] = n;
++	memcpy(k->fh[i], p, n);
++	return true;
++}
++
++/* An entry of a member: kind, attributes, handle, id or something else. */
++static void
++see_entry(struct seen *k, struct buf *b, unsigned int *seed)
++{
++	char id[ZSO_IDHEX];
++	struct stat st;
++	uint8_t kind = get_u8(b);
++
++	get_attr(b, &st);
++	if (see_handle(k, b, seed) && kind == 2 &&
++	    get_str(b, id, sizeof(id)))
++		see_id(k, id, seed);
++}
++
++static void
++see(struct seen *k, enum zso_op op, struct buf *b, unsigned int *seed)
++{
++	char id[ZSO_IDHEX];
++
++	switch (op) {
++	case OP_LOOKUP:
++		if (get_u8(b) != 0)
++			(void)see_handle(k, b, seed);
++		break;
++	case OP_MCREATEOBJ:
++		if (get_str(b, id, sizeof(id)))
++			see_id(k, id, seed);
++		/* FALLTHROUGH */
++	case OP_MENTRY: case OP_MOBJ: case OP_MCREATE: case OP_MMKDIR:
++	case OP_MSYMLINK: case OP_MEXPORT:
++		see_entry(k, b, seed);
++		break;
++	default:
++		break;
++	}
++}
++
++static void
++put_id(struct buf *b, struct seen *k, unsigned int *seed)
++{
++	char id[ZSO_IDHEX];
++
++	switch (rand_r(seed) % 12) {
++	case 0:
++		odd_string(b, seed);
++		break;
++	case 1: case 2:
++		id_new(id);
++		put_str(b, id);
++		see_id(k, id, seed);
++		break;
++	default:
++		put_str(b, k->id[(size_t)rand_r(seed) % NSEEN]);
++	}
++}
++
++static void
++put_handle(struct buf *b, const struct seen *k, unsigned int *seed)
++{
++	uint8_t copy[ZSO_HANDLEMAX];
++	size_t i = (size_t)rand_r(seed) % NSEEN, n = k->len[i];
++
++	memcpy(copy, k->fh[i], n);
++	if (n != 0 && rand_r(seed) % 8 == 0)
++		copy[(size_t)rand_r(seed) % n] ^= 1 << rand_r(seed) % 8;
++	put_u32(b, rand_r(seed) % 20 == 0 ? (uint32_t)odd_number(seed) :
++	    k->type[i]);
++	put_data(b, copy, rand_r(seed) % 20 == 0 ? n / 2 : n);
++}
++
++static void
++put_some_attr(struct buf *b, unsigned int *seed)
++{
++	static const mode_t type[] = { S_IFDIR, S_IFDIR, S_IFREG, S_IFLNK };
++	struct stat st;
++
++	memset(&st, 0, sizeof(st));
++	st.st_ino = (ino_t)rand_r(seed);
++	st.st_mode = type[rand_r(seed) % 4] | 0755;
++	st.st_nlink = 1;
++	st.st_size = (off_t)odd_number(seed);
++	st.st_blocks = 1;
++	st.st_mtim.tv_nsec = rand_r(seed) % 4 == 0 ? 2000000000 : 5;
++	put_attr(b, &st);
++}
++
++/*
++ * Fill a message.  d id, n name, 1 4 8 numbers, h handle, s string, v
++ * version, D data, F id or nothing, a attributes, c this cluster.
++ */
++static void
++fill(struct buf *b, const char *fmt, struct seen *k, const char *cluster,
++    unsigned int *seed)
++{
++	static const char *const name[] = { "a", "b", "c", "d", "e", "f" };
++	char data[4096];
++	int i;
++
++	for (; *fmt != '\0'; fmt++) {
++		switch (*fmt) {
++		case 'd':
++			put_id(b, k, seed);
++			break;
++		case 'n':
++			if (rand_r(seed) % 12 == 0)
++				odd_string(b, seed);
++			else
++				put_str(b, name[rand_r(seed) % 6]);
++			break;
++		case '1':
++			put_u8(b, (uint8_t)(rand_r(seed) % 2));
++			break;
++		case '4':
++			put_u32(b, rand_r(seed) % 6 == 0 ?
++			    (uint32_t)odd_number(seed) :
++			    (uint32_t)(rand_r(seed) % 4));
++			break;
++		case '8':
++			put_u64(b, rand_r(seed) % 6 == 0 ? odd_number(seed) :
++			    (uint64_t)(rand_r(seed) % 5000));
++			break;
++		case 'h':
++			put_handle(b, k, seed);
++			break;
++		case 's':
++			odd_string(b, seed);
++			break;
++		case 'v':
++			for (i = 0; i < 8; i++)
++				put_u64(b, (uint64_t)(rand_r(seed) % 4));
++			break;
++		case 'D':
++			memset(data, rand_r(seed), sizeof(data));
++			put_data(b, data, (size_t)rand_r(seed) %
++			    sizeof(data));
++			break;
++		case 'F':
++			if (rand_r(seed) % 2 == 0)
++				put_str(b, "");
++			else
++				put_id(b, k, seed);
++			break;
++		case 'a':
++			put_some_attr(b, seed);
++			break;
++		case 'c':
++			put_str(b, cluster);
++			break;
++		default:
++			errx(1, "%c?", *fmt);
++		}
++	}
++	if (rand_r(seed) % 12 == 0)
++		put_u8(b, 1);
++	if (b->len != 0 && rand_r(seed) % 12 == 0)
++		b->len = (size_t)rand_r(seed) % b->len;
++}
++
++/* Requests. */
++static const char *const asks[OP_MAX] = {
++	[OP_LOOKUP] = "hn", [OP_GETATTR] = "h", [OP_LIST] = "h8",
++	[OP_READVER] = "h841v", [OP_STATFS] = "", [OP_RENEW] = "",
++	[OP_MINFO] = "", [OP_MENTRY] = "dn", [OP_MOBJ] = "d",
++	[OP_MCREATE] = "dn444", [OP_MCREATEOBJ] = "444",
++	[OP_MMKDIR] = "dnd44411F", [OP_MSYMLINK] = "dns444",
++	[OP_MPUTPTR] = "dn4d1", [OP_MRENAME] = "dndn1F",
++	[OP_MEXPORT] = "dn", [OP_MUNLINK] = "dn11h", [OP_MUNLINKOBJ] = "d",
++	[OP_MFREEZE] = "d", [OP_MUNFREEZE] = "d", [OP_MLISTDIR] = "d81",
++	[OP_MLISTRAW] = "48", [OP_MDIRTIME] = "d",
++	[OP_MSETATTR] = "h444484848", [OP_MREAD] = "h84",
++	[OP_MWRITE] = "h811D", [OP_MFSYNC] = "1h"
++};
++
++static struct conn *
++greet(const char *addr, const char *who, struct seen *k, unsigned int *seed)
++{
++	struct buf in, out;
++	struct conn *c;
++	char id[ZSO_IDHEX];
++
++	if ((c = conn_dial(ctx, addr, 5000)) == NULL)
++		return NULL;
++	buf_init(&in);
++	buf_init(&out);
++	put_u32(&in, ZSO_PROTO);
++	if (strcmp(who, "origin") == 0) {
++		if (conn_call(c, OP_SESSION, &in, &out) != 0)
++			errx(1, "session");
++		(void)get_str(&out, id, sizeof(id));
++		(void)get_u64(&out);
++		(void)see_handle(k, &out, seed);
++	} else {
++		put_str(&in, who);
++		id_new(id);
++		put_str(&in, id);
++		put_u64(&in, 1);
++		if (conn_call(c, OP_HELLO, &in, &out) != 0)
++			errx(1, "hello");
++	}
++	buf_free(&in);
++	buf_free(&out);
++	return c;
++}
++
++static int
++client(const char *addr, unsigned int seed, int count, const char *who)
++{
++	static struct seen k;
++	struct buf msg, out;
++	struct conn *c = NULL;
++	int i, op, error, answers = 0, dials = 0, kinds = 0;
++	int good[OP_MAX] = { 0 };
++
++	for (i = 0; i < NSEEN; i++)
++		memset(k.id[i], '0', ZSO_IDHEX - 1);
++	buf_init(&msg);
++	buf_init(&out);
++	for (i = 0; i < count; i++) {
++		if (c == NULL) {
++			if ((c = greet(addr, who, &k, &seed)) == NULL)
++				errx(1, "the server is gone after %d", i);
++			dials++;
++		}
++		op = rand_r(&seed) % OP_MAX;
++		/* These wait on purpose. */
++		if (op == OP_EVENTS || op == OP_MLOCK)
++			continue;
++		buf_reset(&msg);
++		if (asks[op] == NULL || rand_r(&seed) % 10 == 0)
++			garbage(&msg, &seed);
++		else
++			fill(&msg, asks[op], &k, who, &seed);
++		error = conn_call(c, (enum zso_op)op, &msg, &out);
++		if (error == -1) {
++			conn_free(c);
++			c = NULL;
++			continue;
++		}
++		answers++;
++		if (error == 0) {
++			good[op]++;
++			see(&k, (enum zso_op)op, &out, &seed);
++		}
++	}
++	conn_free(c);
++	/* A length that is not true, and then nothing. */
++	if ((c = conn_dial(ctx, addr, 5000)) == NULL)
++		errx(1, "the server is gone at the end");
++	uint32_t head[2] = { htonl(UINT32_MAX), htonl(OP_HELLO) };
++	size_t done;
++	(void)SSL_write_ex(c->ssl, head, sizeof(head), &done);
++	conn_free(c);
++	(void)printf("%d messages, %d answers, %d connections; done:", count,
++	    answers, dials);
++	for (op = 0; op < OP_MAX; op++)
++		if (good[op] != 0) {
++			(void)printf(" %d:%d", op, good[op]);
++			kinds++;
++		}
++	(void)printf("\n");
++	/* All kinds of requests that this server knows were also done. */
++	return kinds >= (strcmp(who, "origin") == 0 ? 6 : 20) ? 0 : 1;
++}
++
++struct peer {
++	int		fd;
++	unsigned int	seed;
++};
++
++/* Answers.  A list is made in reply(). */
++static const char *const replies[OP_MAX] = {
++	[OP_LOOKUP] = "1hsav88", [OP_GETATTR] = "av8",
++	[OP_READVER] = "1v8D", [OP_STATFS] = "888888", [OP_RENEW] = "",
++	[OP_EVENTS] = "", [OP_MENTRY] = "", [OP_MOBJ] = "",
++	[OP_MCREATE] = "", [OP_MCREATEOBJ] = "d", [OP_MMKDIR] = "",
++	[OP_MSYMLINK] = "", [OP_MPUTPTR] = "", [OP_MRENAME] = "1",
++	[OP_MEXPORT] = "", [OP_MUNLINK] = "1", [OP_MUNLINKOBJ] = "",
++	[OP_MFREEZE] = "", [OP_MUNFREEZE] = "", [OP_MDIRTIME] = "ah",
++	[OP_MSETATTR] = "a", [OP_MREAD] = "D", [OP_MWRITE] = "88",
++	[OP_MFSYNC] = "8"
++};
++
++static void
++put_entry(struct buf *b, struct seen *k, const char *cluster,
++    unsigned int *seed)
++{
++	static const char *const rest[] = { "ahs", "ahd", "ah4d", "" };
++	int kind = rand_r(seed) % 5;
++
++	put_u8(b, (uint8_t)kind);
++	if (kind >= 1 && kind <= 4)
++		fill(b, rest[kind - 1], k, cluster, seed);
++}
++
++static void
++put_list(struct buf *b, uint32_t op, struct seen *k, const char *cluster,
++    unsigned int *seed)
++{
++	int i, n = rand_r(seed) % 5;
++	char name[16];
++
++	for (i = 0; i < n; i++) {
++		put_u8(b, 1);
++		(void)snprintf(name, sizeof(name), "%c", 'a' + i);
++		put_str(b, name);
++		if (op == OP_LIST)
++			put_u64(b, 5);
++		put_u8(b, (uint8_t)(rand_r(seed) % 14));
++		if (op == OP_MLISTDIR && rand_r(seed) % 4 != 0)
++			put_entry(b, k, cluster, seed);
++	}
++	put_u8(b, 0);
++	put_u8(b, rand_r(seed) % 8 != 0);
++	put_u64(b, (uint64_t)rand_r(seed));
++	if (op == OP_LIST)
++		put_u64(b, 0);
++}
++
++static void
++reply(struct buf *b, uint32_t op, struct seen *k, const char *cluster,
++    unsigned int *seed)
++{
++
++	buf_reset(b);
++	if (op == OP_SESSION) {
++		put_str(b, "0123456789abcdef0123456789abcdef");
++		put_u64(b, 3000);
++		put_u32(b, 1);
++		put_data(b, "handle", 6);
++	} else if (op == OP_MINFO) {
++		put_str(b, cluster);
++		put_u32(b, 0);
++		put_u32(b, 1);
++		for (int i = 0; i < 6; i++)
++			put_u64(b, 4096);
++	} else if (op == OP_HELLO || op == OP_EVENTS || op == OP_RENEW)
++		;
++	else if (op >= OP_MAX || rand_r(seed) % 10 == 0)
++		garbage(b, seed);
++	else if (op == OP_LIST || op == OP_MLISTDIR || op == OP_MLISTRAW)
++		put_list(b, op, k, cluster, seed);
++	else {
++		if (replies[op] != NULL)
++			fill(b, replies[op], k, cluster, seed);
++		if (op == OP_MENTRY || op == OP_MOBJ || op == OP_MCREATE ||
++		    op == OP_MCREATEOBJ || op == OP_MMKDIR ||
++		    op == OP_MSYMLINK || op == OP_MEXPORT)
++			put_entry(b, k, cluster, seed);
++		if (op == OP_MEXPORT)
++			fill(b, "4d", k, cluster, seed);
++	}
++}
++
++static void *
++answer(void *arg)
++{
++	static const char cluster[] = "0123456789abcdef0123456789abcdef";
++	struct peer *p = arg;
++	struct seen *k = xcalloc(1, sizeof(*k));
++	struct buf in, out;
++	struct conn *c;
++	uint32_t op, error;
++
++	for (int i = 0; i < NSEEN; i++) {
++		id_new(k->id[i]);
++		k->len[i] = 10;
++	}
++	buf_init(&in);
++	buf_init(&out);
++	if ((c = conn_accept(ctx, p->fd, 5000)) != NULL) {
++		while (conn_recv(c, &op, &in) == 0) {
++			error = 0;
++			if (rand_r(&p->seed) % 12 == 0 && op != OP_SESSION &&
++			    op != OP_HELLO && op != OP_MINFO)
++				error = (uint32_t)odd_number(&p->seed);
++			reply(&out, op, k, cluster, &p->seed);
++			if (conn_send(c, error, &out) != 0)
++				break;
++		}
++		conn_free(c);
++	}
++	buf_free(&in);
++	buf_free(&out);
++	free(k);
++	free(p);
++	return NULL;
++}
++
++static int
++server(int port, unsigned int seed)
++{
++	struct sockaddr_in sin = {
++		.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
++		.sin_addr.s_addr = htonl(INADDR_LOOPBACK)
++	};
++	struct peer *p;
++	pthread_t t;
++	int lfd, fd, one = 1;
++
++	lfd = socket(AF_INET, SOCK_STREAM, 0);
++	(void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++	if (bind(lfd, (const void *)&sin, sizeof(sin)) != 0 ||
++	    listen(lfd, 64) != 0)
++		err(1, "listen");
++	(void)printf("ready\n");
++	(void)fflush(stdout);
++	while ((fd = accept(lfd, NULL, NULL)) != -1) {
++		p = xcalloc(1, sizeof(*p));
++		p->fd = fd;
++		p->seed = seed++;
++		if (pthread_create(&t, NULL, answer, p) != 0)
++			errx(1, "pthread_create");
++		(void)pthread_detach(t);
++	}
++	return 0;
++}
++
++int
++main(int argc, char **argv)
++{
++
++	(void)signal(SIGPIPE, SIG_IGN);
++	if (argc == 7 && strcmp(argv[1], "client") == 0) {
++		ctx = tls_init(argv[2], false);
++		return client(argv[3], (unsigned int)atoi(argv[4]),
++		    atoi(argv[5]), argv[6]);
++	}
++	if (argc == 5 && strcmp(argv[1], "server") == 0) {
++		ctx = tls_init(argv[2], true);
++		return server(atoi(argv[3]), (unsigned int)atoi(argv[4]));
++	}
++	(void)fprintf(stderr, "usage: see the source\n");
++	return 2;
++}
+-- 
+2.54.0 (Apple Git-157)
+

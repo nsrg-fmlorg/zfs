@@ -1,0 +1,96 @@
+name: scaleout
+on:
+  push:
+    branches: [scaleout-ci]
+concurrency:
+  group: scaleout-ci
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: ${{ matrix.suite }}
+    runs-on: ${{ matrix.suite == 'old' && 'ubuntu-24.04' || 'ubuntu-26.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON('["old","cache","commits"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 40
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential autoconf automake libtool gawk libaio-dev \
+            libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev \
+            python3-cffi python3-setuptools linux-headers-$(uname -r) \
+            ksh acl attr bc libfuse3-dev fuse3 pkg-config iptables \
+            iproute2 iputils-ping netcat-openbsd mergerfs nfs-kernel-server \
+            mandoc clang clang-tools >/dev/null
+          sudo apt-get install -y -qq linux-modules-extra-$(uname -r) >/dev/null || true
+          uname -r; df -h /; cat /proc/sys/fs/lease-break-time
+      - name: Tools
+        id: tools
+        working-directory: contrib/zso
+        run: |
+          make -k -j$(nproc) >tools.log 2>&1 || { grep -vE '^cc ' tools.log | head -200; exit 1; }
+          make -k test-build >test.log 2>&1 || { grep -vE '^cc ' test.log | head -200; exit 1; }
+          make O=obj-clang CC=clang >clang.log 2>&1 || { grep -A6 'error:' clang.log | head -80; exit 1; }
+      - name: Static analysis
+        if: ${{ matrix.suite == 'zfs' }}
+        working-directory: contrib/zso
+        run: |
+          make O=obj-an OPT="-O1 -fanalyzer -Wno-error" 2>&1 | grep -E 'warning:' | sort | uniq -c | head -60 || true
+          scan-build -o "$RUNNER_TEMP/sb" make O=obj-sb 2>&1 | grep -E 'warning:|bugs found|No bugs' | head -40 || true
+      - name: Build ZFS
+        if: ${{ !cancelled() }}
+        run: |
+          ./autogen.sh >/dev/null 2>&1
+          ./configure --enable-debug >configure.log || { tail -50 config.log; exit 1; }
+          make -j$(nproc) >make.log 2>&1 || { grep -n -B2 -A12 'error:\|Error ' make.log | head -200; exit 1; }
+          grep -A8 'warning:' make.log | grep -v objtool | head -60 || true
+          scripts/cstyle.pl -cpP $(git log --format= --name-only -8 --author=zakinko -- module include | sort -u)
+      - name: Without the changes
+        if: ${{ matrix.suite == 'zfs' }}
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends zfsutils-linux >/dev/null
+          sudo modprobe zfs
+          test "$(cat /sys/module/zfs/srcversion)" != "$(modinfo -F srcversion module/zfs.ko)"
+          sudo timeout 120 contrib/zso/tests/control.sh
+          sudo systemctl stop zfs-zed 2>/dev/null || true
+          sudo ./scripts/zfs.sh -u || { sleep 3; sudo ./scripts/zfs.sh -u; }
+      - name: Load
+        id: load
+        run: |
+          sudo ./scripts/zfs-helpers.sh -i >/dev/null
+          sudo ./scripts/zfs.sh
+          a=$(cat /sys/module/zfs/srcversion); b=$(modinfo -F srcversion module/zfs.ko)
+          echo "loaded $a, built $b, version $(cat /sys/module/zfs/version)"
+          test "$a" = "$b"
+      - name: Each commit
+        if: ${{ matrix.suite == 'commits' }}
+        run: |
+          for c in $(git rev-list --reverse HEAD~4..HEAD~2); do
+            git worktree add -q ../w $c; cd ../w; git log -1 --oneline
+            ./autogen.sh >/dev/null 2>&1; ./configure --enable-debug >/dev/null 2>&1
+            make -j$(nproc) >make.log 2>&1 || { grep -A12 'error:' make.log | head -60; exit 1; }
+            ls -l module/zfs.ko; cd - >/dev/null; git worktree remove -f ../w
+          done
+          make mancheck >/dev/null
+          p=$PWD/contrib/zso-patches; git init -q ../t; cd ../t
+          git config user.name CI; git config user.email ci@localhost
+          for f in "$p"/*.patch; do
+            git am -q "$f"; git log -1 --oneline; make clean >/dev/null
+            make -j$(nproc) >make.log 2>&1 || { grep -A9 'error:' make.log | head -60; exit 1; }
+          done
+      - name: Tests
+        if: ${{ matrix.suite != 'commits' }}
+        run: sudo env PATH=$PWD:$PATH BIN=$PWD/contrib/zso/obj-test contrib/zso/tests/suite.sh ${{ matrix.suite }}
+      - name: Kernel log
+        if: always()
+        run: |
+          sudo dmesg | grep -v audit | grep -A200 'ZFS: Loaded' | tail -80
