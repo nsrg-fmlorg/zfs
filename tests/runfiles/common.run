@@ -744,6 +744,12 @@ tests = ['zpool_status_003_pos', 'zpool_status_-c_disable',
 user =
 tags = ['functional', 'cli_user', 'zpool_status']
 
+[tests/functional/coldtier]
+tests = ['cold_age', 'cold_crash', 'cold_encryption', 'cold_missing',
+    'cold_move', 'cold_mirror', 'cold_neg', 'cold_snapshot',
+    'cold_write_error']
+tags = ['functional', 'coldtier']
+
 [tests/functional/compression]
 tests = ['compress_001_pos', 'compress_002_pos', 'compress_003_pos',
     'compress_004_pos',

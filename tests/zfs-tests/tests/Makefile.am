@@ -311,6 +311,7 @@ ZTS_DATA_FILES = \
 	functional/cli_user/misc/misc.cfg \
 	functional/cli_user/zfs_list/zfs_list.cfg \
 	functional/cli_user/zfs_list/zfs_list.kshlib \
+	functional/coldtier/coldtier.kshlib \
 	functional/compression/compress.cfg \
 	functional/compression/testpool_zstd.tar.gz \
 	functional/deadman/deadman.cfg \
@@ -1732,6 +1733,17 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_user/zpool_status/zpool_status_-c_disable.ksh \
 	functional/cli_user/zpool_status/zpool_status_-c_homedir.ksh \
 	functional/cli_user/zpool_status/zpool_status_-c_searchpath.ksh \
+	functional/coldtier/cleanup.ksh \
+	functional/coldtier/cold_age.ksh \
+	functional/coldtier/cold_crash.ksh \
+	functional/coldtier/cold_encryption.ksh \
+	functional/coldtier/cold_mirror.ksh \
+	functional/coldtier/cold_missing.ksh \
+	functional/coldtier/cold_move.ksh \
+	functional/coldtier/cold_neg.ksh \
+	functional/coldtier/cold_snapshot.ksh \
+	functional/coldtier/cold_write_error.ksh \
+	functional/coldtier/setup.ksh \
 	functional/compression/cleanup.ksh \
 	functional/compression/compress_001_pos.ksh \
 	functional/compression/compress_002_pos.ksh \

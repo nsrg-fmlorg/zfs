@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026, Showta Ishizaki
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+# The pool lives on files, so that a vdev can be taken away and brought back.
+export COLD_DIR=$TEST_BASE_DIR/coldtier
+export COLD_POOL=${TESTPOOL}.coldtier
+export COLD_FS=$COLD_POOL/fs
+export COLD_MNT=$COLD_DIR/mnt
+
+function cold_setup # extra options for zpool create
+{
+	log_must rm -rf $COLD_DIR
+	log_must mkdir -p $COLD_DIR $COLD_MNT
+	log_must truncate -s 512m $COLD_DIR/normal $COLD_DIR/cold
+	log_must zpool create -f "$@" $COLD_POOL $COLD_DIR/normal \
+	    cold $COLD_DIR/cold
+	log_must zfs create -o mountpoint=$COLD_MNT -o recordsize=128k \
+	    -o compression=off -o coldtier=on $COLD_FS
+}
+
+function cold_cleanup
+{
+	poolexists $COLD_POOL && destroy_pool $COLD_POOL
+	rm -rf $COLD_DIR
+}
+
+function cold_file # name [MiB]
+{
+	log_must dd if=/dev/urandom of=$COLD_MNT/$1 bs=1M count=${2:-16}
+	sync_pool $COLD_POOL
+}
+
+# Bytes allocated on the cold vdev.
+function cold_alloc
+{
+	sync_pool $COLD_POOL >/dev/null
+	zpool get -Hpo value allocated $COLD_POOL ${1:-$COLD_DIR/cold}
+}
+
+# Frees are deferred for some txgs.
+function cold_settle
+{
+	typeset -i i
+	for i in 1 2 3 4 5; do
+		sync_pool $COLD_POOL true
+	done
+}
+
+function cold_between # value low high
+{
+	(($1 >= $2 && $1 <= $3)) ||
+	    log_fail "$1 is not between $2 and $3"
+}
+
+# Data must come from the vdevs, not from the ARC.
+function cold_drop_cache
+{
+	log_must zfs unmount $COLD_FS
+	log_must zfs mount $COLD_FS
+}
+
+function cold_check # name digest
+{
+	typeset d=$(xxh128digest $COLD_MNT/$1)
+	[[ "$d" == "$2" ]] || log_fail "$1 reads as $d instead of $2"
+}
+
+function cold_mount # dataset mountpoint
+{
+	log_must zfs set mountpoint=$2 $1
+	ismounted $1 || log_must zfs mount $1
+}
+
+# A file without a random byte in it, to look for on the vdev
+function cold_text # file pattern
+{
+	log_must eval "awk 'BEGIN { for (i = 0; i < 400000; i++) \
+	    print \"$2\" }' | head -c 8m >$1"
+	sync_pool $COLD_POOL
+}
