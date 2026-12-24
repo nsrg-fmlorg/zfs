@@ -446,14 +446,18 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	zfs_iolimit_miss_t miss;
 	zfs_iolimit_miss_enter(zfsvfs->z_os, &miss);
 
+	size_t paid = zfs_iolimit_take_paid(zfsvfs->z_os, B_FALSE);
+
 	while (n > 0) {
 		ssize_t nbytes = MIN(n, chunk_size -
 		    P2PHASE(zfs_uio_offset(uio), blksz));
+		ssize_t resid = zfs_uio_resid(uio);
+		size_t pay = nbytes - MIN(nbytes, paid);
 
-		error = zfs_iolimit_data_read(zfsvfs->z_os, zp->z_blksz,
-		    nbytes);
+		error = zfs_iolimit_data_read(zfsvfs->z_os, zp->z_blksz, pay);
 		if (error != 0)
 			break;
+		paid -= nbytes - pay;
 
 #ifdef UIO_NOCOPY
 		if (zfs_uio_segflg(uio) == UIO_NOCOPY)
@@ -469,6 +473,8 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		}
 
 		if (error) {
+			if (error == EFAULT)
+				paid += nbytes - (resid - zfs_uio_resid(uio));
 			/* convert checksum errors into IO errors */
 			if (error == ECKSUM) {
 				/*
@@ -511,6 +517,7 @@ zfs_read(struct znode *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		if (error != 0)
 			break;
 	}
+	zfs_iolimit_keep_paid(zfsvfs->z_os, B_FALSE, paid);
 
 	if (error == 0 && (uio->uio_extflg & UIO_DIRECT) &&
 	    dio_remaining_resid != 0) {
@@ -825,6 +832,8 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		o_direct_defer = B_TRUE;
 	}
 
+	size_t paid = zfs_iolimit_take_paid(zfsvfs->z_os, B_TRUE);
+
 	/*
 	 * Write the file in reasonable size chunks.  Each chunk is written
 	 * in a separate transaction; this keeps the intent log records small
@@ -896,7 +905,8 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 			}
 		}
 
-		error = zfs_iolimit_data_write(zfsvfs->z_os, blksz, nbytes);
+		size_t pay = nbytes - MIN(nbytes, paid);
+		error = zfs_iolimit_data_write(zfsvfs->z_os, blksz, pay);
 		if (error != 0) {
 			if (error == EINTR && n < start_resid) {
 				error = 0;
@@ -905,6 +915,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 				dmu_return_arcbuf(abuf);
 			break;
 		}
+		paid -= nbytes - pay;
 
 		/*
 		 * Start a transaction.
@@ -965,7 +976,9 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 				 * zfs_uio_prefaultpages, or prefaultpages may
 				 * error, and we may break the loop early.
 				 */
-				n -= tx_bytes - zfs_uio_resid(uio);
+				tx_bytes -= zfs_uio_resid(uio);
+				n -= tx_bytes;
+				paid += nbytes - tx_bytes;
 				/*
 				 * The prefaulted pages still faulted, so force
 				 * a re-prefault on the next pass.  If they can
@@ -989,6 +1002,8 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 				break;
 			}
 			tx_bytes -= zfs_uio_resid(uio);
+			if (error == EFAULT)
+				paid += nbytes - tx_bytes;
 		} else {
 			/*
 			 * Thus, we're writing a full block at a block-aligned
@@ -1113,6 +1128,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		n -= nbytes;
 		pfbytes -= nbytes;
 	}
+	zfs_iolimit_keep_paid(zfsvfs->z_os, B_TRUE, paid);
 
 	if (o_direct_defer) {
 		ASSERT(ioflag & O_DIRECT);

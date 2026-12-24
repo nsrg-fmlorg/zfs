@@ -85,6 +85,15 @@ int zfs_iolimit_data_copy(objset_t *srcos, objset_t *dstos, size_t blocksize,
 int zfs_iolimit_metadata_read(objset_t *os);
 int zfs_iolimit_metadata_write(objset_t *os);
 
+#if defined(__FreeBSD__) && defined(_KERNEL)
+size_t zfs_iolimit_take_paid(objset_t *os, boolean_t write);
+void zfs_iolimit_keep_paid(objset_t *os, boolean_t write, size_t bytes);
+#else
+/* Whoever faults is not going to be back. */
+#define	zfs_iolimit_take_paid(os, write)	((size_t)0)
+#define	zfs_iolimit_keep_paid(os, write, bytes)	((void) (bytes))
+#endif
+
 void zfs_iolimit_data_read_nofail(objset_t *os, size_t blocksize,
     size_t bytes);
 void zfs_iolimit_data_write_nofail(objset_t *os, size_t blocksize,

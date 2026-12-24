@@ -29,10 +29,12 @@ verify_runnable "global"
 
 typeset fs=$TESTPOOL/$TESTFS/paths
 typeset dir=$TESTDIR/paths
+typeset copy=$TEST_BASE_DIR/iolimit_paths.$$
 
 function cleanup
 {
 	datasetexists $fs && destroy_dataset $fs
+	rm -f $copy
 }
 
 function timed # expected-seconds command...
@@ -69,10 +71,21 @@ if is_linux; then
 	timed 4 clonefile -r $dir/file $dir/copied 0 0 $((16 * 1048576))
 	log_must cmp $dir/file $dir/copied
 fi
+# A file system may have to give up and start over if memory isn't there.
+log_must cp $dir/file $copy
+timed 4 python3 -c '
+import mmap, os, sys
+src = open(sys.argv[1], "rb")
+data = mmap.mmap(src.fileno(), 0, prot=mmap.PROT_READ)
+dst = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT)
+sys.exit(os.write(dst, data) != len(data))
+' $copy $dir/mapped
+log_must cmp $copy $dir/mapped
 log_must zfs set iolimit_bw_write=none $fs
 
 log_must zfs set iolimit_bw_read=4M $fs
 timed 4 dd if=$dir/file of=/dev/null bs=1M
+timed 4 dd if=$dir/file of=/dev/null bs=16M count=1
 if is_linux; then
 	timed 4 dd if=$dir/file of=/dev/null bs=1M iflag=direct
 fi

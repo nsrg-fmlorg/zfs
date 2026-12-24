@@ -160,18 +160,28 @@ typedef struct iolimit_request {
 #define	IOLIMIT_RATIO_SAMPLE	(1ULL << 20)
 
 static uint_t iolimit_miss_key;
+#if defined(__FreeBSD__) && defined(_KERNEL)
+static uint_t iolimit_paid_key;
+static void iolimit_paid_free(void *);
+#endif
 
 void
 zfs_iolimit_init(void)
 {
 
 	tsd_create(&iolimit_miss_key, NULL);
+#if defined(__FreeBSD__) && defined(_KERNEL)
+	tsd_create(&iolimit_paid_key, iolimit_paid_free);
+#endif
 }
 
 void
 zfs_iolimit_fini(void)
 {
 
+#if defined(__FreeBSD__) && defined(_KERNEL)
+	tsd_destroy(&iolimit_paid_key);
+#endif
 	tsd_destroy(&iolimit_miss_key);
 }
 
@@ -725,6 +735,64 @@ zfs_iolimit_data_write_nofail(objset_t *os, size_t blocksize, size_t bytes)
 		    iolimit_operations(blocksize, bytes));
 	}
 }
+
+#if defined(__FreeBSD__) && defined(_KERNEL)
+/*
+ * On FreeBSD, file systems can't touch user memory that isn't there. They
+ * return EFAULT, and the VFS brings the memory in and repeats what is left of
+ * the request in smaller pieces, see vn_io_fault1(). That happens to every read
+ * into fresh memory, so remember what the thread has paid for and not got.
+ */
+typedef struct iolimit_paid {
+	const objset_t	*ip_os;		/* only compared, may be gone */
+	boolean_t	ip_write;
+	size_t		ip_bytes;
+} iolimit_paid_t;
+
+static void
+iolimit_paid_free(void *arg)
+{
+
+	kmem_free(arg, sizeof (iolimit_paid_t));
+}
+
+size_t
+zfs_iolimit_take_paid(objset_t *os, boolean_t write)
+{
+	iolimit_paid_t *ip = tsd_get(iolimit_paid_key);
+	size_t bytes;
+
+	if (ip == NULL) {
+		return (0);
+	}
+	bytes = (ip->ip_os == os && ip->ip_write == write) ? ip->ip_bytes : 0;
+	ip->ip_bytes = 0;
+
+	return (bytes);
+}
+
+void
+zfs_iolimit_keep_paid(objset_t *os, boolean_t write, size_t bytes)
+{
+	iolimit_paid_t *ip;
+
+	if (bytes == 0 || !iolimit_exists(os)) {
+		return;
+	}
+
+	ip = tsd_get(iolimit_paid_key);
+	if (ip == NULL) {
+		ip = kmem_alloc(sizeof (*ip), KM_SLEEP);
+		if (tsd_set(iolimit_paid_key, ip) != 0) {
+			iolimit_paid_free(ip);
+			return;
+		}
+	}
+	ip->ip_os = os;
+	ip->ip_write = write;
+	ip->ip_bytes = bytes;
+}
+#endif
 
 /*
  * Charge now and leave the waiting to the caller, who must not go on with the
