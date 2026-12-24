@@ -1,0 +1,51 @@
+#!/bin/bash
+# What runs as init in a VM.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/share/zfs/zfs-tests/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t debugfs debugfs /sys/kernel/debug
+mountpoint -q /dev || mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm
+ln -sfn /proc/self/fd /dev/fd
+ln -sf fd/0 /dev/stdin
+ln -sf fd/1 /dev/stdout
+ln -sf fd/2 /dev/stderr
+mount -t devpts devpts /dev/pts
+for d in /dev/shm /run /tmp /var/tmp; do
+	mount -t tmpfs tmpfs $d
+done
+mkdir -p /run/sshd /run/lock /run/rpcbind /run/udev
+for a in $(cat /proc/cmdline); do
+	case $a in
+	name=*)	name=${a#name=} ;;
+	addr=*)	addr=${a#addr=} ;;
+	esac
+done
+hostname "$name"
+ip link set lo up
+ip addr add "$addr/24" dev eth0
+ip link set eth0 up
+echo 1 >/proc/sys/kernel/panic_on_oops
+/usr/lib/systemd/systemd-udevd --daemon
+tree=$(cd "$(dirname "$0")/../.." && pwd)
+"$tree/scripts/zfs.sh" || echo "INIT no zfs"
+modprobe -a nvmet nvmet-tcp nvme-tcp nfsd nfs nfsv4 nf_tables
+mount -t configfs configfs /sys/kernel/config
+mount -t nfsd nfsd /proc/fs/nfsd
+pipefs=$(nfsconf --get general pipefs-directory)
+pipefs=${pipefs:-/var/lib/nfs/rpc_pipefs}
+mkdir -p "$pipefs"
+mount -t rpc_pipefs sunrpc "$pipefs"
+rm -rf /etc/exports /etc/exports.d /var/lib/nfs/etab /var/lib/nfs/nfsdcld/*
+mkdir -p /etc/exports.d /var/lib/nfs/nfsdcld
+touch /etc/exports /var/lib/nfs/etab /var/lib/nfs/rmtab
+usermod -p '*' root
+rpcbind -w || rpcbind
+/usr/sbin/sshd -h "$KEYS/host" -o StrictModes=no -o UsePAM=no \
+    -o "AuthorizedKeysFile=$KEYS/id.pub" -o PermitRootLogin=yes \
+    -o SetEnv="PATH=$PATH" -o MaxStartups=100 -o MaxSessions=100
+echo "INIT ready"
+while :; do
+	wait -n 2>/dev/null
+	sleep 1
+done

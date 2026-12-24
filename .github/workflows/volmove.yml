@@ -1,0 +1,81 @@
+name: volmove
+on:
+  push:
+    branches: [volmove-ci]
+concurrency:
+  group: volmove
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # What to run after the build: ZTS tests, and tests with VMs
+      ZTS: >-
+        zmove/hold_writes zmove/switch_filesystem zmove/switch_volume
+        zmove/switch_neg zmove/zmove_filesystem zmove/zmove_volume
+        zmove/zmove_encrypted zmove/zmove_killed zmove/zmove_neg
+        libzfs/libzfs_input
+      VM: volume nfs volume_killed volume_crash local_crash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh fio acl attr bc lsscsi \
+            parted mandoc shellcheck devscripts abigail-tools xxhash \
+            qemu-system-x86 busybox-static cpio zstd nvme-cli nfs-kernel-server \
+            nftables iputils-arping openssh-server >/dev/null
+          sudo systemctl stop nfs-server nfsdcld nfs-mountd rpcbind.socket rpcbind || true
+          chmod a+rx $HOME
+      - name: Build
+        id: build
+        run: |
+          set -o pipefail
+          ./autogen.sh >/dev/null
+          ./configure --enable-debug --with-config=all >configure.log
+          grep -i 'freeze_super' configure.log || true
+          make -k -s -j$(nproc) 2>&1 | tee build.log
+      - name: Style
+        if: always()
+        run: |
+          rc=0
+          for c in cstyle mancheck shellcheck checkbashisms; do make -s $c || rc=1; done
+          exit $rc
+      - name: Module
+        id: module
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          sudo ./scripts/zfs-helpers.sh -i
+          sudo ./scripts/zfs.sh
+          want=$(modinfo -F srcversion module/zfs.ko)
+          [ "$(cat /sys/module/zfs/srcversion)" = "$want" ]
+          sudo grep zfs_ioc_hold_writes /proc/kallsyms
+      - name: ZTS
+        id: zts
+        if: always() && env.ZTS != '' && steps.module.outcome == 'success'
+        run: bash .github/volmove/zts.sh $ZTS
+      - name: Install
+        id: install
+        if: always() && env.VM != '' && steps.module.outcome == 'success' &&
+          (env.ZTS == '' || steps.zts.outcome == 'success')
+        run: |
+          # Its links are in the way.
+          sudo ./scripts/zfs-helpers.sh -r
+          sudo make -s install >install.log 2>&1 || { tail -30 install.log; exit 1; }
+          sudo ldconfig
+          ls -l /usr/local/sbin/zmove /usr/local/libexec/zfs/zmove.d
+      - name: Two machines and a client
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          sudo timeout -k 10 3000 bash .github/volmove/test.sh $RUNNER_TEMP/vm $VM
+      - name: Kernel log
+        if: failure()
+        run: |
+          sudo dmesg | tail -60
+          [ -z "$VM" ] || tail -n 40 $RUNNER_TEMP/vm/*-console.log || true
