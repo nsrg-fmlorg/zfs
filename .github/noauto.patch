@@ -1,0 +1,1359 @@
+diff --git a/include/os/freebsd/zfs/sys/zfs_vfsops_os.h b/include/os/freebsd/zfs/sys/zfs_vfsops_os.h
+index 930221398..66b23c411 100644
+--- a/include/os/freebsd/zfs/sys/zfs_vfsops_os.h
++++ b/include/os/freebsd/zfs/sys/zfs_vfsops_os.h
+@@ -99,10 +99,6 @@ struct zfsvfs {
+ #define	ZFS_OBJ_MTX_SZ	64
+ 	kmutex_t	z_hold_mtx[ZFS_OBJ_MTX_SZ];	/* znode hold locks */
+ 	struct task	z_unlinked_drain_task;
+-	struct zfs_worm_auto *z_worm_auto;	/* see zfs_worm_auto.c */
+-	hrtime_t	z_worm_auto_time;	/* when it last ran */
+-	uint64_t	z_worm_scan_txg;	/* how far it has looked */
+-	uint64_t	z_worm_scan_gen;	/* bumped by zfsvfs_init() */
+ };
+ 
+ #define	ZFS_TEARDOWN_INIT(zfsvfs)		\
+diff --git a/include/os/linux/zfs/sys/zfs_vfsops_os.h b/include/os/linux/zfs/sys/zfs_vfsops_os.h
+index 060d3fe59..0e3028749 100644
+--- a/include/os/linux/zfs/sys/zfs_vfsops_os.h
++++ b/include/os/linux/zfs/sys/zfs_vfsops_os.h
+@@ -130,10 +130,6 @@ struct zfsvfs {
+ 	avl_tree_t	*z_hold_trees;	/* znode hold trees */
+ 	kmutex_t	*z_hold_locks;	/* znode hold locks */
+ 	taskqid_t	z_drain_task;	/* task id for the unlink drain task */
+-	struct zfs_worm_auto *z_worm_auto;	/* see zfs_worm_auto.c */
+-	hrtime_t	z_worm_auto_time;	/* when it last ran */
+-	uint64_t	z_worm_scan_txg;	/* how far it has looked */
+-	uint64_t	z_worm_scan_gen;	/* bumped by zfsvfs_init() */
+ };
+ 
+ #define	ZFS_TEARDOWN_INIT(zfsvfs)		\
+diff --git a/include/sys/dsl_worm.h b/include/sys/dsl_worm.h
+index 8744f211c..9b7c8c681 100644
+--- a/include/sys/dsl_worm.h
++++ b/include/sys/dsl_worm.h
+@@ -40,7 +40,6 @@ typedef struct dsl_worm_state {
+ 	uint64_t	dws_retention;		/* default, in seconds */
+ 	uint64_t	dws_retention_min;	/* in seconds */
+ 	uint64_t	dws_retention_max;	/* in seconds, 0 is no limit */
+-	uint64_t	dws_autocommit;		/* in seconds, 0 is off */
+ 	/*
+ 	 * When the last file expires, on the clock of the dataset in
+ 	 * nanoseconds.  The second one only covers what was committed while
+diff --git a/include/sys/fs/zfs.h b/include/sys/fs/zfs.h
+index 319a1123b..6b334dd1b 100644
+--- a/include/sys/fs/zfs.h
++++ b/include/sys/fs/zfs.h
+@@ -200,7 +200,6 @@ typedef enum {
+ 	ZFS_PROP_WORMRETENTIONMIN,
+ 	ZFS_PROP_WORMRETENTIONMAX,
+ 	ZFS_PROP_WORMCLOCK,
+-	ZFS_PROP_WORMAUTOCOMMIT,
+ 	ZFS_PROP_WORMLOCK,
+ 	ZFS_NUM_PROPS
+ } zfs_prop_t;
+diff --git a/include/sys/zfs_worm.h b/include/sys/zfs_worm.h
+index 0dc98eff1..805ac1b1c 100644
+--- a/include/sys/zfs_worm.h
++++ b/include/sys/zfs_worm.h
+@@ -65,28 +65,6 @@ void zfs_worm_forget(znode_t *zp, dmu_tx_t *tx);
+ 
+ int zfs_worm_set_prop(zfsvfs_t *zfsvfs, zfs_prop_t prop, uint64_t val);
+ 
+-/*
+- * What a file looked like, and since when that is so on the WORM clock of the
+- * dataset, in nanoseconds.  This is what is stored in WORM_PENDING.
+- */
+-typedef struct zfs_worm_note {
+-	uint64_t	zwn_clock;
+-	uint64_t	zwn_ctime[2];
+-	uint64_t	zwn_size;
+-} zfs_worm_note_t;
+-
+-static inline boolean_t
+-zfs_worm_note_same(const zfs_worm_note_t *a, const zfs_worm_note_t *b)
+-{
+-	return (a->zwn_ctime[0] == b->zwn_ctime[0] &&
+-	    a->zwn_ctime[1] == b->zwn_ctime[1] && a->zwn_size == b->zwn_size);
+-}
+-
+-void zfs_worm_auto_start(zfsvfs_t *zfsvfs);
+-void zfs_worm_auto_stop(zfsvfs_t *zfsvfs);
+-int zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn);
+-int zfs_worm_autocommit_file(znode_t *zp, const zfs_worm_note_t *zwn);
+-
+ #ifdef	__cplusplus
+ }
+ #endif
+diff --git a/include/sys/zfs_znode.h b/include/sys/zfs_znode.h
+index b0425f0f8..e6f653d26 100644
+--- a/include/sys/zfs_znode.h
++++ b/include/sys/zfs_znode.h
+@@ -177,8 +177,6 @@ extern "C" {
+ #define	ZFS_WORM_HOLD		"WORM_HOLD"
+ #define	ZFS_WORM_EVENT		"WORM_EVENT"
+ #define	ZFS_WORM_APPENDS	"WORM_APPEND"
+-#define	ZFS_WORM_PENDING	"WORM_PENDING"
+-#define	ZFS_WORM_SCAN		"WORM_SCAN"
+ 
+ /*
+  * Convert mode bits (zp_mode) to BSD-style DT_* values for storing in
+diff --git a/lib/libzfs/libzfs_dataset.c b/lib/libzfs/libzfs_dataset.c
+index 782b3bb5d..a73770210 100644
+--- a/lib/libzfs/libzfs_dataset.c
++++ b/lib/libzfs/libzfs_dataset.c
+@@ -1067,7 +1067,6 @@ zfs_valid_proplist(libzfs_handle_t *hdl, zfs_type_t type, nvlist_t *nvl,
+ 		case ZFS_PROP_WORMRETENTION:
+ 		case ZFS_PROP_WORMRETENTIONMIN:
+ 		case ZFS_PROP_WORMRETENTIONMAX:
+-		case ZFS_PROP_WORMAUTOCOMMIT:
+ 			if (intval > ZFS_WORM_RETENTION_MAX) {
+ 				zfs_error_aux(hdl, "'%s' is too large",
+ 				    propname);
+@@ -2193,7 +2192,6 @@ get_numeric_property(zfs_handle_t *zhp, zfs_prop_t prop, zprop_source_t *src,
+ 	case ZFS_PROP_WORMRETENTION:
+ 	case ZFS_PROP_WORMRETENTIONMIN:
+ 	case ZFS_PROP_WORMRETENTIONMAX:
+-	case ZFS_PROP_WORMAUTOCOMMIT:
+ 		zcmd_alloc_dst_nvlist(zhp->zfs_hdl, &zc, 0);
+ 
+ 		(void) strlcpy(zc.zc_name, zhp->zfs_name, sizeof (zc.zc_name));
+@@ -2862,7 +2860,6 @@ zfs_prop_get(zfs_handle_t *zhp, zfs_prop_t prop, char *propbuf, size_t proplen,
+ 	case ZFS_PROP_WORMRETENTION:
+ 	case ZFS_PROP_WORMRETENTIONMIN:
+ 	case ZFS_PROP_WORMRETENTIONMAX:
+-	case ZFS_PROP_WORMAUTOCOMMIT:
+ 		/*
+ 		 * These properties are stored as numbers, but they are
+ 		 * identifiers or counters.
+diff --git a/man/man4/zfs.4 b/man/man4/zfs.4
+index c4a23cc34..9499860af 100644
+--- a/man/man4/zfs.4
++++ b/man/man4/zfs.4
+@@ -2883,13 +2883,6 @@ Slow I/O counters can be seen with
+ Throttle block allocations in the I/O pipeline.
+ This allows for dynamic allocation distribution based on device performance.
+ .
+-.It Sy zfs_worm_autocommit_interval Ns = Ns Sy 60 Ns s Pq uint
+-How often to look for files to commit in file systems with the
+-.Sy wormautocommit
+-property.
+-For a file system that is already mounted, reducing this takes effect after the
+-next mount.
+-.
+ .It Sy zfs_worm_clock_flush_secs Ns = Ns Sy 600 Ns s Po 10 min Pc Pq uint
+ How often the clock that WORM retention is measured with is stored in the pool.
+ After a crash the clock resumes from the last stored value, so this is the most
+diff --git a/man/man7/zfsprops.7 b/man/man7/zfsprops.7
+index 203b5c16b..a6a8cbb7f 100644
+--- a/man/man7/zfsprops.7
++++ b/man/man7/zfsprops.7
+@@ -2190,14 +2190,6 @@ The longest retention period with which a file can be committed.
+ The default is
+ .Sy 0 ,
+ which means 100 years, the most that is supported.
+-.It Sy wormautocommit Ns = Ns Ar seconds
+-Commit files by themselves once they have not been changed for this long, with
+-the default retention period.
+-The default is
+-.Sy 0 ,
+-which turns this off.
+-See
+-.Xr zfs-worm 8 .
+ .It Sy xattr Ns = Ns Sy on Ns | Ns Sy off Ns | Ns Sy dir Ns | Ns Sy sa
+ Controls whether extended attributes are enabled for this file system.
+ Two styles of extended attributes are supported: either directory-based
+diff --git a/man/man8/zfs-worm.8 b/man/man8/zfs-worm.8
+index bb332cfd6..baf86b08f 100644
+--- a/man/man8/zfs-worm.8
++++ b/man/man8/zfs-worm.8
+@@ -272,31 +272,6 @@ After a crash the clock may have lost up to
+ .Sy zfs_worm_clock_flush_secs
+ seconds, see
+ .Xr zfs 4 .
+-.Ss Automatic commits
+-If the
+-.Sy wormautocommit
+-property is set, files are committed once they have not been changed for that
+-long.
+-This includes files that were there before the property was set, but not files
+-that could not be committed by hand either.
+-The period starts when the change is noticed, which is up to
+-.Sy zfs_worm_autocommit_interval
+-seconds after it was made, see
+-.Xr zfs 4 .
+-It is measured with the clock described above.
+-Files are only committed while the file system is mounted, and not while they
+-are open for writing.
+-Nothing is committed unless there is a default or a minimum retention period.
+-.Pp
+-In
+-.Sy compliance
+-mode the period can only be made shorter.
+-.Pp
+-The property is part of what is sent.
+-A file system that receives incremental streams should have
+-.Sy readonly
+-set, as files that are committed on the receiving side stand in the way of
+-further streams.
+ .Ss Directories
+ As long as there are retained files in a file system, directories in it can only
+ be renamed while they are empty, as the path of a file tells what it is.
+@@ -332,8 +307,8 @@ Holds, and whether the retention of a file has begun, are the same as on the
+ sending side.
+ .Ss The log
+ A pool with WORM file systems has a log of what was done to them:
+-.Bl -tag -compact -offset 4n -width "autocommit"
+-.It Sy commit , append , autocommit , extend
++.Bl -tag -compact -offset 4n -width "release"
++.It Sy commit , append , extend
+ A file was committed, or its retention was extended.
+ What is appended to a file is not recorded.
+ .It Sy remove
+diff --git a/module/Kbuild.in b/module/Kbuild.in
+index f2fb21e3e..029b49b15 100644
+--- a/module/Kbuild.in
++++ b/module/Kbuild.in
+@@ -452,7 +452,6 @@ ZFS_OBJS := \
+ 	zfs_sa.o \
+ 	zfs_vnops.o \
+ 	zfs_worm.o \
+-	zfs_worm_auto.o \
+ 	zfs_znode.o \
+ 	zil.o \
+ 	zio.o \
+diff --git a/module/Makefile.bsd b/module/Makefile.bsd
+index 097f25c22..e38099611 100644
+--- a/module/Makefile.bsd
++++ b/module/Makefile.bsd
+@@ -385,7 +385,6 @@ SRCS+=	abd.c \
+ 	zfs_sa.c \
+ 	zfs_vnops.c \
+ 	zfs_worm.c \
+-	zfs_worm_auto.c \
+ 	zfs_znode.c \
+ 	zil.c \
+ 	zio.c \
+diff --git a/module/os/freebsd/zfs/zfs_vfsops.c b/module/os/freebsd/zfs/zfs_vfsops.c
+index 0212f6fa0..0c898c1e0 100644
+--- a/module/os/freebsd/zfs/zfs_vfsops.c
++++ b/module/os/freebsd/zfs/zfs_vfsops.c
+@@ -58,7 +58,6 @@
+ #include <sys/osd.h>
+ #include <ufs/ufs/quota.h>
+ #include <sys/zfs_quota.h>
+-#include <sys/zfs_worm.h>
+ 
+ #include "zfs_comutil.h"
+ #include "zfs_crrd.h"
+@@ -821,8 +820,6 @@ zfsvfs_init(zfsvfs_t *zfsvfs, objset_t *os)
+ 	zfsvfs->z_max_blksz = SPA_OLD_MAXBLOCKSIZE;
+ 	zfsvfs->z_show_ctldir = ZFS_SNAPDIR_VISIBLE;
+ 	zfsvfs->z_os = os;
+-	zfsvfs->z_worm_scan_txg = 0;
+-	zfsvfs->z_worm_scan_gen++;
+ 
+ 	error = zfs_get_zplprop(os, ZFS_PROP_VERSION, &zfsvfs->z_version);
+ 	if (error != 0)
+@@ -1348,7 +1345,6 @@ zfs_domount(vfs_t *vfsp, char *osname)
+ 
+ 	if (!zfsvfs->z_issnap)
+ 		zfsctl_create(zfsvfs);
+-	zfs_worm_auto_start(zfsvfs);
+ out:
+ 	if (error) {
+ 		dmu_objset_disown(zfsvfs->z_os, B_TRUE, zfsvfs);
+@@ -1790,9 +1786,6 @@ zfs_umount(vfs_t *vfsp, int fflag)
+ 			return (ret);
+ 	}
+ 
+-	/* It may have a vnode of a file, which would be in the way. */
+-	zfs_worm_auto_stop(zfsvfs);
+-
+ 	if (fflag & MS_FORCE) {
+ 		/*
+ 		 * Mark file system as unmounted before calling
+@@ -1808,11 +1801,8 @@ zfs_umount(vfs_t *vfsp, int fflag)
+ 	 * Flush all the files.
+ 	 */
+ 	ret = vflush(vfsp, 0, (fflag & MS_FORCE) ? FORCECLOSE : 0, td);
+-	if (ret != 0) {
+-		if (!(fflag & MS_FORCE))
+-			zfs_worm_auto_start(zfsvfs);
++	if (ret != 0)
+ 		return (ret);
+-	}
+ 	while (taskqueue_cancel(zfsvfs_taskq->tq_queue,
+ 	    &zfsvfs->z_unlinked_drain_task, NULL) != 0)
+ 		taskqueue_drain(zfsvfs_taskq->tq_queue,
+diff --git a/module/os/freebsd/zfs/zfs_vnops_os.c b/module/os/freebsd/zfs/zfs_vnops_os.c
+index 0d163d9f1..480ef49a8 100644
+--- a/module/os/freebsd/zfs/zfs_vnops_os.c
++++ b/module/os/freebsd/zfs/zfs_vnops_os.c
+@@ -365,33 +365,6 @@ zfs_ioctl_worm_commit(vnode_t *vp, uint64_t period, boolean_t append,
+ 	return (zfs_worm_commit(zp, period, append));
+ }
+ 
+-/*
+- * The same for the thread that commits what is not changed any more.  A file
+- * that is open for writing, or mapped, may still be, and is left alone.
+- */
+-int
+-zfs_worm_autocommit_file(znode_t *zp, const zfs_worm_note_t *zwn)
+-{
+-	vnode_t *vp = ZTOV(zp);
+-	int error;
+-
+-	if (vp->v_type != VREG)
+-		return (SET_ERROR(EINVAL));
+-	if ((error = vn_lock(vp, LK_EXCLUSIVE)) != 0)
+-		return (SET_ERROR(EBUSY));
+-
+-	if (vp->v_writecount > 0) {
+-		error = SET_ERROR(EBUSY);
+-	} else {
+-		if (zn_has_cached_data(zp, 0, OFF_MAX))
+-			zn_flush_cached_data(zp, B_TRUE);
+-		error = zfs_worm_autocommit(zp, zwn);
+-	}
+-	VOP_UNLOCK(vp);
+-
+-	return (error);
+-}
+-
+ static int
+ zfs_ioctl_worm(vnode_t *vp, zfs_worm_args_t *args, cred_t *cr)
+ {
+diff --git a/module/os/linux/zfs/zfs_vfsops.c b/module/os/linux/zfs/zfs_vfsops.c
+index 8f3beb512..c1ed9a1f0 100644
+--- a/module/os/linux/zfs/zfs_vfsops.c
++++ b/module/os/linux/zfs/zfs_vfsops.c
+@@ -47,7 +47,6 @@
+ #include <sys/zfs_ctldir.h>
+ #include <sys/zfs_fuid.h>
+ #include <sys/zfs_quota.h>
+-#include <sys/zfs_worm.h>
+ #include <sys/sunddi.h>
+ #include <sys/dmu_objset.h>
+ #include <sys/dsl_dir.h>
+@@ -457,8 +456,6 @@ zfsvfs_init(zfsvfs_t *zfsvfs, objset_t *os)
+ 	zfsvfs->z_max_blksz = SPA_OLD_MAXBLOCKSIZE;
+ 	zfsvfs->z_show_ctldir = ZFS_SNAPDIR_VISIBLE;
+ 	zfsvfs->z_os = os;
+-	zfsvfs->z_worm_scan_txg = 0;
+-	zfsvfs->z_worm_scan_gen++;
+ 
+ 	error = zfs_get_zplprop(os, ZFS_PROP_VERSION, &zfsvfs->z_version);
+ 	if (error == 0)
+@@ -1577,7 +1574,6 @@ zfs_domount(struct super_block *sb, const char *osname,
+ 
+ 	if (!zfsvfs->z_issnap)
+ 		zfsctl_create(zfsvfs);
+-	zfs_worm_auto_start(zfsvfs);
+ 
+ 	zfsvfs->z_arc_prune = arc_add_prune_callback(zpl_prune_sb, sb);
+ out:
+@@ -1618,7 +1614,6 @@ zfs_preumount(struct super_block *sb)
+ 
+ 	/* zfsvfs is NULL when zfs_domount fails during mount */
+ 	if (zfsvfs) {
+-		zfs_worm_auto_stop(zfsvfs);
+ 		zfs_unlinked_drain_stop_wait(zfsvfs);
+ 		zfsctl_destroy(sb->s_fs_info);
+ 		/*
+@@ -1655,7 +1650,6 @@ zfs_umount(struct super_block *sb)
+ 
+ 	if (zfsvfs->z_arc_prune != NULL)
+ 		arc_remove_prune_callback(zfsvfs->z_arc_prune);
+-	zfs_worm_auto_stop(zfsvfs);
+ 	VERIFY0(zfsvfs_teardown(zfsvfs, B_TRUE));
+ 	os = zfsvfs->z_os;
+ 
+diff --git a/module/os/linux/zfs/zpl_file.c b/module/os/linux/zfs/zpl_file.c
+index 3750cd9f8..2352d40ff 100644
+--- a/module/os/linux/zfs/zpl_file.c
++++ b/module/os/linux/zfs/zpl_file.c
+@@ -1379,32 +1379,6 @@ zpl_worm_commit(struct file *filp, uint64_t period, boolean_t append)
+ 	return (err);
+ }
+ 
+-/*
+- * The same for the thread that commits what is not changed any more.  A file
+- * that is open for writing may still be, and is left alone.  This also covers
+- * mappings, as those keep the file open.
+- */
+-int
+-zfs_worm_autocommit_file(znode_t *zp, const zfs_worm_note_t *zwn)
+-{
+-	struct inode *ip = ZTOI(zp);
+-	int error;
+-
+-	if (!S_ISREG(ip->i_mode))
+-		return (SET_ERROR(EINVAL));
+-
+-	/* This is deny_write_access(), which wants a file. */
+-	if (!atomic_dec_unless_positive(&ip->i_writecount))
+-		return (SET_ERROR(EBUSY));
+-
+-	error = -filemap_write_and_wait(ip->i_mapping);
+-	if (error == 0)
+-		error = zfs_worm_autocommit(zp, zwn);
+-
+-	atomic_inc(&ip->i_writecount);
+-	return (error);
+-}
+-
+ static int
+ zpl_ioctl_worm(struct file *filp, void __user *arg)
+ {
+diff --git a/module/zcommon/zfs_prop.c b/module/zcommon/zfs_prop.c
+index b5629104d..ab8df6b2f 100644
+--- a/module/zcommon/zfs_prop.c
++++ b/module/zcommon/zfs_prop.c
+@@ -750,9 +750,6 @@ zfs_prop_init(void)
+ 	zprop_register_number(ZFS_PROP_WORMRETENTIONMAX, "wormretentionmax", 0,
+ 	    PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
+ 	    "<seconds> | none", "WORMRETENTIONMAX", B_FALSE, sfeatures);
+-	zprop_register_number(ZFS_PROP_WORMAUTOCOMMIT, "wormautocommit", 0,
+-	    PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_SNAPSHOT,
+-	    "<seconds>", "WORMAUTOCOMMIT", B_FALSE, sfeatures);
+ 
+ 	/* inherit number properties */
+ 	zprop_register_number(ZFS_PROP_RECORDSIZE, "recordsize",
+diff --git a/module/zfs/dsl_worm.c b/module/zfs/dsl_worm.c
+index 13ca18f41..7396ad84b 100644
+--- a/module/zfs/dsl_worm.c
++++ b/module/zfs/dsl_worm.c
+@@ -360,8 +360,6 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
+ 	    &dws->dws_retention_min)) != 0 ||
+ 	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMRETENTIONMAX,
+ 	    &dws->dws_retention_max)) != 0 ||
+-	    (error = zfs_get_zplprop(os, ZFS_PROP_WORMAUTOCOMMIT,
+-	    &dws->dws_autocommit)) != 0 ||
+ 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_UNTIL,
+ 	    &dws->dws_until)) != 0 ||
+ 	    (error = dsl_worm_state_lookup(os, ZFS_WORM_CUNTIL,
+@@ -403,7 +401,6 @@ dsl_worm_state_get(objset_t *os, dsl_worm_state_t *dws)
+ 	    ZFS_WORM_RETENTION_MAX);
+ 	dws->dws_retention_max = MIN(dws->dws_retention_max,
+ 	    ZFS_WORM_RETENTION_MAX);
+-	dws->dws_autocommit = MIN(dws->dws_autocommit, ZFS_WORM_RETENTION_MAX);
+ 
+ 	return (0);
+ }
+diff --git a/module/zfs/zcp_get.c b/module/zfs/zcp_get.c
+index 61f852a0e..74cbd14bb 100644
+--- a/module/zfs/zcp_get.c
++++ b/module/zfs/zcp_get.c
+@@ -315,7 +315,6 @@ get_special_prop(lua_State *state, dsl_dataset_t *ds, const char *dsname,
+ 	case ZFS_PROP_WORMRETENTION:
+ 	case ZFS_PROP_WORMRETENTIONMIN:
+ 	case ZFS_PROP_WORMRETENTIONMAX:
+-	case ZFS_PROP_WORMAUTOCOMMIT:
+ 		error = dmu_objset_from_ds(ds, &os);
+ 		if (error == 0)
+ 			error = zfs_get_zplprop(os, zfs_prop, &numval);
+diff --git a/module/zfs/zfs_ioctl.c b/module/zfs/zfs_ioctl.c
+index 78bb2ae83..ba480c066 100644
+--- a/module/zfs/zfs_ioctl.c
++++ b/module/zfs/zfs_ioctl.c
+@@ -2674,9 +2674,7 @@ zfs_ioc_objset_zplprops(zfs_cmd_t *zc)
+ 		    (err = nvl_add_zplprop(os, nv,
+ 		    ZFS_PROP_WORMRETENTIONMIN)) == 0 &&
+ 		    (err = nvl_add_zplprop(os, nv,
+-		    ZFS_PROP_WORMRETENTIONMAX)) == 0 &&
+-		    (err = nvl_add_zplprop(os, nv,
+-		    ZFS_PROP_WORMAUTOCOMMIT)) == 0)
++		    ZFS_PROP_WORMRETENTIONMAX)) == 0)
+ 			err = put_nvlist(zc, nv);
+ 		nvlist_free(nv);
+ 	} else {
+@@ -3089,7 +3087,6 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
+ 	case ZFS_PROP_WORMRETENTION:
+ 	case ZFS_PROP_WORMRETENTIONMIN:
+ 	case ZFS_PROP_WORMRETENTIONMAX:
+-	case ZFS_PROP_WORMAUTOCOMMIT:
+ 	{
+ 		zfsvfs_t *zfsvfs;
+ 
+@@ -3100,8 +3097,6 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
+ 		if ((err = zfsvfs_hold(dsname, FTAG, &zfsvfs, B_TRUE)) != 0)
+ 			break;
+ 		err = zfs_worm_set_prop(zfsvfs, prop, intval);
+-		if (err == 0)
+-			zfs_worm_auto_start(zfsvfs);
+ 		zfsvfs_rele(zfsvfs, FTAG);
+ 		break;
+ 	}
+@@ -3762,8 +3757,7 @@ zfs_fill_wormprops(objset_t *os, nvlist_t *createprops, nvlist_t *zplprops)
+ {
+ 	static const zfs_prop_t props[] = {
+ 		ZFS_PROP_WORM, ZFS_PROP_WORMRETENTION,
+-		ZFS_PROP_WORMRETENTIONMIN, ZFS_PROP_WORMRETENTIONMAX,
+-		ZFS_PROP_WORMAUTOCOMMIT
++		ZFS_PROP_WORMRETENTIONMIN, ZFS_PROP_WORMRETENTIONMAX
+ 	};
+ 	int error;
+ 
+diff --git a/module/zfs/zfs_worm.c b/module/zfs/zfs_worm.c
+index d64f27083..84aeecea6 100644
+--- a/module/zfs/zfs_worm.c
++++ b/module/zfs/zfs_worm.c
+@@ -75,8 +75,6 @@
+  *			account in WORM_UNTIL and WORM_CUNTIL.
+  *	WORM_APPEND	a ZAP with the files that can be appended to, for the
+  *			same reason as WORM_FILES
+- *	WORM_PENDING, WORM_SCAN
+- *			see zfs_worm_auto.c
+  */
+ 
+ /*
+@@ -113,9 +111,6 @@ zfs_worm_prop_allowed(const dsl_worm_state_t *dws, zfs_prop_t prop,
+ 	case ZFS_PROP_WORMRETENTIONMAX:
+ 		return (val == 0 || (dws->dws_retention_max != 0 &&
+ 		    val >= dws->dws_retention_max));
+-	case ZFS_PROP_WORMAUTOCOMMIT:
+-		return (dws->dws_autocommit == 0 ||
+-		    (val != 0 && val <= dws->dws_autocommit));
+ 	default:
+ 		return (B_FALSE);
+ 	}
+@@ -1045,45 +1040,6 @@ zfs_worm_admin(znode_t *zp, uint32_t cmd, uint64_t period, cred_t *cr)
+ 	return (error);
+ }
+ 
+-/*
+- * Commit a file that has not been changed since the note was made, with the
+- * default period.  What this returns is only of interest to the thread that
+- * calls it.  It does not wait until the commit is on disk, as nobody was told
+- * that the file is committed: after a crash the note is still there.
+- */
+-int
+-zfs_worm_autocommit(znode_t *zp, const zfs_worm_note_t *zwn)
+-{
+-	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+-	dsl_worm_state_t dws;
+-	zfs_worm_note_t now;
+-	uint64_t txg;
+-	int error;
+-
+-	ZFS_TEARDOWN_ENTER_WRITE(zfsvfs, FTAG);
+-	if (zfsvfs->z_unmounted)
+-		error = SET_ERROR(EIO);
+-	else if ((error = zfs_verify_zp(zp)) == 0 && zfs_worm_frozen(zp))
+-		error = SET_ERROR(EEXIST);
+-	if (error == 0)
+-		error = dsl_worm_state_get(zfsvfs->z_os, &dws);
+-	if (error == 0 && dws.dws_autocommit == 0)
+-		error = SET_ERROR(EBUSY);
+-	if (error == 0) {
+-		now.zwn_size = zp->z_size;
+-		error = sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs),
+-		    now.zwn_ctime, sizeof (now.zwn_ctime));
+-	}
+-	if (error == 0 && !zfs_worm_note_same(&now, zwn))
+-		error = SET_ERROR(ESTALE);
+-	if (error == 0)
+-		error = zfs_worm_commit_impl(zp, 0, B_FALSE, "autocommit",
+-		    &txg);
+-	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
+-
+-	return (error);
+-}
+-
+ /*
+  * Check what comes from userland, so that what is not defined yet can be told
+  * from what was left uninitialized.
+diff --git a/module/zfs/zfs_worm_auto.c b/module/zfs/zfs_worm_auto.c
+deleted file mode 100644
+index bb9565a32..000000000
+--- a/module/zfs/zfs_worm_auto.c
++++ /dev/null
+@@ -1,569 +0,0 @@
+-// SPDX-License-Identifier: CDDL-1.0
+-/*
+- * This file and its contents are supplied under the terms of the
+- * Common Development and Distribution License ("CDDL"), version 1.0.
+- * You may only use this file in accordance with the terms of version
+- * 1.0 of the CDDL.
+- *
+- * A full copy of the text of the CDDL should have accompanied this
+- * source.  A copy of the CDDL is also available via the Internet at
+- * https://opensource.org/license/CDDL-1.0.
+- */
+-
+-/*
+- * Copyright (c) 2026, Showta Ishizaki <zakinko@snowrabbit.org>
+- */
+-
+-#include <sys/dmu.h>
+-#include <sys/dmu_objset.h>
+-#include <sys/dmu_tx.h>
+-#include <sys/dsl_dataset.h>
+-#include <sys/dsl_worm.h>
+-#include <sys/sa.h>
+-#include <sys/spa.h>
+-#include <sys/zap.h>
+-#include <sys/zfeature.h>
+-#include <sys/zfs_vfsops.h>
+-#include <sys/zfs_worm.h>
+-#include <sys/zfs_znode.h>
+-#include <sys/zthr.h>
+-
+-/*
+- * Committing files that are not changed any more
+- * ----------------------------------------------
+- *
+- * With the wormautocommit property, a file is committed once it has not been
+- * changed for that long.  Every mounted filesystem with WORM has a thread for
+- * that, which makes a pass every zfs_worm_autocommit_interval seconds.
+- *
+- * First it looks for the files that may have been changed since the last pass,
+- * which is cheap, as only blocks of dnodes that were written since have to be
+- * read.  For every such file there is a note in WORM_PENDING, with what it
+- * looks like and since when that is so on the WORM clock of the dataset.  The
+- * ctime only serves to tell whether the file was changed.  How long ago that
+- * was does not depend on the system clock, nor on whether the filesystem was
+- * mounted in the meantime.
+- *
+- * Then it commits the files that have been the same for long enough.  Files
+- * that are open for writing are left for a later pass.
+- *
+- * The master node has:
+- *
+- *	WORM_PENDING	the ZAP with the notes, by object number
+- *	WORM_SCAN	the guid of the pool and the txg up to which there are
+- *			notes.  In any other pool the scan starts over.
+- *
+- * Neither is needed to protect anything.
+- */
+-static uint_t zfs_worm_autocommit_interval = 60;
+-
+-/* What to do between entering and leaving the filesystem. */
+-#define	ZFS_WORM_SCAN_BATCH	256
+-#define	ZFS_WORM_DUE_BATCH	64
+-
+-#define	ZFS_WORM_PENDING_INTS	(sizeof (zfs_worm_note_t) / sizeof (uint64_t))
+-
+-typedef struct zfs_worm_auto {
+-	zfsvfs_t	*zwu_zfsvfs;
+-	zthr_t		*zwu_zthr;
+-	uint64_t	zwu_gen;	/* z_worm_scan_gen of this pass */
+-	uint64_t	zwu_pending;	/* object of WORM_PENDING, or zero */
+-	uint64_t	zwu_period;	/* in nanoseconds */
+-	boolean_t	zwu_noted;	/* there are new notes */
+-} zfs_worm_auto_t;
+-
+-/*
+- * Enter the filesystem to continue the pass.  This fails if the filesystem has
+- * been rolled back or received since the pass began.
+- */
+-static int
+-zfs_worm_auto_enter(zfs_worm_auto_t *zwu)
+-{
+-	zfsvfs_t *zfsvfs = zwu->zwu_zfsvfs;
+-	int error;
+-
+-	if (zthr_iscancelled(zwu->zwu_zthr))
+-		return (SET_ERROR(EINTR));
+-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
+-		return (error);
+-	if (zfsvfs->z_worm_scan_gen != zwu->zwu_gen) {
+-		zfs_exit(zfsvfs, FTAG);
+-		return (SET_ERROR(ESTALE));
+-	}
+-
+-	return (0);
+-}
+-
+-static void
+-zfs_worm_auto_exit(zfs_worm_auto_t *zwu)
+-{
+-	zfs_exit(zwu->zwu_zfsvfs, FTAG);
+-}
+-
+-/*
+- * What a file looks like now, without instantiating it.  This fails for what
+- * cannot be committed.
+- */
+-static int
+-zfs_worm_auto_look(zfsvfs_t *zfsvfs, uint64_t obj, zfs_worm_note_t *zwn)
+-{
+-	objset_t *os = zfsvfs->z_os;
+-	dmu_object_info_t doi;
+-	sa_bulk_attr_t bulk[4];
+-	sa_handle_t *hdl;
+-	uint64_t pflags, links;
+-	int count = 0;
+-	int error;
+-
+-	error = dmu_object_info(os, obj, &doi);
+-	if (error != 0)
+-		return (error);
+-	if (doi.doi_type != DMU_OT_PLAIN_FILE_CONTENTS ||
+-	    doi.doi_bonus_type != DMU_OT_SA)
+-		return (SET_ERROR(EINVAL));
+-
+-	error = sa_handle_get(os, obj, NULL, SA_HDL_PRIVATE, &hdl);
+-	if (error != 0)
+-		return (error);
+-	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL, &pflags,
+-	    sizeof (pflags));
+-	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_LINKS(zfsvfs), NULL, &links,
+-	    sizeof (links));
+-	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_CTIME(zfsvfs), NULL,
+-	    zwn->zwn_ctime, sizeof (zwn->zwn_ctime));
+-	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_SIZE(zfsvfs), NULL,
+-	    &zwn->zwn_size, sizeof (zwn->zwn_size));
+-	error = sa_bulk_lookup(hdl, bulk, count);
+-	sa_handle_destroy(hdl);
+-
+-	if (error == 0 && ((pflags & (ZFS_WORM | ZFS_XATTR)) != 0 ||
+-	    links == 0))
+-		error = SET_ERROR(EINVAL);
+-
+-	return (error);
+-}
+-
+-static void
+-zfs_worm_auto_key(uint64_t obj, char *key, size_t size)
+-{
+-	(void) snprintf(key, size, "%llx", (u_longlong_t)obj);
+-}
+-
+-/*
+- * Look up the note of a file.  Notes can come from a stream, so whatever does
+- * not have the right form counts as missing.
+- */
+-static int
+-zfs_worm_auto_lookup(zfs_worm_auto_t *zwu, uint64_t obj, zfs_worm_note_t *zwn)
+-{
+-	char key[20];
+-	int error;
+-
+-	if (zwu->zwu_pending == 0)
+-		return (SET_ERROR(ENOENT));
+-
+-	zfs_worm_auto_key(obj, key, sizeof (key));
+-	error = zap_lookup(zwu->zwu_zfsvfs->z_os, zwu->zwu_pending, key,
+-	    sizeof (uint64_t), ZFS_WORM_PENDING_INTS, zwn);
+-	if (error == EINVAL || error == EOVERFLOW)
+-		error = SET_ERROR(ENOENT);
+-
+-	return (error);
+-}
+-
+-static int
+-zfs_worm_auto_store(zfs_worm_auto_t *zwu, uint64_t obj,
+-    const zfs_worm_note_t *zwn)
+-{
+-	objset_t *os = zwu->zwu_zfsvfs->z_os;
+-	char key[20];
+-	dmu_tx_t *tx;
+-	int error;
+-
+-	zfs_worm_auto_key(obj, key, sizeof (key));
+-
+-	tx = dmu_tx_create(os);
+-	if (zwu->zwu_pending == 0)
+-		dmu_tx_hold_zap(tx, MASTER_NODE_OBJ, B_TRUE,
+-		    ZFS_WORM_PENDING);
+-	dmu_tx_hold_zap(tx, zwu->zwu_pending != 0 ? zwu->zwu_pending :
+-	    DMU_NEW_OBJECT, B_TRUE, NULL);
+-	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+-	if (error != 0) {
+-		dmu_tx_abort(tx);
+-		return (error);
+-	}
+-
+-	if (zwu->zwu_pending == 0) {
+-		uint64_t pending = zap_create(os, DMU_OTN_ZAP_ENC_METADATA,
+-		    DMU_OT_NONE, 0, tx);
+-
+-		error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_PENDING,
+-		    sizeof (pending), 1, &pending, tx);
+-		if (error == 0)
+-			zwu->zwu_pending = pending;
+-	}
+-	if (error == 0) {
+-		error = zap_update(os, zwu->zwu_pending, key,
+-		    sizeof (uint64_t), ZFS_WORM_PENDING_INTS, zwn, tx);
+-	}
+-	dmu_tx_commit(tx);
+-
+-	return (error);
+-}
+-
+-static void
+-zfs_worm_auto_drop(zfs_worm_auto_t *zwu, uint64_t obj)
+-{
+-	objset_t *os = zwu->zwu_zfsvfs->z_os;
+-	char key[20];
+-	dmu_tx_t *tx;
+-
+-	zfs_worm_auto_key(obj, key, sizeof (key));
+-
+-	tx = dmu_tx_create(os);
+-	dmu_tx_hold_zap(tx, zwu->zwu_pending, B_FALSE, key);
+-	if (dmu_tx_assign(tx, DMU_TX_WAIT) != 0) {
+-		dmu_tx_abort(tx);
+-		return;
+-	}
+-	(void) zap_remove(os, zwu->zwu_pending, key, tx);
+-	dmu_tx_commit(tx);
+-}
+-
+-/*
+- * Make a note of a file that may have been changed, unless there already is
+- * one that says the same.
+- */
+-static int
+-zfs_worm_auto_note(zfs_worm_auto_t *zwu, uint64_t obj)
+-{
+-	zfsvfs_t *zfsvfs = zwu->zwu_zfsvfs;
+-	zfs_worm_note_t new, old;
+-	int error;
+-
+-	if (zfs_worm_auto_look(zfsvfs, obj, &new) != 0)
+-		return (0);
+-
+-	error = zfs_worm_auto_lookup(zwu, obj, &old);
+-	if (error == 0 && zfs_worm_note_same(&new, &old))
+-		return (0);
+-	if (error != 0 && error != ENOENT)
+-		return (error);
+-
+-	new.zwn_clock = dsl_worm_clock(dmu_objset_ds(zfsvfs->z_os));
+-	zwu->zwu_noted = B_TRUE;
+-
+-	return (zfs_worm_auto_store(zwu, obj, &new));
+-}
+-
+-/*
+- * The txg up to which there are notes.
+- */
+-static uint64_t
+-zfs_worm_auto_scan_txg(zfsvfs_t *zfsvfs)
+-{
+-	uint64_t scan[2];
+-
+-	if (zfsvfs->z_worm_scan_txg == 0 &&
+-	    zap_lookup(zfsvfs->z_os, MASTER_NODE_OBJ, ZFS_WORM_SCAN,
+-	    sizeof (scan[0]), ARRAY_SIZE(scan), scan) == 0 &&
+-	    scan[0] == spa_guid(dmu_objset_spa(zfsvfs->z_os)))
+-		zfsvfs->z_worm_scan_txg = scan[1];
+-
+-	return (zfsvfs->z_worm_scan_txg);
+-}
+-
+-/*
+- * Remember up to where there are notes.  When there was nothing to note this
+- * is not stored, or an idle filesystem would be written to forever.
+- */
+-static int
+-zfs_worm_auto_scan_done(zfs_worm_auto_t *zwu, uint64_t txg)
+-{
+-	zfsvfs_t *zfsvfs = zwu->zwu_zfsvfs;
+-	objset_t *os = zfsvfs->z_os;
+-	uint64_t scan[2] = { spa_guid(dmu_objset_spa(os)), txg };
+-	dmu_tx_t *tx;
+-	int error;
+-
+-	zfsvfs->z_worm_scan_txg = txg;
+-	if (!zwu->zwu_noted)
+-		return (0);
+-
+-	tx = dmu_tx_create(os);
+-	dmu_tx_hold_zap(tx, MASTER_NODE_OBJ, B_TRUE, ZFS_WORM_SCAN);
+-	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+-	if (error != 0) {
+-		dmu_tx_abort(tx);
+-		return (error);
+-	}
+-	error = zap_update(os, MASTER_NODE_OBJ, ZFS_WORM_SCAN,
+-	    sizeof (scan[0]), ARRAY_SIZE(scan), scan, tx);
+-	dmu_tx_commit(tx);
+-
+-	return (error);
+-}
+-
+-/*
+- * Make notes of everything that was changed since the last pass.
+- */
+-static int
+-zfs_worm_auto_scan(zfs_worm_auto_t *zwu)
+-{
+-	zfsvfs_t *zfsvfs = zwu->zwu_zfsvfs;
+-	uint64_t obj = 0, from = 0, to = 0;
+-	boolean_t done = B_FALSE;
+-	int error = 0;
+-
+-	while (error == 0 && !done) {
+-		if ((error = zfs_worm_auto_enter(zwu)) != 0)
+-			return (error);
+-
+-		if (to == 0) {
+-			/*
+-			 * Of what is on disk now nothing is missed.  The rest
+-			 * is for the next pass.
+-			 */
+-			to = spa_last_synced_txg(dmu_objset_spa(zfsvfs->z_os));
+-			from = zfs_worm_auto_scan_txg(zfsvfs);
+-		}
+-
+-		for (int i = 0; error == 0 && i < ZFS_WORM_SCAN_BATCH; i++) {
+-			error = dmu_object_next(zfsvfs->z_os, &obj, B_FALSE,
+-			    from);
+-			if (error == 0)
+-				error = zfs_worm_auto_note(zwu, obj);
+-			else if (error == ESRCH)
+-				done = B_TRUE;
+-		}
+-		if (done)
+-			error = zfs_worm_auto_scan_done(zwu, to);
+-
+-		zfs_worm_auto_exit(zwu);
+-	}
+-
+-	return (error);
+-}
+-
+-/*
+- * Collect some files whose time has come.  Returns how many there are.
+- */
+-static uint_t
+-zfs_worm_auto_due(zfs_worm_auto_t *zwu, uint64_t *cookie, uint64_t *objs)
+-{
+-	objset_t *os = zwu->zwu_zfsvfs->z_os;
+-	uint64_t clock = dsl_worm_clock(dmu_objset_ds(os));
+-	zap_attribute_t *za = zap_attribute_alloc();
+-	zfs_worm_note_t zwn;
+-	zap_cursor_t zc;
+-	uint64_t obj;
+-	uint_t count = 0;
+-
+-	for (zap_cursor_init_serialized(&zc, os, zwu->zwu_pending, *cookie);
+-	    count < ZFS_WORM_DUE_BATCH && zap_cursor_retrieve(&zc, za) == 0;
+-	    zap_cursor_advance(&zc)) {
+-		obj = zfs_strtonum(za->za_name, NULL);
+-		if (zfs_worm_auto_lookup(zwu, obj, &zwn) == 0 &&
+-		    zwn.zwn_clock <= clock &&
+-		    clock - zwn.zwn_clock >= zwu->zwu_period)
+-			objs[count++] = obj;
+-	}
+-	*cookie = zap_cursor_serialize(&zc);
+-	zap_cursor_fini(&zc);
+-	zap_attribute_free(za);
+-
+-	return (count);
+-}
+-
+-/*
+- * Commit a file, and drop the note unless it makes sense to try again.  If the
+- * file cannot be committed as it is, a change of it leads to a new note.
+- */
+-static int
+-zfs_worm_auto_commit(zfs_worm_auto_t *zwu, uint64_t obj)
+-{
+-	zfsvfs_t *zfsvfs = zwu->zwu_zfsvfs;
+-	zfs_worm_note_t zwn;
+-	znode_t *zp;
+-	int error;
+-
+-	if ((error = zfs_worm_auto_enter(zwu)) != 0)
+-		return (error);
+-	if ((error = zfs_worm_auto_lookup(zwu, obj, &zwn)) != 0) {
+-		zfs_worm_auto_exit(zwu);
+-		return (0);
+-	}
+-	error = zfs_zget(zfsvfs, obj, &zp);
+-	zfs_worm_auto_exit(zwu);
+-
+-	if (error == 0) {
+-		error = zfs_worm_autocommit_file(zp, &zwn);
+-		zrele(zp);
+-	}
+-
+-	switch (error) {
+-	case EBUSY:
+-	case EIO:
+-	case EDQUOT:
+-	case ENOSPC:
+-	case EROFS:
+-		return (0);
+-	default:
+-		break;
+-	}
+-
+-	if ((error = zfs_worm_auto_enter(zwu)) != 0)
+-		return (error);
+-	zfs_worm_auto_drop(zwu, obj);
+-	zfs_worm_auto_exit(zwu);
+-
+-	return (0);
+-}
+-
+-static int
+-zfs_worm_auto_commit_due(zfs_worm_auto_t *zwu)
+-{
+-	uint64_t *objs;
+-	uint64_t cookie = 0;
+-	uint_t count;
+-	int error;
+-
+-	if (zwu->zwu_pending == 0)
+-		return (0);
+-
+-	objs = kmem_alloc(ZFS_WORM_DUE_BATCH * sizeof (uint64_t), KM_SLEEP);
+-	do {
+-		if ((error = zfs_worm_auto_enter(zwu)) != 0)
+-			break;
+-		count = zfs_worm_auto_due(zwu, &cookie, objs);
+-		zfs_worm_auto_exit(zwu);
+-
+-		for (uint_t i = 0; error == 0 && i < count; i++)
+-			error = zfs_worm_auto_commit(zwu, objs[i]);
+-	} while (error == 0 && count == ZFS_WORM_DUE_BATCH);
+-	kmem_free(objs, ZFS_WORM_DUE_BATCH * sizeof (uint64_t));
+-
+-	return (error);
+-}
+-
+-/*
+- * Set up a pass.  This fails if there is nothing to be done.
+- */
+-static int
+-zfs_worm_auto_begin(zfs_worm_auto_t *zwu)
+-{
+-	zfsvfs_t *zfsvfs = zwu->zwu_zfsvfs;
+-	dsl_worm_state_t dws;
+-	dmu_object_info_t doi;
+-	int error;
+-
+-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
+-		return (error);
+-
+-	zwu->zwu_gen = zfsvfs->z_worm_scan_gen;
+-	zwu->zwu_noted = B_FALSE;
+-
+-	if (zfs_is_readonly(zfsvfs) || !zfsvfs->z_use_sa)
+-		error = SET_ERROR(EROFS);
+-	if (error == 0)
+-		error = dsl_worm_state_get(zfsvfs->z_os, &dws);
+-	if (error == 0 && (dws.dws_mode == ZFS_WORM_OFF ||
+-	    dws.dws_autocommit == 0 || dsl_worm_state_unknown(&dws) ||
+-	    MAX(dws.dws_retention, dws.dws_retention_min) == 0))
+-		error = SET_ERROR(ENOTSUP);
+-	if (error != 0)
+-		goto out;
+-
+-	zwu->zwu_period = SEC2NSEC(dws.dws_autocommit);
+-	error = zap_lookup(zfsvfs->z_os, MASTER_NODE_OBJ, ZFS_WORM_PENDING,
+-	    sizeof (uint64_t), 1, &zwu->zwu_pending);
+-	if (error == ENOENT) {
+-		zwu->zwu_pending = 0;
+-		error = 0;
+-	} else if (error == 0) {
+-		error = dmu_object_info(zfsvfs->z_os, zwu->zwu_pending, &doi);
+-		if (error == 0 && doi.doi_type != DMU_OTN_ZAP_ENC_METADATA)
+-			error = SET_ERROR(EINVAL);
+-	}
+-out:
+-	zfs_exit(zfsvfs, FTAG);
+-	return (error);
+-}
+-
+-static boolean_t
+-zfs_worm_auto_checkfunc(void *arg, zthr_t *zthr)
+-{
+-	zfs_worm_auto_t *zwu = arg;
+-	zfsvfs_t *zfsvfs = zwu->zwu_zfsvfs;
+-
+-	(void) zthr;
+-	return (gethrtime() - zfsvfs->z_worm_auto_time >=
+-	    SEC2NSEC((hrtime_t)zfs_worm_autocommit_interval));
+-}
+-
+-static void
+-zfs_worm_auto_func(void *arg, zthr_t *zthr)
+-{
+-	zfs_worm_auto_t *zwu = arg;
+-	fstrans_cookie_t cookie = spl_fstrans_mark();
+-
+-	zwu->zwu_zthr = zthr;
+-	if (zfs_worm_auto_begin(zwu) == 0 && zfs_worm_auto_scan(zwu) == 0)
+-		(void) zfs_worm_auto_commit_due(zwu);
+-	zwu->zwu_zfsvfs->z_worm_auto_time = gethrtime();
+-
+-	spl_fstrans_unmark(cookie);
+-}
+-
+-/*
+- * Start the thread of a mounted filesystem, if it has WORM.
+- */
+-void
+-zfs_worm_auto_start(zfsvfs_t *zfsvfs)
+-{
+-	zfs_worm_auto_t *zwu;
+-
+-	if (zfsvfs->z_issnap || zfsvfs->z_use_hold ||
+-	    !spa_writeable(dmu_objset_spa(zfsvfs->z_os)) ||
+-	    !dsl_dataset_feature_is_active(dmu_objset_ds(zfsvfs->z_os),
+-	    SPA_FEATURE_WORM))
+-		return;
+-
+-	mutex_enter(&zfsvfs->z_lock);
+-	if (zfsvfs->z_worm_auto != NULL) {
+-		mutex_exit(&zfsvfs->z_lock);
+-		return;
+-	}
+-
+-	zwu = kmem_zalloc(sizeof (*zwu), KM_SLEEP);
+-	zwu->zwu_zfsvfs = zfsvfs;
+-	zfsvfs->z_worm_auto_time = gethrtime();
+-	zfsvfs->z_worm_auto = zwu;
+-	zwu->zwu_zthr = zthr_create_timer("z_worm_auto",
+-	    zfs_worm_auto_checkfunc, zfs_worm_auto_func, zwu,
+-	    SEC2NSEC((hrtime_t)MAX(zfs_worm_autocommit_interval, 1)) / 4,
+-	    minclsyspri);
+-	mutex_exit(&zfsvfs->z_lock);
+-}
+-
+-/*
+- * Stop the thread, before the filesystem is unmounted.  It must not have a
+- * reference to any file by then.
+- */
+-void
+-zfs_worm_auto_stop(zfsvfs_t *zfsvfs)
+-{
+-	zfs_worm_auto_t *zwu = zfsvfs->z_worm_auto;
+-
+-	if (zwu == NULL)
+-		return;
+-
+-	zthr_cancel(zwu->zwu_zthr);
+-	zthr_destroy(zwu->zwu_zthr);
+-	zfsvfs->z_worm_auto = NULL;
+-	kmem_free(zwu, sizeof (*zwu));
+-}
+-
+-ZFS_MODULE_PARAM(zfs, zfs_, worm_autocommit_interval, UINT, ZMOD_RW,
+-	"How often to look for WORM files to commit (in seconds)");
+diff --git a/module/zfs/zfs_znode.c b/module/zfs/zfs_znode.c
+index 8c4b0c870..2fd16518c 100644
+--- a/module/zfs/zfs_znode.c
++++ b/module/zfs/zfs_znode.c
+@@ -427,7 +427,6 @@ zfs_get_zplprop(objset_t *os, zfs_prop_t prop, uint64_t *value)
+ 		case ZFS_PROP_WORMRETENTION:
+ 		case ZFS_PROP_WORMRETENTIONMIN:
+ 		case ZFS_PROP_WORMRETENTIONMAX:
+-		case ZFS_PROP_WORMAUTOCOMMIT:
+ 			*value = 0;
+ 			return (0);
+ 		default:
+diff --git a/tests/runfiles/common.run b/tests/runfiles/common.run
+index beae2f949..f0410df6a 100644
+--- a/tests/runfiles/common.run
++++ b/tests/runfiles/common.run
+@@ -1275,7 +1275,7 @@ tests = ['write_dirs_001_pos', 'write_dirs_002_pos']
+ tags = ['functional', 'write_dirs']
+ 
+ [tests/functional/worm]
+-tests = ['worm_append', 'worm_autocommit', 'worm_checkpoint', 'worm_clock',
++tests = ['worm_append', 'worm_checkpoint', 'worm_clock',
+     'worm_commit', 'worm_dataset', 'worm_event', 'worm_fingerprint',
+     'worm_hold', 'worm_lock', 'worm_log', 'worm_modify', 'worm_open',
+     'worm_props', 'worm_recv', 'worm_refused', 'worm_remove', 'worm_rename',
+diff --git a/tests/zfs-tests/callbacks/zfs_hygiene.py b/tests/zfs-tests/callbacks/zfs_hygiene.py
+index ef68e5ab4..1b9c79215 100755
+--- a/tests/zfs-tests/callbacks/zfs_hygiene.py
++++ b/tests/zfs-tests/callbacks/zfs_hygiene.py
+@@ -149,7 +149,7 @@ NOT_INHERITED = {
+                      'defaultprojectquota defaultuserobjquota '
+                      'defaultgroupobjquota defaultprojectobjquota '
+                      'wormretention wormretentionmin '
+-                     'wormretentionmax wormautocommit').split(),
++                     'wormretentionmax').split(),
+                     '0'),
+     **dict.fromkeys(('filesystem_limit snapshot_limit keylocation context '
+                      'fscontext defcontext rootcontext').split(), 'none')}
+diff --git a/tests/zfs-tests/include/tunables.cfg b/tests/zfs-tests/include/tunables.cfg
+index 388aea44b..36b47111a 100644
+--- a/tests/zfs-tests/include/tunables.cfg
++++ b/tests/zfs-tests/include/tunables.cfg
+@@ -141,7 +141,6 @@ BCLONE_STRICT_PROPERTIES	bclone_strict_properties	zfs_bclone_strict_properties
+ BCLONE_WAIT_DIRTY		bclone_wait_dirty		zfs_bclone_wait_dirty
+ DIO_ENABLED			dio_enabled			zfs_dio_enabled
+ DIO_STRICT			dio_strict			zfs_dio_strict
+-WORM_AUTOCOMMIT_INTERVAL	worm_autocommit_interval	zfs_worm_autocommit_interval
+ WORM_LOG_MAX_BYTES		worm_log_max_bytes		zfs_worm_log_max_bytes
+ XATTR_COMPAT			xattr_compat			zfs_xattr_compat
+ ZAP_MICRO_MAX_SIZE		zap_micro_max_size		zap_micro_max_size
+diff --git a/tests/zfs-tests/tests/Makefile.am b/tests/zfs-tests/tests/Makefile.am
+index 829af1a1a..4396c8d0d 100644
+--- a/tests/zfs-tests/tests/Makefile.am
++++ b/tests/zfs-tests/tests/Makefile.am
+@@ -2742,7 +2742,6 @@ ZTS_SCRIPT_FILES = \
+ 	functional/worm/cleanup.ksh \
+ 	functional/worm/setup.ksh \
+ 	functional/worm/worm_append.ksh \
+-	functional/worm/worm_autocommit.ksh \
+ 	functional/worm/worm_checkpoint.ksh \
+ 	functional/worm/worm_clock.ksh \
+ 	functional/worm/worm_commit.ksh \
+diff --git a/tests/zfs-tests/tests/functional/worm/worm_autocommit.ksh b/tests/zfs-tests/tests/functional/worm/worm_autocommit.ksh
+deleted file mode 100755
+index c47b9b840..000000000
+--- a/tests/zfs-tests/tests/functional/worm/worm_autocommit.ksh
++++ /dev/null
+@@ -1,150 +0,0 @@
+-#!/bin/ksh -p
+-# SPDX-License-Identifier: CDDL-1.0
+-#
+-# This file and its contents are supplied under the terms of the
+-# Common Development and Distribution License ("CDDL"), version 1.0.
+-# You may only use this file in accordance with the terms of version
+-# 1.0 of the CDDL.
+-#
+-# A full copy of the text of the CDDL should have accompanied this
+-# source.  A copy of the CDDL is also available via the Internet at
+-# https://opensource.org/license/CDDL-1.0.
+-#
+-
+-#
+-# Copyright (c) 2026, Showta Ishizaki <zakinko@snowrabbit.org>
+-#
+-
+-. $STF_SUITE/tests/functional/worm/worm.kshlib
+-
+-#
+-# DESCRIPTION:
+-#	With wormautocommit set, files are committed when they have not been
+-#	changed for that long.
+-#
+-# STRATEGY:
+-#	1. Check that a file is committed, but not while it is being changed,
+-#	   open for writing, or has a second link
+-#	2. Check that nothing happens while there is no period to retain it for,
+-#	   or while the property is off
+-#	3. Check that the time goes on in the notes over an export, and that a
+-#	   file which was there before the property was set is committed too
+-#	4. Check that a rollback does not make it miss a file
+-#	5. Check what can be done with the property in compliance mode
+-#
+-
+-verify_runnable "global"
+-
+-typeset POOL=${TESTPOOL}auto
+-typeset FS=$POOL/fs
+-typeset DIR=/$POOL/fs
+-typeset writer=""
+-
+-function cleanup
+-{
+-	[[ -n $writer ]] && kill $writer
+-	worm_pool_destroy $POOL
+-	log_must restore_tunable WORM_AUTOCOMMIT_INTERVAL
+-}
+-
+-function wait_committed # path
+-{
+-	typeset i
+-
+-	for i in {1..60}; do
+-		[[ $(worm_state $1) == "retained" ]] && return
+-		sleep 1
+-	done
+-	log_fail "$1 was not committed"
+-}
+-
+-function not_committed # path
+-{
+-	log_must test "$(worm_state $1)" = "-"
+-}
+-
+-log_onexit cleanup
+-log_assert "Files are committed when they are not changed any more"
+-
+-log_must save_tunable WORM_AUTOCOMMIT_INTERVAL
+-log_must set_tunable32 WORM_AUTOCOMMIT_INTERVAL 1
+-
+-worm_pool_create $POOL -O mountpoint=/$POOL
+-log_must zfs create $FS
+-worm_mkfile $DIR/before
+-log_must zfs set worm=enterprise $FS
+-log_must zfs set wormautocommit=5 $FS
+-
+-# There is no period yet.
+-sleep 10
+-not_committed $DIR/before
+-log_must zfs set wormretention=3600 $FS
+-
+-worm_mkfile $DIR/idle
+-worm_mkfile $DIR/linked
+-log_must ln $DIR/linked $DIR/linked2
+-worm_mkfile $DIR/open
+-worm_mkfile $DIR/busy
+-exec 9>>$DIR/open
+-(while :; do echo x >>$DIR/busy; sleep 1; done) &
+-writer=$!
+-
+-wait_committed $DIR/idle
+-wait_committed $DIR/before
+-log_must test $(worm_remaining $DIR/idle) -gt 3500
+-log_mustnot worm_try unlink $DIR/idle
+-sleep 8
+-not_committed $DIR/busy
+-not_committed $DIR/open
+-not_committed $DIR/linked
+-
+-# When what was in the way is gone they get committed.
+-kill $writer
+-writer=""
+-exec 9>&-
+-log_must rm $DIR/linked2
+-wait_committed $DIR/busy
+-wait_committed $DIR/open
+-wait_committed $DIR/linked
+-
+-# It does not extend what is already committed.
+-worm_mkcommitted $DIR/manual 7200
+-sleep 10
+-log_must test $(worm_remaining $DIR/manual) -gt 7000
+-
+-# The time that has passed is not forgotten.
+-log_must zfs set wormautocommit=30 $FS
+-worm_mkfile $DIR/export
+-sleep 25
+-not_committed $DIR/export
+-log_must zpool export $POOL
+-log_must zpool import -d $TEST_BASE_DIR $POOL
+-typeset -i start=$SECONDS
+-wait_committed $DIR/export
+-log_must test $((SECONDS - start)) -lt 25
+-
+-# A rollback takes back notes too.
+-log_must zfs set worm=off $FS
+-log_must zfs destroy -r $FS
+-log_must zfs create -o worm=enterprise -o wormretention=3600 \
+-    -o wormautocommit=8 $FS
+-worm_mkfile $DIR/rolled
+-log_must zfs snapshot $FS@snap
+-sleep 4
+-log_must zfs rollback $FS@snap
+-wait_committed $DIR/rolled
+-
+-# Turned off, nothing is committed.
+-log_must zfs set wormautocommit=0 $FS
+-worm_mkfile $DIR/off
+-sleep 12
+-not_committed $DIR/off
+-
+-log_must zfs set wormautocommit=100000 $FS
+-log_must zfs set worm=compliance $FS
+-log_mustnot zfs set wormautocommit=0 $FS
+-log_mustnot zfs set wormautocommit=100001 $FS
+-log_must zfs set wormautocommit=99999 $FS
+-log_must test $(get_prop wormautocommit $FS) -eq 99999
+-
+-log_pass "Files are committed when they are not changed any more"

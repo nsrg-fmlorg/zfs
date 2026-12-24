@@ -1,0 +1,134 @@
+name: worm
+
+on:
+  push:
+    branches: [worm-ci]
+
+concurrency:
+  group: worm-ci
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu24, freebsd15-2r]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+    - uses: actions/checkout@v6
+    - name: Setup
+      run: |
+        mkdir -p $RUNNER_TEMP/out
+        .github/workflows/scripts/qemu-1-setup.sh >$RUNNER_TEMP/out/setup.txt 2>&1 || { tail -40 $RUNNER_TEMP/out/setup.txt; exit 1; }
+    - name: Start
+      run: |
+        .github/workflows/scripts/qemu-2-start.sh ${{ matrix.os }} >$RUNNER_TEMP/out/start.txt 2>&1 || { tail -40 $RUNNER_TEMP/out/start.txt; exit 1; }
+    - name: Dependencies
+      run: |
+        .github/workflows/scripts/qemu-3-deps.sh --poweroff ${{ matrix.os }} >$RUNNER_TEMP/out/deps.txt 2>&1 || { tail -40 $RUNNER_TEMP/out/deps.txt; exit 1; }
+    - name: Build
+      timeout-minutes: 40
+      run: |
+        sed -i 's/run gmake -j/run gmake -k -j/' .github/workflows/scripts/qemu-4-build-vm.sh
+        .github/workflows/scripts/qemu-4-build.sh --poweroff --enable-debug ${{ matrix.os }} >$RUNNER_TEMP/out/make.txt 2>&1 || { grep -aA6 -E '[ :]error: |ERROR:|undefined (sym|ref)' $RUNNER_TEMP/out/make.txt | head -200; exit 1; }
+    - name: Machines
+      timeout-minutes: 10
+      run: .github/workflows/scripts/qemu-5-setup.sh
+    - name: Tests
+      env:
+        OS: ${{ matrix.os }}
+      run: |
+        bash .github/worm-run.sh 1 2 & a=$!
+        bash .github/worm-run.sh 2 2 & b=$!
+        rv=0; wait $a || rv=1; wait $b || rv=1; exit $rv
+      shell: bash {0}
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: out-${{ matrix.os }}
+        path: ${{ runner.temp }}/out
+        retention-days: 3
+
+  style:
+    if: ${{ true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 40
+    - name: Dependencies
+      run: |
+        T=$RUNNER_TEMP; mkdir -p $T/out
+        ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu24 >$T/deps.txt 2>&1 || { tail -40 $T/deps.txt; exit 1; }
+        sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck python3-flake8 flake8 >/dev/null
+    - name: Build
+      run: |
+        T=$RUNNER_TEMP
+        ./autogen.sh >/dev/null 2>&1
+        ./configure --prefix=/usr --enable-debug >$T/configure.txt 2>&1 || { tail -40 $T/configure.txt; exit 1; }
+        make -k -j$(nproc) >$T/out/make-style.txt 2>&1 || { grep -A6 -E 'error[: ]|ERROR:|undefined' $T/out/make-style.txt | head -200; exit 1; }
+    - name: Checkstyle
+      run: |
+        T=$RUNNER_TEMP; mv .github/*.py $T/
+        make -k -j$(nproc) --no-print-directory --silent checkstyle >$T/out/cs.txt 2>&1 || { grep -v 'file format elf64' $T/out/cs.txt | tail -60; exit 1; }
+    - name: ABI
+      if: success() || failure()
+      run: |
+        # what differs from the ABI of the base, as made by the same tools
+        T=$RUNNER_TEMP; mkdir -p $T/abi/new $T/abi/old
+        abi() {
+          docker run --rm -v "$PWD:/source" ghcr.io/openzfs/libabigail make storeabi >$T/abi.txt 2>&1 || { tail -20 $T/abi.txt; exit 1; }
+          sudo chown -R $(id -u) lib
+          for f in $(git ls-files 'lib/*.abi'); do cp $f $1/$(basename $f); done
+          git checkout -- 'lib/*.abi'
+        }
+        abi $T/abi/new
+        base=$(git log --format=%H --grep='^Add the worm feature flag' | tail -1)
+        git checkout -q -f $base^
+        ./autogen.sh >/dev/null 2>&1
+        ./configure --prefix=/usr --enable-debug --with-config=user >$T/configure.txt 2>&1
+        make -j$(nproc) >$T/m.txt 2>&1 || { tail -20 $T/m.txt; exit 1; }
+        abi $T/abi/old
+        cp -r $T/abi $T/out/
+        diff -ru $T/abi/old $T/abi/new | grep -c '^[-+]' || true
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: style
+        path: ${{ runner.temp }}/out
+        retention-days: 3
+
+  commits:
+    if: ${{ true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 40
+    - name: Dependencies
+      run: |
+        T=$RUNNER_TEMP; mkdir -p $T/out
+        ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu24 >$T/deps.txt 2>&1 || { tail -40 $T/deps.txt; exit 1; }
+    - name: Build every commit
+      run: |
+        T=$RUNNER_TEMP; rv=0; cp .github/noauto.patch $T/
+        base=$(git log --format=%H --grep='^Add the worm feature flag' | tail -1)
+        for c in $base $(git rev-list --reverse $base..HEAD~1); do
+          git checkout -q -f $c
+          ./autogen.sh >/dev/null 2>&1
+          ./configure -C --prefix=/usr --enable-debug >$T/configure.txt 2>&1 || { tail -40 $T/configure.txt; exit 1; }
+          if make -k -j$(nproc) >$T/m.txt 2>&1; then echo "ok $(git log -1 --format=%s)"; else
+            rv=1; echo "BROKEN $(git log -1 --format=%s)"
+            grep -A3 -E 'error[: ]|ERROR:|undefined' $T/m.txt | head -30
+          fi
+        done
+        # autocommit can be taken out
+        git apply $T/noauto.patch
+        ./autogen.sh >/dev/null 2>&1; ./configure -C --prefix=/usr --enable-debug >$T/configure.txt 2>&1
+        if make -k -j$(nproc) >$T/m.txt 2>&1; then echo "ok Without autocommit"; else rv=1; echo "BROKEN Without autocommit"; grep -A3 -E 'error[: ]|ERROR:|undefined' $T/m.txt | head -30; fi
+        exit $rv
+      shell: bash {0}
