@@ -1,0 +1,27 @@
+#!/bin/busybox sh
+export PATH=/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/shm
+ln -sf /proc/mounts /etc/mtab
+mount -t tmpfs shm /dev/shm
+while read -r m; do
+	insmod "$m" || echo "INIT insmod $m failed"
+done </etc/insmod
+echo 1 >/proc/sys/kernel/panic_on_oops
+ip link set lo up
+for a in $(cat /proc/cmdline); do
+	case $a in
+	ip1=*) ip addr add "${a#ip1=}/24" dev eth1; ip link set eth1 up ;;
+	esac
+done
+ip addr add 10.0.2.15/24 dev eth0
+ip link set eth0 up
+mknod /dev/zfs c 10 249 2>/dev/null
+echo 1 >/sys/module/zfs/parameters/zfs_txg_timeout
+socat TCP-LISTEN:9001,fork,reuseaddr EXEC:/bin/serve \
+    2>/run/serve.log &
+echo INIT ready
+# Run what the harness sends, one shell per connection.
+exec socat -t 300 TCP-LISTEN:9000,fork,reuseaddr EXEC:"/bin/sh",stderr

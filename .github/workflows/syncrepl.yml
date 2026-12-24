@@ -1,0 +1,219 @@
+name: syncrepl
+
+on:
+  push:
+    branches: [syncrepl-ci]
+
+concurrency:
+  group: syncrepl
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  two-vms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install dependencies
+      timeout-minutes: 15
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -qy --no-install-recommends \
+            build-essential autoconf automake libtool gawk bison flex \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev \
+            libssl-dev libtirpc-dev libudev-dev uuid-dev zlib1g-dev \
+            libpam0g-dev libcurl4-openssl-dev gettext \
+            python3-dev python3-cffi python3-setuptools python3-packaging \
+            mandoc shellcheck devscripts pax-utils cppcheck \
+            linux-image-generic linux-headers-generic \
+            qemu-system-x86 busybox-static socat cpio zstd kmod \
+            procps iputils-ping
+        sudo udevadm control --reload || true
+        sudo chmod 666 /dev/kvm
+    - name: Configure
+      run: |
+        python3 .github/syncrepl/debug.patch.py
+        rel=$(ls /usr/src | sed -n 's/^linux-headers-\(.*-generic\)$/\1/p' |
+            sort -V | tail -1)
+        echo "rel=$rel" | tee -a "$GITHUB_ENV"
+        ./autogen.sh >/dev/null 2>&1
+        ./configure --enable-debug --prefix=/usr --libdir=/usr/lib \
+            --with-linux="/usr/src/linux-headers-$rel" >configure.log ||
+            { tail -30 configure.log config.log; exit 1; }
+    - name: Build
+      run: |
+        make -k -j"$(nproc)" --no-print-directory --silent 2>&1 |
+            grep -Ev '^  (CC|CCLD|LD|AR|GEN|MODPOST|BTF|CPPAS|OBJTOOL)' | tail -150
+        exit "${PIPESTATUS[0]}"
+    - name: Make the initrd
+      run: |
+        sudo make install --silent >/dev/null
+        # Ubuntu has its own zfs.ko, which modprobe would find first.
+        sudo find "/lib/modules/$rel/kernel" \( -name 'zfs.ko*' -o \
+            -name 'spl.ko*' \) -print -delete
+        sudo depmod "$rel"
+        sudo ldconfig
+        sudo cp "/boot/vmlinuz-$rel" vmlinuz
+        sudo chmod 644 vmlinuz
+        sudo .github/syncrepl/mkinitrd.sh "$rel" "$PWD/initrd.gz"
+    - name: Test
+      timeout-minutes: 50
+      run: .github/syncrepl/test.sh "$PWD/vmlinuz" "$PWD/initrd.gz" "$PWD/run"
+    - name: Style
+      if: ${{ !cancelled() }}
+      run: |
+        make --no-print-directory --silent cstyle mancheck
+    - name: Keep the consoles
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: consoles
+        path: run/*-console.log
+
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install dependencies
+      timeout-minutes: 15
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -qy --no-install-recommends \
+            build-essential autoconf automake libtool gawk bison flex \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev \
+            libssl-dev libtirpc-dev libudev-dev uuid-dev zlib1g-dev \
+            libpam0g-dev libcurl4-openssl-dev gettext \
+            python3-dev python3-cffi python3-setuptools python3-packaging \
+            ksh fio sysstat acl attr lsscsi parted bc xxhash dbench \
+            pamtester samba rng-tools-debian mdadm nfs-kernel-server \
+            "linux-headers-$(uname -r)"
+    - name: Build
+      run: |
+        ./autogen.sh >/dev/null 2>&1
+        ./configure --enable-debug --prefix=/usr --libdir=/usr/lib \
+            --sysconfdir=/etc --localstatedir=/var >configure.log || { tail -30 configure.log; exit 1; }
+        make -j"$(nproc)" --no-print-directory --silent 2>&1 | tail -40
+        sudo make install --silent >/dev/null
+        sudo find "/lib/modules/$(uname -r)/kernel" \( -name 'zfs.ko*' -o \
+            -name 'spl.ko*' \) -print -delete
+        sudo depmod
+        sudo ldconfig
+        sudo modprobe zfs
+        cat /sys/module/zfs/version
+    - name: Test
+      timeout-minutes: 80
+      run: |
+        sudo mkdir -p /mnt/zts && sudo chmod 1777 /mnt/zts
+        /usr/share/zfs/zfs-tests.sh -v -d /mnt/zts -s 3G \
+            -T syncrepl,slog,zvol,rsend,libzfs,features,zfs_receive ||
+            touch failed
+        for t in $(find /var/tmp/test_results/current/ -name 'syncrepl*'); do
+            [ ! -f "$t/merged" ] || cat "$t/merged"
+        done
+        [ ! -e failed ]
+    - name: Keep the results
+      if: failure()
+      run: sudo tar -C /var/tmp/test_results -czhf results.tgz current
+    - uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: results
+        path: results.tgz
+
+  abi:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v6
+    - name: Build and store the ABI
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -qy --no-install-recommends \
+            build-essential autoconf automake libtool gawk gettext \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev \
+            libssl-dev libtirpc-dev libudev-dev uuid-dev zlib1g-dev \
+            libpam0g-dev libcurl4-openssl-dev libunwind-dev
+        ./autogen.sh >/dev/null 2>&1
+        ./configure --with-config=user >/dev/null
+        make -j"$(nproc)" --no-print-directory --silent 2>&1 | tail -20
+        docker run -v "$PWD:/source" ghcr.io/openzfs/libabigail \
+            make --no-print-directory --silent checkabi && exit 0
+        docker run -v "$PWD:/source" ghcr.io/openzfs/libabigail \
+            make --no-print-directory --silent storeabi
+        git diff --stat
+        git diff -- 'lib/*.abi' >abi.diff
+    - uses: actions/upload-artifact@v4
+      with:
+        name: abi
+        path: abi.diff
+        if-no-files-found: ignore
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+    - uses: actions/checkout@v6
+    - uses: vmactions/freebsd-vm@v1
+      with:
+        release: "15.2"
+        usesh: true
+        copyback: false
+        mem: 8192
+        prepare: |
+          pkg install -y autoconf automake autotools gmake libtool ksh \
+              python3 gsed gettext-runtime xxhash sudo base64 fio pkgconf \
+              gettext-tools bash jq pamtester || true
+          fetch -qo - https://download.freebsd.org/releases/amd64/amd64/15.2-RELEASE/src.txz |
+              tar -xf - -C / usr/src/sys
+        run: |
+          set -eu
+          ./autogen.sh >/dev/null 2>&1
+          MAKE=gmake ./configure --with-config=all --enable-debug \
+              >configure.log || { tail -30 configure.log; exit 1; }
+          gmake -j"$(sysctl -n hw.ncpu)" >make.log 2>&1 ||
+              { grep -n 'error' make.log | head -40; tail -30 make.log; exit 1; }
+          gmake install >/dev/null
+          mount | head -3
+          kldstat | grep -i zfs && kldunload zfs || true
+          kldload ./module/openzfs.ko
+          sysctl vfs.zfs.version.module
+          pw useradd zts -m -s /bin/sh
+          echo 'zts ALL=(ALL) NOPASSWD: ALL' >/usr/local/etc/sudoers.d/zts
+          dumpon -v /dev/gpt/swapfs || true
+          echo 'dumpdev="/dev/gpt/swapfs"' >>/etc/rc.conf
+          sysctl debug.debugger_on_panic=0
+          sysctl kern.msgbuf_show_timestamp=1 || true
+          mkdir -p /var/tmp/zts && chmod 1777 /var/tmp/zts
+          sysctl vfs.zfs.vol.recursive=1 || true
+          su zts -c '/usr/local/share/zfs/zfs-tests.sh -v \
+              -d /var/tmp/zts -s 2G -T syncrepl,slog' || touch failed
+          su zts -c '/usr/local/share/zfs/zfs-tests.sh -v \
+              -d /var/tmp/zts -s 2G -I 6 -T syncrepl' || touch failed
+          for t in $(find /var/tmp/test_results/ -name merged |
+              grep syncrepl); do cat "$t"; done
+          [ ! -e failed ]
+    - name: What the kernel said
+      if: failure()
+      shell: freebsd {0}
+      run: |
+        uptime
+        ls -l /var/crash
+        zcat -f /var/crash/core.txt.* 2>/dev/null | head -300
+        head -40 /var/crash/info.* 2>/dev/null
+        for i in $(find /var/tmp/test_results/ -name merged | grep syncrepl)
+        do
+            cat "$i"
+        done
+    - name: The serial console
+      if: failure()
+      run: |
+        ps -axww -o args | grep '[q]emu-system' | head -2
+        sudo find / -xdev -name '*serial*' -newer "$GITHUB_WORKSPACE/META" \
+            -type f -size +1k 2>/dev/null | while read -r f; do
+            echo "== $f"
+            sudo tail -c 30000 "$f" | tr -d '\033'
+        done
