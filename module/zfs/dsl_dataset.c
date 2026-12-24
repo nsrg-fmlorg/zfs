@@ -4339,6 +4339,108 @@ dsl_dataset_swap_remap_deadlists(dsl_dataset_t *clone,
 	}
 }
 
+/*
+ * Return the change epoch of the dataset, or 0 if it does not have one.
+ */
+uint64_t
+dsl_dataset_change_epoch(dsl_dataset_t *ds)
+{
+	uint64_t epoch;
+
+	if (!dsl_dataset_is_zapified(ds) ||
+	    zap_lookup(ds->ds_dir->dd_pool->dp_meta_objset, ds->ds_object,
+	    DS_FIELD_CHANGE_EPOCH, sizeof (epoch), 1, &epoch) != 0)
+		return (0);
+
+	return (epoch);
+}
+
+/*
+ * Zero means "no epoch", so it is never used as one.
+ */
+static uint64_t
+dsl_dataset_new_change_epoch(dsl_dataset_t *ds, dmu_tx_t *tx)
+{
+	uint64_t epoch;
+
+	do {
+		(void) random_get_pseudo_bytes((uint8_t *)&epoch,
+		    sizeof (epoch));
+	} while (epoch == 0);
+
+	dsl_dataset_zapify(ds, tx);
+	VERIFY0(zap_update(ds->ds_dir->dd_pool->dp_meta_objset, ds->ds_object,
+	    DS_FIELD_CHANGE_EPOCH, sizeof (epoch), 1, &epoch, tx));
+
+	return (epoch);
+}
+
+typedef struct dsl_dataset_change_epoch_arg {
+	const char *ddcea_name;
+	uint64_t ddcea_epoch;
+} dsl_dataset_change_epoch_arg_t;
+
+static int
+dsl_dataset_enable_change_epoch_check(void *arg, dmu_tx_t *tx)
+{
+	dsl_dataset_change_epoch_arg_t *ddcea = arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_dataset_t *ds;
+	int error;
+
+	if (!spa_feature_is_enabled(dp->dp_spa,
+	    SPA_FEATURE_EXTENSIBLE_DATASET))
+		return (SET_ERROR(ENOTSUP));
+
+	error = dsl_dataset_hold(dp, ddcea->ddcea_name, FTAG, &ds);
+	if (error != 0)
+		return (error);
+	if (ds->ds_is_snapshot)
+		error = SET_ERROR(EINVAL);
+	dsl_dataset_rele(ds, FTAG);
+
+	return (error);
+}
+
+static void
+dsl_dataset_enable_change_epoch_sync(void *arg, dmu_tx_t *tx)
+{
+	dsl_dataset_change_epoch_arg_t *ddcea = arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_dataset_t *ds;
+
+	VERIFY0(dsl_dataset_hold(dp, ddcea->ddcea_name, FTAG, &ds));
+
+	if (dp->dp_spa->spa_change_epoch == 0)
+		spa_new_change_epoch(dp->dp_spa, tx);
+
+	ddcea->ddcea_epoch = dsl_dataset_change_epoch(ds);
+	if (ddcea->ddcea_epoch == 0) {
+		ddcea->ddcea_epoch = dsl_dataset_new_change_epoch(ds, tx);
+		spa_history_log_internal_ds(ds, "enable change epoch", tx, " ");
+	}
+
+	dsl_dataset_rele(ds, FTAG);
+}
+
+/*
+ * Give the dataset (and its pool) a change epoch, unless it has one.
+ */
+int
+dsl_dataset_enable_change_epoch(const char *dsname, uint64_t *epoch)
+{
+	dsl_dataset_change_epoch_arg_t ddcea = { .ddcea_name = dsname };
+	int error;
+
+	error = dsl_sync_task(dsname, dsl_dataset_enable_change_epoch_check,
+	    dsl_dataset_enable_change_epoch_sync, &ddcea, 1,
+	    ZFS_SPACE_CHECK_NORMAL);
+	if (error == 0)
+		*epoch = ddcea.ddcea_epoch;
+
+	return (error);
+}
+
 void
 dsl_dataset_clone_swap_sync_impl(dsl_dataset_t *clone,
     dsl_dataset_t *origin_head, dmu_tx_t *tx)
@@ -4527,6 +4629,9 @@ dsl_dataset_clone_swap_sync_impl(dsl_dataset_t *clone,
 	 */
 	dsl_dir_remove_livelist(clone->ds_dir, tx, B_TRUE);
 	dsl_dir_remove_livelist(origin_head->ds_dir, tx, B_TRUE);
+
+	if (dsl_dataset_change_epoch(origin_head) != 0)
+		(void) dsl_dataset_new_change_epoch(origin_head, tx);
 
 	spa_history_log_internal_ds(clone, "clone swap", tx,
 	    "parent=%s", origin_head->ds_dir->dd_myname);

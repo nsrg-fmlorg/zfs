@@ -5540,6 +5540,12 @@ spa_ld_get_props(spa_t *spa)
 	if (error != 0 && error != ENOENT)
 		return (spa_vdev_err(rvd, VDEV_AUX_CORRUPT_DATA, EIO));
 
+	/* Load the change epoch, if a dataset of this pool uses it. */
+	error = spa_dir_prop(spa, DMU_POOL_CHANGE_EPOCH,
+	    &spa->spa_change_epoch, B_FALSE);
+	if (error != 0 && error != ENOENT)
+		return (spa_vdev_err(rvd, VDEV_AUX_CORRUPT_DATA, EIO));
+
 	/*
 	 * Load the livelist deletion field. If a livelist is queued for
 	 * deletion, indicate that in the spa
@@ -6033,6 +6039,54 @@ spa_ld_mos_init(spa_t *spa, spa_import_type_t type)
 	return (0);
 }
 
+/*
+ * Replace the change epoch of the pool.  See DS_FIELD_CHANGE_EPOCH: a rewind
+ * takes every dataset back, including the epochs of the datasets themselves.
+ */
+void
+spa_new_change_epoch(spa_t *spa, dmu_tx_t *tx)
+{
+	do {
+		(void) random_get_pseudo_bytes(
+		    (uint8_t *)&spa->spa_change_epoch,
+		    sizeof (spa->spa_change_epoch));
+	} while (spa->spa_change_epoch == 0);
+
+	VERIFY0(zap_update(spa->spa_meta_objset, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_CHANGE_EPOCH, sizeof (uint64_t), 1,
+	    &spa->spa_change_epoch, tx));
+}
+
+static void
+spa_rewind_change_epoch_sync(void *arg, dmu_tx_t *tx)
+{
+	spa_new_change_epoch(arg, tx);
+}
+
+/*
+ * No dataset is mounted yet.  Wait for the new epoch to reach the disk, so
+ * that nothing can change under the old one.
+ */
+static int
+spa_rewind_change_epoch(spa_t *spa)
+{
+	dsl_pool_t *dp = spa_get_dsl(spa);
+	dmu_tx_t *tx = dmu_tx_create_dd(dp->dp_mos_dir);
+	int error;
+
+	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (error != 0) {
+		dmu_tx_abort(tx);
+		return (error);
+	}
+	uint64_t txg = dmu_tx_get_txg(tx);
+	dsl_sync_task_nowait(dp, spa_rewind_change_epoch_sync, spa, tx);
+	dmu_tx_commit(tx);
+	txg_wait_synced(dp, txg);
+
+	return (0);
+}
+
 static int
 spa_ld_checkpoint_rewind(spa_t *spa)
 {
@@ -6432,6 +6486,13 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 		 */
 		spa_import_progress_set_notes(spa, "Syncing ZIL claims");
 		txg_wait_synced(spa->spa_dsl_pool, spa->spa_claim_max_txg);
+
+		if (spa->spa_change_epoch != 0 && (checkpoint_rewind ||
+		    spa->spa_load_state == SPA_LOAD_RECOVER)) {
+			error = spa_rewind_change_epoch(spa);
+			if (error != 0)
+				return (error);
+		}
 
 		/*
 		 * Check if we need to request an update of the config. On the

@@ -130,6 +130,15 @@ struct zfs_bookmark_phys;
 #define	DS_FIELD_RAW_RECEIVED	"org.openzfs:raw_received"
 
 /*
+ * A random number that is replaced each time the contents of the head dataset
+ * are exchanged by a rollback or a receive.  It is present only on datasets
+ * where dsl_dataset_enable_change_epoch() was called.  Per-file change
+ * counters go back with a rollback and may then repeat a value for different
+ * data; the pair of epoch and counter does not.
+ */
+#define	DS_FIELD_CHANGE_EPOCH	"org.openzfs:change_epoch"
+
+/*
  * DS_FLAG_CI_DATASET is set if the dataset contains a file system whose
  * name lookups should be performed case-insensitively.
  */
@@ -466,6 +475,8 @@ int dsl_dsobj_to_dsname(char *pname, uint64_t obj, char *buf);
 int dsl_dataset_check_quota(dsl_dataset_t *ds, boolean_t check_quota,
     uint64_t asize, uint64_t inflight, uint64_t *used,
     uint64_t *ref_rsrv);
+uint64_t dsl_dataset_change_epoch(dsl_dataset_t *ds);
+int dsl_dataset_enable_change_epoch(const char *dsname, uint64_t *epoch);
 int dsl_dataset_set_refquota(const char *dsname, zprop_source_t source,
     uint64_t quota);
 int dsl_dataset_set_refreservation(const char *dsname, zprop_source_t source,

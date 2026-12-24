@@ -1104,6 +1104,7 @@ extern char *spa_name(spa_t *spa);
 extern char *spa_load_name(spa_t *spa);
 extern uint64_t spa_guid(spa_t *spa);
 extern uint64_t spa_load_guid(spa_t *spa);
+extern void spa_new_change_epoch(spa_t *spa, dmu_tx_t *tx);
 extern uint64_t spa_last_synced_txg(spa_t *spa);
 extern uint64_t spa_first_txg(spa_t *spa);
 extern uint64_t spa_open_txg(spa_t *spa);
