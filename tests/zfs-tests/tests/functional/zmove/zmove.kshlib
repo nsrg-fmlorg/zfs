@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://www.illumos.org/license/CDDL.
+#
+
+#
+# Copyright (c) 2026, Showta Ishizaki
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+export SRCPOOL=$TESTPOOL
+export DSTPOOL=$TESTPOOL-dst
+export LEDGER=$TEST_BASE_DIR/zmove.ledger
+export WLOG=$TEST_BASE_DIR/zmove.writer
+export WPID=
+
+function start_writer # path
+{
+	dataset_move write $1 $LEDGER >$WLOG 2>&1 &
+	WPID=$!
+	sleep 1
+	check_writer
+}
+
+function check_writer
+{
+	kill -0 $WPID 2>/dev/null || log_fail "writer: $(<$WLOG)"
+}
+
+# It must have gone on all the time, without an error.
+function stop_writer
+{
+	typeset pid=$WPID
+
+	WPID=
+	kill -TERM $pid 2>/dev/null
+	wait $pid || log_fail "writer: $(<$WLOG)"
+	log_note "writer: $(<$WLOG)"
+}
+
+function cleanup_zmove
+{
+	[[ -z $WPID ]] || kill -9 $WPID 2>/dev/null
+	pkill -9 -x zmove 2>/dev/null
+	pkill -9 -x dataset_move 2>/dev/null
+	wait
+	typeset p
+	for p in $SRCPOOL $DSTPOOL; do
+		poolexists $p || continue
+		zfs list -Ho name -t snapshot -r $p | while read -r s; do
+			zfs holds -H $s | while read -r _ tag _; do
+				zfs release $tag $s
+			done
+		done
+		zfs list -Ho name -d 1 $p | grep / | while read -r d; do
+			[[ $d == $TESTPOOL/$TESTFS ]] || log_must_busy zfs destroy -rf $d
+		done
+	done
+	rm -f $LEDGER $WLOG $TEST_BASE_DIR/zmove.held
+	[[ ! -d $TEST_BASE_DIR/zmove.mnt ]] || rmdir $TEST_BASE_DIR/zmove.mnt
+	[[ ! -d $TEST_BASE_DIR/zmove.neg ]] || rmdir $TEST_BASE_DIR/zmove.neg
+}
+
+# Whether what was written is there, on disk too
+function check_moved # dataset path
+{
+	typeset pool=${1%%/*}
+
+	log_must dataset_move verify $2 $LEDGER
+	log_must_busy zpool export $pool
+	if [[ $pool == $DSTPOOL ]]; then
+		log_must zpool import -d $TEST_BASE_DIR $pool
+	else
+		log_must zpool import $pool
+	fi
+	[[ $2 != /dev/* ]] || block_device_wait $2
+	log_must dataset_move verify $2 $LEDGER
+	log_must zpool scrub -w $pool
+	log_must check_pool_status $pool "errors" "No known data errors"
+}
+
+# Bring a copy up to date while nobody can write to the source.  The one to
+# hold the writes is left behind as $HPID.
+function hold_and_copy # from to
+{
+	typeset last
+
+	dataset_move hold $1 >$TEST_BASE_DIR/zmove.held 2>&1 &
+	export HPID=$!
+	log_must wait_for_held
+	last=$(zfs list -Ho name -d 1 -t snapshot -s createtxg $1 | tail -1)
+	log_must zfs snapshot $1@held
+	log_must eval "zfs send -I $last $1@held | zfs recv -u $2"
+}
+
+function wait_for_held
+{
+	typeset i
+	for i in {1..100}; do
+		grep -q held $TEST_BASE_DIR/zmove.held && return 0
+		sleep 0.1
+	done
+	cat $TEST_BASE_DIR/zmove.held
+	return 1
+}
+
+function release_writes
+{
+	kill -9 $HPID
+	wait $HPID 2>/dev/null
+	true
+}

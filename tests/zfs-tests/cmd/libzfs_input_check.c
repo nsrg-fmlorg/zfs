@@ -974,6 +974,37 @@ test_zpool_get(const char *pool)
 }
 
 static void
+test_hold_writes(const char *dataset)
+{
+	nvlist_t *required = fnvlist_alloc();
+
+	/* The dataset is not mounted. */
+	fnvlist_add_int32(required, "cleanup_fd", zfs_fd);
+
+	IOC_INPUT_TEST(ZFS_IOC_HOLD_WRITES, dataset, required, NULL, ENOENT);
+
+	nvlist_free(required);
+}
+
+static void
+test_switch(const char *dataset, const char *to)
+{
+	nvlist_t *required = fnvlist_alloc();
+	nvlist_t *optional = fnvlist_alloc();
+	nvlist_t *props = fnvlist_alloc();
+
+	fnvlist_add_string(required, "to", to);
+	fnvlist_add_nvlist(optional, "props", props);
+
+	/* The dataset is not mounted. */
+	IOC_INPUT_TEST(ZFS_IOC_SWITCH, dataset, required, optional, ENOENT);
+
+	nvlist_free(props);
+	nvlist_free(optional);
+	nvlist_free(required);
+}
+
+static void
 zfs_ioc_input_tests(const char *pool)
 {
 	char filepath[] = "/tmp/ioc_test_file_XXXXXX";
@@ -1068,6 +1099,9 @@ zfs_ioc_input_tests(const char *pool)
 	test_scrub(pool);
 
 	test_zpool_get(pool);
+
+	test_hold_writes(dataset);
+	test_switch(dataset, backup);
 	/*
 	 * cleanup
 	 */
@@ -1223,6 +1257,8 @@ validate_ioc_values(void)
 	CHECK(ZFS_IOC_BASE + 83 == ZFS_IOC_WAIT);
 	CHECK(ZFS_IOC_BASE + 84 == ZFS_IOC_WAIT_FS);
 	CHECK(ZFS_IOC_BASE + 87 == ZFS_IOC_POOL_SCRUB);
+	CHECK(ZFS_IOC_BASE + 92 == ZFS_IOC_HOLD_WRITES);
+	CHECK(ZFS_IOC_BASE + 93 == ZFS_IOC_SWITCH);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 1 == ZFS_IOC_EVENTS_NEXT);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 2 == ZFS_IOC_EVENTS_CLEAR);
 	CHECK(ZFS_IOC_PLATFORM_BASE + 3 == ZFS_IOC_EVENTS_SEEK);

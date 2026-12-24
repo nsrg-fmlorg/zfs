@@ -473,6 +473,7 @@ ZTS_DATA_FILES = \
 	functional/zoned_uid/zoned_uid_common.kshlib \
 	functional/zvol/zvol.cfg \
 	functional/zvol/zvol_cli/zvol_cli.cfg \
+	functional/zmove/zmove.kshlib \
 	functional/zvol/zvol_common.shlib \
 	functional/zvol/zvol_ENOSPC/zvol_ENOSPC.cfg \
 	functional/zvol/zvol_misc/zvol_misc_common.kshlib \
@@ -2808,6 +2809,17 @@ ZTS_SCRIPT_FILES = \
 	functional/zap/zap_micro_fat_promote_002.ksh \
 	functional/zap/zap_micro_tiny_promote_001.ksh \
 	functional/zap/setup.ksh \
+	functional/zmove/cleanup.ksh \
+	functional/zmove/hold_writes.ksh \
+	functional/zmove/setup.ksh \
+	functional/zmove/switch_filesystem.ksh \
+	functional/zmove/switch_neg.ksh \
+	functional/zmove/switch_volume.ksh \
+	functional/zmove/zmove_encrypted.ksh \
+	functional/zmove/zmove_filesystem.ksh \
+	functional/zmove/zmove_killed.ksh \
+	functional/zmove/zmove_neg.ksh \
+	functional/zmove/zmove_volume.ksh \
 	functional/zpool_influxdb/cleanup.ksh \
 	functional/zpool_influxdb/setup.ksh \
 	functional/zpool_influxdb/zpool_influxdb.ksh \

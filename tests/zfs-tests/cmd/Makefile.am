@@ -67,6 +67,11 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/ioctl_unterminated
 	libzfs_core.la \
 	libnvpair.la
 
+scripts_zfs_tests_bin_PROGRAMS += %D%/dataset_move
+%C%_dataset_move_LDADD = \
+	libzfs_core.la \
+	libnvpair.la
+
 scripts_zfs_tests_bin_PROGRAMS += %D%/libzfs_input_check
 %C%_libzfs_input_check_LDADD = \
 	libzfs_core.la \
