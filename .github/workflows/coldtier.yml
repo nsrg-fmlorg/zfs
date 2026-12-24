@@ -1,0 +1,124 @@
+name: coldtier
+on:
+  push:
+    branches: [coldtier-ci]
+concurrency:
+  group: coldtier
+  cancel-in-progress: true
+jobs:
+  first:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh fio acl attr bc lsscsi \
+            parted mandoc shellcheck devscripts abigail-tools xxhash libcurl4-openssl-dev \
+            nbd-client >/dev/null
+          chmod a+rx $HOME
+          cd $RUNNER_TEMP
+          curl -sSLo gw.tgz https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Linux_x86_64.tar.gz
+          echo "15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e  gw.tgz" | sha256sum -c
+          mkdir gw && tar -C gw --strip-components=1 -xzf gw.tgz && ls gw
+      - name: Every commit on its own
+        run: |
+          top=$(git rev-parse HEAD)
+          for c in HEAD~3 HEAD~2; do
+            git checkout -q $top && git checkout -q $c && git log --oneline -1
+            git clean -xdfq
+            ./autogen.sh >/dev/null
+            ./configure --enable-debug --with-config=all >/dev/null
+            make -s -j$(nproc) >build.log 2>&1 || { tail -40 build.log; exit 1; }
+            make -s mancheck cstyle
+          done
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh fio acl attr bc lsscsi \
+            parted mandoc shellcheck devscripts abigail-tools xxhash libcurl4-openssl-dev \
+            nbd-client >/dev/null
+          chmod a+rx $HOME
+          cd $RUNNER_TEMP
+          curl -sSLo gw.tgz https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Linux_x86_64.tar.gz
+          echo "15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e  gw.tgz" | sha256sum -c
+          mkdir gw && tar -C gw --strip-components=1 -xzf gw.tgz && ls gw
+      - name: Build
+        id: build
+        run: |
+          set -o pipefail
+          ./autogen.sh >/dev/null
+          ./configure --enable-debug --with-config=all > configure.log
+          grep zcoldd configure.log
+          make -k -s -j$(nproc) 2>&1 | tee build.log
+      - name: Style
+        if: always()
+        run: |
+          rc=0
+          for c in cstyle mancheck shellcheck checkbashisms; do make -s $c || rc=1; done
+          exit $rc
+      - name: zcoldd alone
+        if: always()
+        run: |
+          rc=0
+          for s in address,undefined thread; do
+            d=$RUNNER_TEMP/zc-$s; mkdir -p $d
+            cp .github/workflows/t.py .github/workflows/c.py .github/workflows/fakes3.py $d/
+            gcc -g -O1 -Wall -Wextra -D_GNU_SOURCE -fsanitize=$s cmd/zcoldd/*.c \
+              -o $d/zcoldd -lcurl -lz -lpthread
+            t=t.py; [ $s = thread ] && t=c.py
+            (set -o pipefail; cd $d && timeout 400 python3 $t 2>&1 | tee out && ! grep -qE 'BAD|Traceback' out) || rc=1
+            grep -A30 -E 'Sanitizer|runtime error' $d/log | head -60 | grep . && rc=1
+          done
+          exit $rc
+      - name: ZTS
+        id: zts
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          sudo ./scripts/zfs-helpers.sh -i
+          sudo sh .github/workflows/module.sh load
+          rc=0; sh .github/workflows/zts.sh || rc=1
+          sudo sh .github/workflows/module.sh check
+          exit $rc
+      - name: S3
+        if: always() && steps.zts.outcome != 'skipped'
+        run: |
+          sudo env PATH="$PWD:$PATH" zpool export -a || true
+          sudo sh .github/workflows/module.sh load
+          sudo env PATH="$PWD:$PATH" timeout -k 10 1700 bash .github/workflows/coldtier-s3.sh $RUNNER_TEMP/gw/versitygw $PWD/zcoldd
+          sudo sh .github/workflows/module.sh check
+      - name: With the fix
+        if: always() && steps.zts.outcome != 'skipped'
+        run: |
+          sudo sh .github/workflows/module.sh check
+          sudo env ONLY_KILL=1 PATH="$PWD:$PATH" timeout -k 10 300 bash .github/workflows/coldtier-s3.sh $RUNNER_TEMP/gw/versitygw $PWD/zcoldd /mnt/after
+          sudo env PATH="$PWD:$PATH" zpool destroy -f cs3
+          sudo nbd-client -d /dev/nbd0 || true
+          sudo pkill -x versitygw || true
+      - name: Without the fix
+        if: always() && steps.zts.outcome != 'skipped'
+        run: |
+          sed -i 's/ && !vdev_is_cold(vd->vdev_top) &&$/ \&\&/' module/zfs/spa.c
+          git diff --stat; ! git diff --quiet
+          make -s -j$(nproc) >/dev/null
+          sudo env PATH="$PWD:$PATH" zpool export -a || true
+          sudo sh .github/workflows/module.sh load
+          sudo env ONLY_KILL=1 PATH="$PWD:$PATH" timeout -k 10 300 bash .github/workflows/coldtier-s3.sh $RUNNER_TEMP/gw/versitygw $PWD/zcoldd /mnt/before
+          sudo sh .github/workflows/module.sh check
+      - name: Kernel log
+        if: failure()
+        run: sudo dmesg | tail -80
