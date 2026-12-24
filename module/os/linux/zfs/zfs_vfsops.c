@@ -55,6 +55,9 @@
 #include <sys/zpl.h>
 #include <linux/vfs_compat.h>
 #include <linux/fs.h>
+#ifdef HAVE_FILELOCK_HEADER
+#include <linux/filelock.h>
+#endif
 #ifdef HAVE_QUOTACTL_OPS
 #include <linux/quota.h>
 #endif
@@ -1824,6 +1827,77 @@ zfs_vget(struct super_block *sb, struct inode **ipp, fid_t *fidp)
 	return (0);
 }
 
+static boolean_t
+zfs_inode_has_lease(struct inode *ip)
+{
+	struct file_lock_context *ctx = smp_load_acquire(&ip->i_flctx);
+
+	return (ctx != NULL && !list_empty_careful(&ctx->flc_lease));
+}
+
+/*
+ * Collect a reference to up to n inodes that have a lease.  Return how many
+ * there are, which may be more than n.
+ */
+static uint64_t
+zfs_hold_leased_inodes(zfsvfs_t *zfsvfs, struct inode **ips, uint64_t n)
+{
+	uint64_t found = 0;
+
+	mutex_enter(&zfsvfs->z_znodes_lock);
+	for (znode_t *zp = list_head(&zfsvfs->z_all_znodes); zp != NULL;
+	    zp = list_next(&zfsvfs->z_all_znodes, zp)) {
+		if (!zfs_inode_has_lease(ZTOI(zp)))
+			continue;
+		if (found < n && (ips[found] = igrab(ZTOI(zp))) == NULL)
+			continue;
+		found++;
+	}
+	mutex_exit(&zfsvfs->z_znodes_lock);
+
+	return (found);
+}
+
+/*
+ * Break the leases and the delegations on all files of the filesystem, and
+ * wait until their holders returned them or lease-break-time is over.  The
+ * VFS does this for each open, unlink and so on, but a rollback or a receive
+ * changes files without any such call, and the holders, NFSv4 clients among
+ * them, would go on to use what they have cached.
+ */
+static int
+zfs_break_leases(zfsvfs_t *zfsvfs)
+{
+	uint64_t n;
+	int error = 0;
+
+	/*
+	 * One pass is enough, unless leases are being taken at this moment.
+	 * There is a limit because a pNFS layout is on the same list and is
+	 * not broken here.
+	 */
+	for (int pass = 0; pass < 3 && error == 0; pass++) {
+		n = zfs_hold_leased_inodes(zfsvfs, NULL, 0);
+		if (n == 0)
+			break;
+		struct inode **ips = vmem_alloc(n * sizeof (*ips), KM_SLEEP);
+		uint64_t held = zfs_hold_leased_inodes(zfsvfs, ips, n);
+		held = MIN(held, n);
+
+		/* Tell all holders first, so that the waits overlap. */
+		for (uint64_t i = 0; i < held; i++)
+			(void) break_lease(ips[i], O_WRONLY | O_NONBLOCK);
+		for (uint64_t i = 0; i < held; i++) {
+			if (error == 0)
+				error = -break_lease(ips[i], O_WRONLY);
+			iput(ips[i]);
+		}
+		vmem_free(ips, n * sizeof (*ips));
+	}
+
+	return (error == 0 ? 0 : SET_ERROR(EINTR));
+}
+
 /*
  * Block out VFS ops and close zfsvfs_t
  *
@@ -1837,7 +1911,12 @@ zfs_suspend_fs(zfsvfs_t *zfsvfs)
 {
 	int error;
 
-	if ((error = zfsvfs_teardown(zfsvfs, B_FALSE)) != 0)
+	/*
+	 * A lease that is taken after zfs_break_leases() looked at the file is
+	 * not broken before the contents change.  zfs_resume_fs() breaks it.
+	 */
+	if ((error = zfs_break_leases(zfsvfs)) != 0 ||
+	    (error = zfsvfs_teardown(zfsvfs, B_FALSE)) != 0)
 		return (error);
 
 	return (0);
@@ -1995,6 +2074,10 @@ bail:
 	/* release the VFS ops */
 	rw_exit(&zfsvfs->z_teardown_inactive_lock);
 	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
+
+	/* The caller holds the super block, so zfsvfs is still there. */
+	(void) zfs_break_leases(zfsvfs);
+
 	return (err);
 }
 
