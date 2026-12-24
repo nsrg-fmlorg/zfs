@@ -7203,6 +7203,209 @@ zfs_ioc_release(const char *pool, nvlist_t *holds, nvlist_t *errlist)
 	return (dsl_dataset_user_release(holds, errlist));
 }
 
+static void
+zfs_onexit_release_writes(void *arg)
+{
+	zfs_release_writes(arg);
+}
+
+static void
+zvol_onexit_release_writes(void *arg)
+{
+	zvol_release_writes(arg);
+}
+
+/*
+ * Make whoever writes to a mounted file system or an open volume wait, until
+ * cleanup_fd is closed.  That way they can go on if the caller dies.
+ *
+ * innvl: {
+ *     "cleanup_fd" -> fd (int32)
+ * }
+ *
+ * Fails with ENOENT if the dataset is not in use, and with EROFS if it is in
+ * use, but read-only.
+ */
+static const zfs_ioc_key_t zfs_keys_hold_writes[] = {
+	{"cleanup_fd",		DATA_TYPE_INT32,	0},
+};
+
+static int
+zfs_ioc_hold_writes(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	(void) outnvl;
+	zfsvfs_t *zfsvfs;
+	zvol_state_handle_t *zv;
+	zfs_file_t *fp;
+	minor_t minor;
+	int error;
+
+	fp = zfs_onexit_fd_hold(fnvlist_lookup_int32(innvl, "cleanup_fd"),
+	    &minor);
+	if (fp == NULL)
+		return (SET_ERROR(EBADF));
+
+	error = getzfsvfs(dsname, &zfsvfs);
+	if (error == 0) {
+		error = zfs_hold_writes(zfsvfs);
+		if (error == 0) {
+			VERIFY0(zfs_onexit_add_cb(minor,
+			    zfs_onexit_release_writes, zfsvfs, NULL));
+		}
+		zfs_vfs_rele(zfsvfs);
+	} else if (error == ESRCH) {
+		/* Not mounted */
+		error = SET_ERROR(ENOENT);
+	} else if (error == EINVAL) {
+		/* Not a file system */
+		error = zvol_hold_writes(dsname, &zv);
+		if (error == 0) {
+			VERIFY0(zfs_onexit_add_cb(minor,
+			    zvol_onexit_release_writes, zv, NULL));
+		}
+	}
+	zfs_onexit_fd_rele(fp);
+
+	return (error);
+}
+
+/*
+ * Only what tells whether a dataset is in use can be set by a switch.
+ */
+static int
+zfs_switch_check_props(nvlist_t *props)
+{
+	nvpair_t *pair = NULL;
+
+	while ((pair = nvlist_next_nvpair(props, pair)) != NULL) {
+		const char *name = nvpair_name(pair);
+		uint64_t max;
+
+		switch (zfs_name_to_prop(name)) {
+		case ZFS_PROP_READONLY:
+			max = 1;
+			break;
+		case ZFS_PROP_CANMOUNT:
+			max = ZFS_CANMOUNT_NOAUTO;
+			break;
+		case ZFS_PROP_VOLMODE:
+			max = ZFS_VOLMODE_NONE;
+			break;
+		default:
+			if (!zfs_prop_user(name) ||
+			    nvpair_type(pair) != DATA_TYPE_STRING)
+				return (SET_ERROR(EINVAL));
+			continue;
+		}
+
+		if (nvpair_type(pair) != DATA_TYPE_UINT64 ||
+		    fnvpair_value_uint64(pair) > max)
+			return (SET_ERROR(EINVAL));
+	}
+
+	return (0);
+}
+
+static int
+zfs_switch(zfsvfs_t *zfsvfs, const char *to, nvlist_t *props)
+{
+	objset_t *oldos, *newos;
+	dsl_dataset_t *oldds;
+	int error;
+
+	error = zfs_suspend_fs(zfsvfs);
+	if (error != 0)
+		return (error);
+
+	oldos = zfsvfs->z_os;
+	oldds = dmu_objset_ds(oldos);
+	error = dsl_dataset_switch_own(oldds, to, DMU_OST_ZFS, zfsvfs, &newos);
+	if (error == 0) {
+		error = zfs_switch_fs(zfsvfs, newos);
+		if (error == 0) {
+			error = dsl_dataset_switch(oldds,
+			    dmu_objset_ds(newos), props);
+			if (error != 0)
+				(void) zfs_switch_fs(zfsvfs, oldos);
+		}
+		if (error != 0)
+			dmu_objset_disown(newos, B_TRUE, zfsvfs);
+	}
+	if (error != 0) {
+		(void) zfs_resume_fs(zfsvfs, oldds);
+		return (error);
+	}
+
+	/*
+	 * From here on "to" is the one to use, whatever happens.  Should it
+	 * fail to resume, then unmounting and mounting it is what helps.
+	 */
+	mutex_enter(&oldos->os_user_ptr_lock);
+	dmu_objset_set_user(oldos, NULL);
+	mutex_exit(&oldos->os_user_ptr_lock);
+
+	error = zfs_resume_fs(zfsvfs, dmu_objset_ds(newos));
+
+	dsl_dataset_switched(oldds);
+	dmu_objset_disown(oldos, B_TRUE, zfsvfs);
+
+	return (error);
+}
+
+/*
+ * Let a mounted file system or an open volume continue on another dataset
+ * that holds the same contents, while it stays mounted or open.
+ *
+ * innvl: {
+ *     "to" -> name of the other dataset
+ *     (optional) "props" -> { properties to set on it at the same time }
+ * }
+ *
+ * Fails with ENOENT if the dataset is not in use, with ETXTBSY if either of
+ * the two has been modified since its latest snapshot, and with EXDEV if
+ * those snapshots are not the same.
+ */
+static const zfs_ioc_key_t zfs_keys_switch[] = {
+	{"to",			DATA_TYPE_STRING,	0},
+	{"props",		DATA_TYPE_NVLIST,	ZK_OPTIONAL},
+};
+
+static int
+zfs_ioc_switch(const char *from, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	(void) outnvl;
+	const char *to = fnvlist_lookup_string(innvl, "to");
+	nvlist_t *noprops = NULL;
+	nvlist_t *props;
+	zfsvfs_t *zfsvfs;
+	int error;
+
+	if (dataset_namecheck(to, NULL, NULL) != 0 || strcmp(from, to) == 0)
+		return (SET_ERROR(EINVAL));
+
+	if (nvlist_lookup_nvlist(innvl, "props", &props) != 0)
+		props = noprops = fnvlist_alloc();
+	error = zfs_switch_check_props(props);
+	if (error != 0)
+		goto out;
+
+	error = getzfsvfs(from, &zfsvfs);
+	if (error == 0) {
+		error = zfs_switch(zfsvfs, to, props);
+		zfs_vfs_rele(zfsvfs);
+	} else if (error == ESRCH) {
+		/* Not mounted */
+		error = SET_ERROR(ENOENT);
+	} else if (error == EINVAL) {
+		/* Not a file system */
+		error = zvol_switch(from, to, props);
+	}
+
+out:
+	nvlist_free(noprops);
+	return (error);
+}
+
 /*
  * inputs:
  * zc_guid		flags (ZEVENT_NONBLOCK)
@@ -8238,6 +8441,16 @@ zfs_ioctl_init(void)
 	    zfs_ioc_ddt_prune, zfs_secpolicy_config, POOL_NAME,
 	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_TRUE, B_TRUE,
 	    zfs_keys_ddt_prune, ARRAY_SIZE(zfs_keys_ddt_prune));
+
+	zfs_ioctl_register("hold_writes", ZFS_IOC_HOLD_WRITES,
+	    zfs_ioc_hold_writes, zfs_secpolicy_config, DATASET_NAME,
+	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_FALSE, B_FALSE,
+	    zfs_keys_hold_writes, ARRAY_SIZE(zfs_keys_hold_writes));
+
+	zfs_ioctl_register("switch", ZFS_IOC_SWITCH,
+	    zfs_ioc_switch, zfs_secpolicy_config, DATASET_NAME,
+	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_FALSE, B_TRUE,
+	    zfs_keys_switch, ARRAY_SIZE(zfs_keys_switch));
 
 	/* IOCTLS that use the legacy function signature */
 

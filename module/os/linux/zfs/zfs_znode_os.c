@@ -1410,11 +1410,13 @@ zfs_zinactive(znode_t *zp)
 	 * read-only.  That can happen, for example, if the file system was
 	 * originally read-write, the file was opened, then unlinked and
 	 * the file system was made read-only before the file was finally
-	 * closed.  The file will remain in the unlinked set.
+	 * closed.  The file will remain in the unlinked set.  The same
+	 * goes while zfs_hold_writes() is in effect.
 	 */
 	if (zp->z_unlinked) {
 		ASSERT(!zfsvfs->z_issnap);
-		if (!zfs_is_readonly(zfsvfs) && !zfs_unlink_suspend_progress) {
+		if (!zfs_is_readonly(zfsvfs) && !zfsvfs->z_writes_held &&
+		    !zfs_unlink_suspend_progress) {
 			mutex_exit(&zp->z_lock);
 			zfs_znode_hold_exit(zfsvfs, zh);
 			zfs_rmnode(zp);

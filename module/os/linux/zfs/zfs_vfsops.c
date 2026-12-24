@@ -201,6 +201,15 @@ blksz_changed_cb(void *arg, uint64_t newval)
 }
 
 static void
+zfs_set_sb_rdonly(struct super_block *sb, boolean_t readonly)
+{
+	if (readonly)
+		sb->s_flags |= SB_RDONLY;
+	else
+		sb->s_flags &= ~SB_RDONLY;
+}
+
+static void
 readonly_changed_cb(void *arg, uint64_t newval)
 {
 	zfsvfs_t *zfsvfs = arg;
@@ -209,10 +218,19 @@ readonly_changed_cb(void *arg, uint64_t newval)
 	if (sb == NULL)
 		return;
 
-	if (newval)
-		sb->s_flags |= SB_RDONLY;
-	else
-		sb->s_flags &= ~SB_RDONLY;
+	/*
+	 * thaw_super() decides by SB_RDONLY whether there are locks to
+	 * release, so the flag can't change while the super block is frozen.
+	 * zfs_writes_released() makes up for it.
+	 */
+	mutex_enter(&zfsvfs->z_writes_lock);
+	if (zfsvfs->z_writes_held) {
+		zfsvfs->z_ro_deferred = B_TRUE;
+		zfsvfs->z_ro_newval = (newval != 0);
+	} else {
+		zfs_set_sb_rdonly(sb, newval != 0);
+	}
+	mutex_exit(&zfsvfs->z_writes_lock);
 }
 
 static void
@@ -692,6 +710,7 @@ zfsvfs_create_impl(zfsvfs_t **zfvp, zfsvfs_t *zfsvfs, objset_t *os)
 
 	mutex_init(&zfsvfs->z_znodes_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&zfsvfs->z_lock, NULL, MUTEX_DEFAULT, NULL);
+	mutex_init(&zfsvfs->z_writes_lock, NULL, MUTEX_DEFAULT, NULL);
 	list_create(&zfsvfs->z_all_znodes, sizeof (znode_t),
 	    offsetof(znode_t, z_link_node));
 	ZFS_TEARDOWN_INIT(zfsvfs);
@@ -839,6 +858,7 @@ zfsvfs_free(zfsvfs_t *zfsvfs)
 
 	mutex_destroy(&zfsvfs->z_znodes_lock);
 	mutex_destroy(&zfsvfs->z_lock);
+	mutex_destroy(&zfsvfs->z_writes_lock);
 	list_destroy(&zfsvfs->z_all_znodes);
 	ZFS_TEARDOWN_DESTROY(zfsvfs);
 	rw_destroy(&zfsvfs->z_teardown_inactive_lock);
@@ -1999,6 +2019,131 @@ bail:
 }
 
 /*
+ * Prepare a suspended file system to be resumed on another dataset, os, that
+ * holds the same contents.  The caller owns os with zfsvfs as the tag.  On
+ * error zfs_resume_fs() can still resume the file system where it was, since
+ * that sets up again all that zfsvfs_init() has changed here.
+ */
+int
+zfs_switch_fs(zfsvfs_t *zfsvfs, objset_t *os)
+{
+	objset_t *oldos = zfsvfs->z_os;
+	int error;
+
+	ASSERT(ZFS_TEARDOWN_WRITE_HELD(zfsvfs));
+	ASSERT(RW_WRITE_HELD(&zfsvfs->z_teardown_inactive_lock));
+
+	error = dmu_objset_authenticate(os);
+	if (error == 0)
+		error = zfsvfs_init(zfsvfs, os);
+	zfsvfs->z_os = oldos;
+	if (error != 0)
+		return (error);
+
+	/* The kstats are named after the pool and the objset. */
+	dataset_kstats_destroy(&zfsvfs->z_kstat);
+	error = dataset_kstats_create(&zfsvfs->z_kstat, os);
+	if (error != 0)
+		(void) dataset_kstats_create(&zfsvfs->z_kstat, oldos);
+
+	return (error);
+}
+
+/*
+ * Make everyone who wants to modify the file system wait, until
+ * zfs_release_writes().  Unlike zfs_suspend_fs() this may last beyond the
+ * current ioctl, reads go on, and no ZFS lock is held in the meantime, so
+ * that snapshots, sends and even zfs_suspend_fs() still work.  On return all
+ * writes that came before are finished, including those of dirty pages.
+ *
+ * The caller holds a reference on the super block.
+ */
+int
+zfs_hold_writes(zfsvfs_t *zfsvfs)
+{
+	struct super_block *sb = zfsvfs->z_sb;
+	int error = 0;
+
+	mutex_enter(&zfsvfs->z_writes_lock);
+	if (zfsvfs->z_writes_held) {
+		error = SET_ERROR(EBUSY);
+	} else if (zfs_is_readonly(zfsvfs)) {
+		error = SET_ERROR(EROFS);
+	} else {
+		zfsvfs->z_writes_held = B_TRUE;
+		zfsvfs->z_ro_deferred = B_FALSE;
+	}
+	mutex_exit(&zfsvfs->z_writes_lock);
+	if (error != 0)
+		return (error);
+
+	/*
+	 * The freeze has a reference of its own, but that one is gone should
+	 * anyone else thaw the super block.
+	 */
+	atomic_inc(&sb->s_active);
+
+#if defined(HAVE_FREEZE_SUPER_OWNER)
+	error = -freeze_super(sb, FREEZE_HOLDER_KERNEL, NULL);
+#elif defined(HAVE_FREEZE_SUPER_HOLDER)
+	error = -freeze_super(sb, FREEZE_HOLDER_KERNEL);
+#else
+	error = -freeze_super(sb);
+#endif
+	if (error != 0) {
+		zfs_writes_released(zfsvfs);
+		deactivate_super(sb);
+		return (SET_ERROR(error));
+	}
+
+	/*
+	 * Freeing of unlinked files does not go through the VFS.  With
+	 * z_writes_held set no more of it starts, wait for what is under way.
+	 */
+	if (zfs_enter(zfsvfs, FTAG) == 0) {
+		taskq_wait_outstanding(dsl_pool_zrele_taskq(
+		    dmu_objset_pool(zfsvfs->z_os)), 0);
+		zfs_exit(zfsvfs, FTAG);
+	}
+
+	return (0);
+}
+
+/*
+ * Called when the super block is thawed, before anyone waiting can go on, to
+ * catch up on a change of the readonly property.
+ */
+void
+zfs_writes_released(zfsvfs_t *zfsvfs)
+{
+	mutex_enter(&zfsvfs->z_writes_lock);
+	if (zfsvfs->z_writes_held) {
+		zfsvfs->z_writes_held = B_FALSE;
+		if (zfsvfs->z_ro_deferred)
+			zfs_set_sb_rdonly(zfsvfs->z_sb, zfsvfs->z_ro_newval);
+	}
+	mutex_exit(&zfsvfs->z_writes_lock);
+}
+
+/*
+ * Undo zfs_hold_writes().  May be called from any thread.
+ */
+void
+zfs_release_writes(zfsvfs_t *zfsvfs)
+{
+	struct super_block *sb = zfsvfs->z_sb;
+
+#if defined(HAVE_FREEZE_SUPER_OWNER)
+	(void) thaw_super(sb, FREEZE_HOLDER_KERNEL, NULL);
+#elif defined(HAVE_FREEZE_SUPER_HOLDER)
+	(void) thaw_super(sb, FREEZE_HOLDER_KERNEL);
+#else
+	(void) thaw_super(sb);
+#endif
+	deactivate_super(sb);
+}
+
+/*
  * Release VOPs and unmount a suspended filesystem.
  */
 int
@@ -2222,6 +2367,10 @@ zfs_fini(void)
 
 EXPORT_SYMBOL(zfs_suspend_fs);
 EXPORT_SYMBOL(zfs_resume_fs);
+EXPORT_SYMBOL(zfs_switch_fs);
+EXPORT_SYMBOL(zfs_hold_writes);
+EXPORT_SYMBOL(zfs_release_writes);
+EXPORT_SYMBOL(zfs_writes_released);
 EXPORT_SYMBOL(zfs_set_version);
 EXPORT_SYMBOL(zfsvfs_create);
 EXPORT_SYMBOL(zfsvfs_free);

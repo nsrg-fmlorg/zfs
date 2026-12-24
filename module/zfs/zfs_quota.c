@@ -312,6 +312,10 @@ zfs_set_userquota(zfsvfs_t *zfsvfs, zfs_userquota_prop_t type,
 	if (zfsvfs->z_version < ZPL_VERSION_USERSPACE)
 		return (SET_ERROR(ENOTSUP));
 
+	/* This does not go through the VFS, which would have it wait. */
+	if (zfsvfs->z_writes_held)
+		return (SET_ERROR(EBUSY));
+
 	/* The rid is stored in the low 32 bits of the FUID. */
 	if (rid > UINT32_MAX)
 		return (SET_ERROR(EINVAL));

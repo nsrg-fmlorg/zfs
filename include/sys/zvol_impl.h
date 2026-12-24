@@ -48,6 +48,10 @@ typedef struct zvol_state {
 	atomic_t		zv_suspend_ref;	/* refcount for suspend */
 	krwlock_t		zv_suspend_lock;	/* suspend lock */
 	kcondvar_t		zv_removing_cv;	/* ready to remove minor */
+	boolean_t		zv_writes_held;	/* zvol_hold_writes() */
+	boolean_t		zv_ro_deferred;	/* ... until then: */
+	boolean_t		zv_ro_newval;	/* what to make it */
+	kcondvar_t		zv_writes_cv;	/* zvol_release_writes() */
 	list_node_t		zv_remove_node;	/* node on removal list */
 	struct zvol_state_os	*zv_zso;	/* private platform state */
 	boolean_t		zv_threading;	/* volthreading property */
@@ -112,6 +116,7 @@ int zvol_get_data(void *arg, uint64_t arg2, lr_write_t *lr, char *buf,
 int zvol_init_impl(void);
 void zvol_fini_impl(void);
 void zvol_wait_close(zvol_state_t *zv);
+void zvol_wait_writes_held(zvol_state_t *zv);
 int zvol_clone_range(zvol_state_handle_t *, uint64_t,
     zvol_state_handle_t *, uint64_t, uint64_t);
 void zvol_log_clone_range(zilog_t *zilog, dmu_tx_t *tx, int txtype,

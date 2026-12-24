@@ -3130,6 +3130,178 @@ dsl_dataset_modified_since_snap(dsl_dataset_t *ds, dsl_dataset_t *snap)
 	return (B_FALSE);
 }
 
+/*
+ * The guid of the latest snapshot of a dataset that has not been modified
+ * since.  Two datasets for which it is the same have the same contents.
+ */
+static int
+dsl_dataset_unmodified_guid(dsl_dataset_t *ds, uint64_t *guidp)
+{
+	dsl_pool_t *dp = ds->ds_dir->dd_pool;
+	uint64_t snapobj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
+	dsl_dataset_t *snap;
+	int error;
+
+	ASSERT(dsl_pool_config_held(dp));
+
+	if (ds->ds_is_snapshot || snapobj == 0)
+		return (SET_ERROR(EINVAL));
+
+	error = dsl_dataset_hold_obj(dp, snapobj, FTAG, &snap);
+	if (error != 0)
+		return (error);
+
+	/* The latest snapshot of a new pool or clone may be its origin. */
+	if (snap->ds_dir != ds->ds_dir)
+		error = SET_ERROR(EINVAL);
+	else if (dsl_dataset_modified_since_snap(ds, snap))
+		error = SET_ERROR(ETXTBSY);
+	else
+		*guidp = dsl_dataset_phys(snap)->ds_guid;
+	dsl_dataset_rele(snap, FTAG);
+
+	return (error);
+}
+
+/*
+ * Own the dataset named "to" on behalf of a file system or volume that is
+ * about to continue there instead of on "from".  The caller sees to it that
+ * nothing modifies "from".  Fails with ETXTBSY if either dataset has changed
+ * since its latest snapshot, and with EXDEV if those are not the same one.
+ */
+int
+dsl_dataset_switch_own(dsl_dataset_t *from, const char *to,
+    dmu_objset_type_t type, const void *tag, objset_t **osp)
+{
+	dsl_pool_t *dp = from->ds_dir->dd_pool;
+	dsl_dataset_t *ds;
+	objset_t *os;
+	uint64_t from_guid, to_guid;
+	int error;
+
+	dsl_pool_config_enter(dp, FTAG);
+	error = dmu_objset_from_ds(from, &os);
+	dsl_pool_config_exit(dp, FTAG);
+	if (error != 0)
+		return (error);
+
+	for (int t = 0; t < TXG_SIZE; t++) {
+		if (dmu_objset_is_dirty(os, t)) {
+			txg_wait_synced(dp, 0);
+			break;
+		}
+	}
+
+	dsl_pool_config_enter(dp, FTAG);
+	error = dsl_dataset_unmodified_guid(from, &from_guid);
+	dsl_pool_config_exit(dp, FTAG);
+	if (error != 0)
+		return (error);
+
+	error = dsl_pool_hold(to, FTAG, &dp);
+	if (error != 0)
+		return (error);
+	error = dsl_dataset_hold(dp, to, FTAG, &ds);
+	if (error == 0) {
+		error = dsl_dataset_unmodified_guid(ds, &to_guid);
+		if (error == 0)
+			error = dmu_objset_from_ds(ds, &os);
+		/* Records in the ZIL are modifications as well. */
+		if (error == 0 && !BP_IS_HOLE(&os->os_zil_header.zh_log))
+			error = SET_ERROR(ETXTBSY);
+		dsl_dataset_rele(ds, FTAG);
+	}
+	dsl_pool_rele(dp, FTAG);
+	if (error != 0)
+		return (error);
+
+	if (from_guid != to_guid)
+		return (SET_ERROR(EXDEV));
+
+	return (dmu_objset_own(to, type, B_FALSE, B_TRUE, tag, osp));
+}
+
+static int
+dsl_dataset_switch_check(void *arg, dmu_tx_t *tx)
+{
+	return (dsl_props_set_check(arg, tx));
+}
+
+static void
+dsl_dataset_switch_sync(void *arg, dmu_tx_t *tx)
+{
+	dsl_props_set_arg_t *dpsa = arg;
+	dsl_dataset_t *ds;
+
+	VERIFY0(dsl_dataset_hold(dmu_tx_pool(tx), dpsa->dpsa_dsname, FTAG,
+	    &ds));
+	dmu_buf_will_dirty(ds->ds_dbuf, tx);
+	dsl_dataset_phys(ds)->ds_fsid_guid = ds->ds_fsid_guid;
+	dsl_props_set_sync_impl(ds, dpsa->dpsa_source, dpsa->dpsa_props, tx);
+	dsl_dataset_rele(ds, FTAG);
+}
+
+static int
+dsl_dataset_switch_task(dsl_dataset_t *ds, nvlist_t *props)
+{
+	char *name = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
+	dsl_props_set_arg_t dpsa;
+	int error;
+
+	dsl_dataset_name(ds, name);
+	dpsa.dpsa_dsname = name;
+	dpsa.dpsa_source = ZPROP_SRC_LOCAL;
+	dpsa.dpsa_props = props;
+	error = dsl_sync_task(name, dsl_dataset_switch_check,
+	    dsl_dataset_switch_sync, &dpsa, 1 + 2 * fnvlist_num_pairs(props),
+	    ZFS_SPACE_CHECK_RESERVED);
+	kmem_free(name, ZFS_MAX_DATASET_NAME_LEN);
+
+	return (error);
+}
+
+static void
+dsl_dataset_swap_fsid_guid(dsl_dataset_t *a, dsl_dataset_t *b)
+{
+	uint64_t guid = a->ds_fsid_guid;
+
+	/* Both values stay in use, so there is no need for unique_insert(). */
+	a->ds_fsid_guid = b->ds_fsid_guid;
+	b->ds_fsid_guid = guid;
+}
+
+/*
+ * The point of no return of a switch.  In one txg, "to" gets the properties
+ * that tell it is the one in use from now on, and the fsid of "from", which
+ * NFS file handles contain.  The caller owns both datasets, and lets nobody
+ * write to "to" before this returns.
+ */
+int
+dsl_dataset_switch(dsl_dataset_t *from, dsl_dataset_t *to, nvlist_t *props)
+{
+	int error;
+
+	dsl_dataset_swap_fsid_guid(from, to);
+	error = dsl_dataset_switch_task(to, props);
+	if (error != 0)
+		dsl_dataset_swap_fsid_guid(from, to);
+
+	return (error);
+}
+
+/*
+ * Write out the new fsid of the dataset that is no longer in use.  This can
+ * wait until the other one is back at work.
+ */
+void
+dsl_dataset_switched(dsl_dataset_t *from)
+{
+	nvlist_t *props = fnvlist_alloc();
+
+	(void) dsl_dataset_switch_task(from, props);
+	fnvlist_free(props);
+}
+
 static int
 dsl_dataset_rename_snapshot_check_impl(dsl_pool_t *dp,
     dsl_dataset_t *hds, void *arg)

@@ -400,6 +400,11 @@ blkptr_t *dsl_dataset_get_blkptr(dsl_dataset_t *ds);
 
 spa_t *dsl_dataset_get_spa(dsl_dataset_t *ds);
 
+int dsl_dataset_switch_own(dsl_dataset_t *from, const char *to,
+    dmu_objset_type_t type, const void *tag, objset_t **osp);
+int dsl_dataset_switch(dsl_dataset_t *from, dsl_dataset_t *to,
+    nvlist_t *props);
+void dsl_dataset_switched(dsl_dataset_t *from);
 boolean_t dsl_dataset_modified_since_snap(dsl_dataset_t *ds,
     dsl_dataset_t *snap);
 

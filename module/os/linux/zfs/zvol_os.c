@@ -580,6 +580,7 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 		 * concurrently opened.  Will be released after the i/o
 		 * completes.
 		 */
+write_enter:
 		rw_enter(&zv->zv_suspend_lock, RW_READER);
 
 		/*
@@ -602,6 +603,17 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 				    ZIL_REPLAY_NEEDED));
 			}
 			rw_downgrade(&zv->zv_suspend_lock);
+		}
+
+		if (unlikely(zv->zv_writes_held)) {
+			rw_exit(&zv->zv_suspend_lock);
+			zvol_wait_writes_held(zv);
+			/* The volume may have become read-only meanwhile. */
+			if (zv->zv_flags & ZVOL_RDONLY) {
+				zvol_end_io(bio, rq, SET_ERROR(EROFS));
+				goto out;
+			}
+			goto write_enter;
 		}
 
 		if (unlikely(zv->zv_flags & ZVOL_RESUME_FAILED)) {
@@ -1428,6 +1440,7 @@ zvol_alloc(dev_t dev, const char *name, uint64_t dsobj, uint64_t volsize,
 	list_link_init(&zv->zv_next);
 	mutex_init(&zv->zv_state_lock, NULL, MUTEX_DEFAULT, NULL);
 	cv_init(&zv->zv_removing_cv, NULL, CV_DEFAULT, NULL);
+	cv_init(&zv->zv_writes_cv, NULL, CV_DEFAULT, NULL);
 
 	zv->zv_zso->use_blk_mq = zvol_use_blk_mq;
 
@@ -1588,6 +1601,7 @@ zvol_os_free(zvol_state_t *zv)
 	zfs_rangelock_fini(&zv->zv_rangelock);
 
 	cv_destroy(&zv->zv_removing_cv);
+	cv_destroy(&zv->zv_writes_cv);
 	mutex_destroy(&zv->zv_state_lock);
 	dataset_kstats_destroy(&zv->zv_kstat);
 

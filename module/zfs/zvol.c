@@ -381,6 +381,12 @@ zvol_set_volsize(const char *name, uint64_t volsize)
 		goto out;
 	}
 
+	/* The size is part of the contents. */
+	if (zv != NULL && zv->zv_writes_held) {
+		error = SET_ERROR(EBUSY);
+		goto out;
+	}
+
 	if ((error = dmu_object_info(os, ZVOL_OBJ, doi)) ||
 	    (error = zvol_check_volsize(volsize, doi->doi_data_block_size)))
 		goto out;
@@ -460,6 +466,28 @@ zvol_set_volthreading(const char *name, boolean_t value)
 }
 
 /*
+ * Make a volume read-only or writable.  While writes are held this waits for
+ * zvol_release_writes(): a write that comes meanwhile has to wait as well, it
+ * must not fail because of what may be undone, or before zvol_switch().
+ */
+static void
+zvol_set_rdonly(zvol_state_t *zv, boolean_t readonly)
+{
+	ASSERT(MUTEX_HELD(&zv->zv_state_lock));
+
+	zv->zv_ro_deferred = zv->zv_writes_held;
+	zv->zv_ro_newval = readonly;
+	if (zv->zv_ro_deferred)
+		return;
+
+	zvol_os_set_disk_ro(zv, readonly);
+	if (readonly)
+		zv->zv_flags |= ZVOL_RDONLY;
+	else
+		zv->zv_flags &= ~ZVOL_RDONLY;
+}
+
+/*
  * Update zvol ro property.
  */
 int
@@ -468,13 +496,7 @@ zvol_set_ro(const char *name, boolean_t value)
 	zvol_state_t *zv = zvol_find_by_name_live(name);
 	if (zv == NULL)
 		return (-1);
-	if (value) {
-		zvol_os_set_disk_ro(zv, 1);
-		zv->zv_flags |= ZVOL_RDONLY;
-	} else {
-		zvol_os_set_disk_ro(zv, 0);
-		zv->zv_flags &= ~ZVOL_RDONLY;
-	}
+	zvol_set_rdonly(zv, value);
 	mutex_exit(&zv->zv_state_lock);
 	return (0);
 }
@@ -681,6 +703,7 @@ zvol_clone_range(zvol_state_t *zv_src, uint64_t inoff, zvol_state_t *zv_dst,
 	size_t maxblocks;
 	int error = 0;
 
+again:
 	rw_enter(&zv_dst->zv_suspend_lock, RW_READER);
 	if (zv_dst->zv_zilog == NULL &&
 	    !(zv_dst->zv_flags & ZVOL_RESUME_FAILED)) {
@@ -695,6 +718,13 @@ zvol_clone_range(zvol_state_t *zv_src, uint64_t inoff, zvol_state_t *zv_dst,
 			    ZIL_REPLAY_NEEDED));
 		}
 		rw_downgrade(&zv_dst->zv_suspend_lock);
+	}
+	if (zv_dst->zv_writes_held) {
+		rw_exit(&zv_dst->zv_suspend_lock);
+		zvol_wait_writes_held(zv_dst);
+		if (zv_dst->zv_flags & ZVOL_RDONLY)
+			return (SET_ERROR(EROFS));
+		goto again;
 	}
 	if (zv_src != zv_dst)
 		rw_enter(&zv_src->zv_suspend_lock, RW_READER);
@@ -1224,14 +1254,8 @@ zvol_setup_zv(zvol_state_t *zv)
 	zvol_os_set_capacity(zv, volsize >> 9);
 	zv->zv_volsize = volsize;
 
-	if (ro || dmu_objset_is_snapshot(os) ||
-	    !spa_writeable(dmu_objset_spa(os))) {
-		zvol_os_set_disk_ro(zv, 1);
-		zv->zv_flags |= ZVOL_RDONLY;
-	} else {
-		zvol_os_set_disk_ro(zv, 0);
-		zv->zv_flags &= ~ZVOL_RDONLY;
-	}
+	zvol_set_rdonly(zv, ro || dmu_objset_is_snapshot(os) ||
+	    !spa_writeable(dmu_objset_spa(os)));
 	return (0);
 }
 
@@ -1371,6 +1395,211 @@ zvol_resume(zvol_state_t *zv)
 
 	if (zv->zv_flags & ZVOL_REMOVING)
 		cv_broadcast(&zv->zv_removing_cv);
+
+	return (error);
+}
+
+/*
+ * Make all writes to an open volume wait, until zvol_release_writes().
+ * Unlike zvol_suspend() this may last beyond the current ioctl, reads go on,
+ * and no lock is held in the meantime, so that snapshots, sends and
+ * zvol_suspend() still work.  On return all writes that came before are
+ * finished.
+ */
+int
+zvol_hold_writes(const char *name, zvol_state_t **zvp)
+{
+	zvol_state_t *zv;
+	int error = 0;
+
+	/* Being the writer means that no write is under way. */
+	zv = zvol_find_by_name(name, RW_WRITER);
+	if (zv == NULL)
+		return (SET_ERROR(ENOENT));
+
+	if (zv->zv_open_count == 0 || (zv->zv_flags & ZVOL_REMOVING)) {
+		error = SET_ERROR(ENOENT);
+	} else if (zv->zv_writes_held) {
+		error = SET_ERROR(EBUSY);
+	} else if (zv->zv_flags & ZVOL_RDONLY) {
+		error = SET_ERROR(EROFS);
+	} else {
+		zv->zv_writes_held = B_TRUE;
+		zv->zv_ro_deferred = B_FALSE;
+		/* Keeps the zvol_state_t from being freed. */
+		atomic_inc(&zv->zv_suspend_ref);
+		*zvp = zv;
+	}
+	mutex_exit(&zv->zv_state_lock);
+	rw_exit(&zv->zv_suspend_lock);
+
+	return (error);
+}
+
+void
+zvol_release_writes(zvol_state_t *zv)
+{
+	mutex_enter(&zv->zv_state_lock);
+	zv->zv_writes_held = B_FALSE;
+	if (zv->zv_ro_deferred)
+		zvol_set_rdonly(zv, zv->zv_ro_newval);
+	cv_broadcast(&zv->zv_writes_cv);
+	atomic_dec(&zv->zv_suspend_ref);
+	if (zv->zv_flags & ZVOL_REMOVING)
+		cv_broadcast(&zv->zv_removing_cv);
+	mutex_exit(&zv->zv_state_lock);
+}
+
+/*
+ * For a write that found zv_writes_held set.  The caller has dropped
+ * zv_suspend_lock, and has to check again after taking it.
+ */
+void
+zvol_wait_writes_held(zvol_state_t *zv)
+{
+	mutex_enter(&zv->zv_state_lock);
+	while (zv->zv_writes_held)
+		cv_wait_idle(&zv->zv_writes_cv, &zv->zv_state_lock);
+	mutex_exit(&zv->zv_state_lock);
+}
+
+/*
+ * Find what could keep a suspended volume from being attached to another
+ * objset, as long as it can still be resumed where it was.
+ */
+static int
+zvol_switch_check(zvol_state_t *zv, objset_t *os)
+{
+	dmu_object_info_t doi;
+	int error;
+
+	error = dmu_objset_authenticate(os);
+	if (error == 0)
+		error = dmu_object_info(os, ZVOL_OBJ, &doi);
+	/* The block size of the device can't change. */
+	if (error == 0 && doi.doi_data_block_size != zv->zv_volblocksize)
+		error = SET_ERROR(EINVAL);
+
+	return (error);
+}
+
+/*
+ * Attach a suspended volume to another objset.
+ */
+static int
+zvol_switch_objset(zvol_state_t *zv, objset_t *os)
+{
+	/* The kstats are named after the pool and the objset. */
+	dataset_kstats_destroy(&zv->zv_kstat);
+	(void) dataset_kstats_create(&zv->zv_kstat, os);
+
+	zv->zv_objset = os;
+	zv->zv_dsobj = dmu_objset_id(os);
+
+	return (zvol_setup_zv(zv));
+}
+
+/*
+ * Let an open volume continue on another dataset that holds the same
+ * contents, possibly in another pool.  Whoever has the device open notices
+ * nothing but a delay.  Fails with ENOENT if the volume is not open, as then
+ * there is nothing to continue.
+ */
+int
+zvol_switch(const char *from, const char *to, nvlist_t *props)
+{
+	zvol_state_t *zv;
+	objset_t *oldos, *newos;
+	boolean_t last;
+	int error;
+
+#ifdef __FreeBSD__
+	/*
+	 * zvol_os_rename_minor() replaces the device, so there is no way yet
+	 * to keep it open.
+	 */
+	return (SET_ERROR(ENOTSUP));
+#endif
+
+	zv = zvol_find_by_name(to, RW_NONE);
+	if (zv != NULL) {
+		mutex_exit(&zv->zv_state_lock);
+		return (SET_ERROR(EBUSY));
+	}
+
+	error = zvol_suspend(from, &zv);
+	if (error != 0)
+		return (error);
+
+	/* It can neither become nor cease to be 0 while suspended. */
+	if (zv->zv_open_count == 0) {
+		(void) zvol_resume(zv);
+		return (SET_ERROR(ENOENT));
+	}
+
+	oldos = zv->zv_objset;
+	error = dsl_dataset_switch_own(dmu_objset_ds(oldos), to, DMU_OST_ZVOL,
+	    zv, &newos);
+	if (error == 0) {
+		error = zvol_switch_check(zv, newos);
+		if (error == 0) {
+			error = dsl_dataset_switch(dmu_objset_ds(oldos),
+			    dmu_objset_ds(newos), props);
+		}
+		if (error != 0)
+			dmu_objset_disown(newos, B_TRUE, zv);
+	}
+	if (error != 0) {
+		(void) zvol_resume(zv);
+		return (error);
+	}
+
+	/*
+	 * From here on "to" is the one to use, whatever happens.  Should it
+	 * fail to be set up, then I/O fails, as in zvol_resume().
+	 */
+	mutex_enter(&zv->zv_state_lock);
+	spa_open_ref(dmu_objset_spa(newos), zv);
+	error = zvol_switch_objset(zv, newos);
+	if (error == 0)
+		zv->zv_flags &= ~ZVOL_RESUME_FAILED;
+	else
+		zv->zv_flags |= ZVOL_RESUME_FAILED;
+
+	/*
+	 * The name can only change once zv_suspend_lock is dropped, as
+	 * zvol_state_lock comes first.  Count as one who has it open, so that
+	 * zvol_first_open() can't come across the old name with the new
+	 * zv_dsobj.
+	 */
+	zv->zv_open_count++;
+	mutex_exit(&zv->zv_state_lock);
+	rw_exit(&zv->zv_suspend_lock);
+
+	rw_enter(&zvol_state_lock, RW_WRITER);
+	mutex_enter(&zv->zv_state_lock);
+	(void) zvol_os_rename_minor(zv, to);
+	mutex_exit(&zv->zv_state_lock);
+	rw_exit(&zvol_state_lock);
+
+	/* Everyone else may have closed it by now. */
+	rw_enter(&zv->zv_suspend_lock, RW_READER);
+	mutex_enter(&zv->zv_state_lock);
+	last = (--zv->zv_open_count == 0);
+	if (last)
+		zvol_last_close(zv);
+	mutex_exit(&zv->zv_state_lock);
+	rw_exit(&zv->zv_suspend_lock);
+
+	mutex_enter(&zv->zv_state_lock);
+	atomic_dec(&zv->zv_suspend_ref);
+	if (zv->zv_flags & ZVOL_REMOVING)
+		cv_broadcast(&zv->zv_removing_cv);
+	mutex_exit(&zv->zv_state_lock);
+
+	dsl_dataset_switched(dmu_objset_ds(oldos));
+	spa_close(dmu_objset_spa(oldos), zv);
+	dmu_objset_disown(oldos, B_TRUE, zv);
 
 	return (error);
 }

@@ -46,6 +46,9 @@ extern int zvol_set_ro(const char *, boolean_t);
 extern int zvol_suspend(const char *, zvol_state_handle_t **);
 extern int zvol_resume(zvol_state_handle_t *);
 extern void *zvol_tag(zvol_state_handle_t *);
+extern int zvol_hold_writes(const char *, zvol_state_handle_t **);
+extern void zvol_release_writes(zvol_state_handle_t *);
+extern int zvol_switch(const char *, const char *, nvlist_t *);
 
 extern int zvol_init(void);
 extern void zvol_fini(void);

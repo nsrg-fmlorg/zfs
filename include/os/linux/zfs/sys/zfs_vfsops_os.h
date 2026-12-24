@@ -130,6 +130,10 @@ struct zfsvfs {
 	avl_tree_t	*z_hold_trees;	/* znode hold trees */
 	kmutex_t	*z_hold_locks;	/* znode hold locks */
 	taskqid_t	z_drain_task;	/* task id for the unlink drain task */
+	kmutex_t	z_writes_lock;	/* protects the next three */
+	boolean_t	z_writes_held;	/* zfs_hold_writes() is in effect */
+	boolean_t	z_ro_deferred;	/* readonly changed in the meantime */
+	boolean_t	z_ro_newval;	/* and this is its new value */
 };
 
 #define	ZFS_TEARDOWN_INIT(zfsvfs)		\
@@ -224,6 +228,10 @@ extern void zfs_fini(void);
 
 extern int zfs_suspend_fs(zfsvfs_t *zfsvfs);
 extern int zfs_resume_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);
+extern int zfs_switch_fs(zfsvfs_t *zfsvfs, objset_t *os);
+extern int zfs_hold_writes(zfsvfs_t *zfsvfs);
+extern void zfs_release_writes(zfsvfs_t *zfsvfs);
+extern void zfs_writes_released(zfsvfs_t *zfsvfs);
 extern int zfs_end_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);
 extern void zfs_exit_fs(zfsvfs_t *zfsvfs);
 extern int zfs_set_version(zfsvfs_t *zfsvfs, uint64_t newvers);

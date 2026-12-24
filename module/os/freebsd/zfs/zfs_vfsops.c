@@ -2137,6 +2137,99 @@ bail:
 	return (err);
 }
 
+/*
+ * Prepare a suspended file system to be resumed on another dataset, os, that
+ * holds the same contents.  The caller owns os with zfsvfs as the tag.  On
+ * error zfs_resume_fs() can still resume the file system where it was, since
+ * that sets up again all that zfsvfs_init() has changed here.
+ */
+int
+zfs_switch_fs(zfsvfs_t *zfsvfs, objset_t *os)
+{
+	objset_t *oldos = zfsvfs->z_os;
+	char *name;
+	int error;
+
+	ASSERT(ZFS_TEARDOWN_WRITE_HELD(zfsvfs));
+	ASSERT(ZFS_TEARDOWN_INACTIVE_WRITE_HELD(zfsvfs));
+
+	error = dmu_objset_authenticate(os);
+	if (error == 0)
+		error = zfsvfs_init(zfsvfs, os);
+	zfsvfs->z_os = oldos;
+	if (error != 0)
+		return (error);
+
+	/* The kstats are named after the pool and the objset. */
+	dataset_kstats_destroy(&zfsvfs->z_kstat);
+	error = dataset_kstats_create(&zfsvfs->z_kstat, os);
+	if (error != 0) {
+		(void) dataset_kstats_create(&zfsvfs->z_kstat, oldos);
+		return (error);
+	}
+
+	name = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
+	dmu_objset_name(os, name);
+	vfs_mountedfrom(zfsvfs->z_vfs, name);
+	kmem_free(name, ZFS_MAX_DATASET_NAME_LEN);
+
+	return (0);
+}
+
+/*
+ * Make everyone who wants to modify the file system wait, until
+ * zfs_release_writes().  Unlike zfs_suspend_fs() this may last beyond the
+ * current ioctl, reads go on, and no ZFS lock is held in the meantime, so
+ * that snapshots, sends and even zfs_suspend_fs() still work.
+ *
+ * The caller holds the mount busy.
+ */
+int
+zfs_hold_writes(zfsvfs_t *zfsvfs)
+{
+	vfs_t *vfsp = zfsvfs->z_vfs;
+	int error;
+
+	if (zfs_is_readonly(zfsvfs))
+		return (SET_ERROR(EROFS));
+
+	error = vfs_write_suspend(vfsp, 0);
+	if (error != 0)
+		return (SET_ERROR(error == EALREADY ? EBUSY : error));
+
+	/*
+	 * The suspension is not tied to this thread: it has to wait like
+	 * everyone else, and another one may call zfs_release_writes().
+	 */
+	MNT_ILOCK(vfsp);
+	vfsp->mnt_susp_owner = NULL;
+	MNT_IUNLOCK(vfsp);
+	zfsvfs->z_writes_held = B_TRUE;
+
+	/* Keep the mount from going away before zfs_release_writes(). */
+	vfs_ref(vfsp);
+
+	return (0);
+}
+
+/*
+ * Undo zfs_hold_writes().  May be called from any thread.
+ */
+void
+zfs_release_writes(zfsvfs_t *zfsvfs)
+{
+	vfs_t *vfsp = zfsvfs->z_vfs;
+
+	zfsvfs->z_writes_held = B_FALSE;
+
+	/* vfs_write_resume() wants to be called by the owner. */
+	MNT_ILOCK(vfsp);
+	vfsp->mnt_susp_owner = curthread;
+	MNT_IUNLOCK(vfsp);
+	vfs_write_resume(vfsp, 0);
+	vfs_rel(vfsp);
+}
+
 static void
 zfs_freevfs(vfs_t *vfsp)
 {

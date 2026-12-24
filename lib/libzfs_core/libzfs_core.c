@@ -2089,3 +2089,61 @@ lzc_wait_inject(uint64_t *state, hrtime_t timeout)
 
 	return (error);
 }
+
+/*
+ * Make whoever writes to a mounted file system or an open volume wait, until
+ * cleanup_fd, a descriptor of ZFS_DEV, is closed.  Reads go on, and so do
+ * snapshots and sends.  On success nothing modifies the dataset any more, so a
+ * snapshot taken now is as good as one taken when cleanup_fd is closed.
+ *
+ * The caller must not write to the file system itself in the meantime.
+ *
+ * Returns ENOENT if the dataset is not in use, EROFS if it is in use, but
+ * read-only, and EBUSY if its writes are being held already.
+ */
+int
+lzc_hold_writes(const char *fsname, int cleanup_fd)
+{
+	nvlist_t *args = fnvlist_alloc();
+	nvlist_t *result = NULL;
+	int error;
+
+	fnvlist_add_int32(args, "cleanup_fd", cleanup_fd);
+	error = lzc_ioctl(ZFS_IOC_HOLD_WRITES, fsname, args, &result);
+	fnvlist_free(args);
+	fnvlist_free(result);
+
+	return (error);
+}
+
+/*
+ * Let a mounted file system or an open volume, "from", continue on the
+ * dataset "to", which may be in another pool.  It stays mounted or open all
+ * the time.  The latest snapshot of both has to be the same, i.e. have been
+ * received from the other one, and neither may have changed since.
+ *
+ * The properties, if any, are set on "to" before anything can be written to
+ * it.  They may be readonly, canmount and volmode, as numbers, and user
+ * properties.
+ *
+ * Returns ENOENT if "from" is not in use, ETXTBSY if either dataset has been
+ * modified since its latest snapshot, EXDEV if those are different, EBUSY if
+ * "to" is in use and EACCES if its key is not loaded.  In all these cases
+ * nothing has changed.
+ */
+int
+lzc_switch(const char *from, const char *to, nvlist_t *props)
+{
+	nvlist_t *args = fnvlist_alloc();
+	nvlist_t *result = NULL;
+	int error;
+
+	fnvlist_add_string(args, "to", to);
+	if (props != NULL)
+		fnvlist_add_nvlist(args, "props", props);
+	error = lzc_ioctl(ZFS_IOC_SWITCH, from, args, &result);
+	fnvlist_free(args);
+	fnvlist_free(result);
+
+	return (error);
+}

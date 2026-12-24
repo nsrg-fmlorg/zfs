@@ -63,6 +63,7 @@ struct zfsvfs {
 	boolean_t	z_atime;	/* enable atimes mount option */
 	boolean_t	z_relatime;	/* enable relatime mount option */
 	boolean_t	z_unmounted;	/* unmounted */
+	boolean_t	z_writes_held;	/* zfs_hold_writes() is in effect */
 	boolean_t	z_use_hold;	/* held via dmu_objset_hold */
 	zfs_teardown_lock_t z_teardown_lock;
 	zfs_teardown_inactive_lock_t z_teardown_inactive_lock;
@@ -214,6 +215,9 @@ extern void zfs_fini(void);
 
 extern int zfs_suspend_fs(zfsvfs_t *zfsvfs);
 extern int zfs_resume_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);
+extern int zfs_switch_fs(zfsvfs_t *zfsvfs, objset_t *os);
+extern int zfs_hold_writes(zfsvfs_t *zfsvfs);
+extern void zfs_release_writes(zfsvfs_t *zfsvfs);
 extern int zfs_end_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);
 extern int zfs_set_version(zfsvfs_t *zfsvfs, uint64_t newvers);
 extern int zfsvfs_create(const char *name, boolean_t readonly, zfsvfs_t **zfvp);

@@ -1238,7 +1238,9 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 
 /*
  * Prepare to write: returns EIO if zvol_resume() failed, otherwise makes
- * sure the ZIL is open.  Called and returns with zv_suspend_lock held as
+ * sure the ZIL is open.  Waits as long as zvol_hold_writes() is in effect, and
+ * returns EROFS if the volume has become read-only by then.
+ * Called and returns with zv_suspend_lock held as
  * reader, though it may drop the lock in between.
  */
 static int
@@ -1246,6 +1248,7 @@ zvol_ensure_zilog(zvol_state_t *zv)
 {
 	ASSERT(ZVOL_RW_READ_HELD(&zv->zv_suspend_lock));
 
+again:
 	/*
 	 * Open a ZIL if this is the first time we have written to this
 	 * zvol. We protect zv->zv_zilog with zv_suspend_lock rather
@@ -1267,6 +1270,15 @@ zvol_ensure_zilog(zvol_state_t *zv)
 			    ZIL_REPLAY_NEEDED);
 		}
 		rw_downgrade(&zv->zv_suspend_lock);
+	}
+
+	if (zv->zv_writes_held) {
+		rw_exit(&zv->zv_suspend_lock);
+		zvol_wait_writes_held(zv);
+		rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+		if (zv->zv_flags & ZVOL_RDONLY)
+			return (SET_ERROR(EROFS));
+		goto again;
 	}
 
 	/*
@@ -1387,6 +1399,7 @@ zvol_alloc(const char *name, uint64_t dsobj, uint64_t volsize,
 	zv = kmem_zalloc(sizeof (*zv), KM_SLEEP);
 	mutex_init(&zv->zv_state_lock, NULL, MUTEX_DEFAULT, NULL);
 	cv_init(&zv->zv_removing_cv, NULL, CV_DEFAULT, NULL);
+	cv_init(&zv->zv_writes_cv, NULL, CV_DEFAULT, NULL);
 	zv->zv_zso = kmem_zalloc(sizeof (struct zvol_state_os), KM_SLEEP);
 	zv->zv_volmode = volmode;
 	zv->zv_volsize = volsize;
@@ -1524,6 +1537,7 @@ zvol_os_free(zvol_state_t *zv)
 
 	mutex_destroy(&zv->zv_state_lock);
 	cv_destroy(&zv->zv_removing_cv);
+	cv_destroy(&zv->zv_writes_cv);
 	dataset_kstats_destroy(&zv->zv_kstat);
 	kmem_free(zv, sizeof (zvol_state_t));
 	zvol_minors--;

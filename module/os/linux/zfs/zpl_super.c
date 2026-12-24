@@ -1045,6 +1045,17 @@ zpl_init_fs_context(struct fs_context *fc)
 	return (0);
 }
 
+/*
+ * There is no ->freeze_fs(), so FIFREEZE remains unsupported: only
+ * zfs_hold_writes() freezes a ZFS super block.
+ */
+static int
+zpl_unfreeze_fs(struct super_block *sb)
+{
+	zfs_writes_released(sb->s_fs_info);
+	return (0);
+}
+
 const struct super_operations zpl_super_operations = {
 	.alloc_inode		= zpl_inode_alloc,
 #ifdef HAVE_SOPS_FREE_INODE
@@ -1057,6 +1068,7 @@ const struct super_operations zpl_super_operations = {
 	.evict_inode		= zpl_evict_inode,
 	.put_super		= zpl_put_super,
 	.sync_fs		= zpl_sync_fs,
+	.unfreeze_fs		= zpl_unfreeze_fs,
 	.statfs			= zpl_statfs,
 	.show_devname		= zpl_show_devname,
 	.show_options		= zpl_show_options,
