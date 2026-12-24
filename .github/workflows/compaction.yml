@@ -1,0 +1,121 @@
+name: compaction
+
+on:
+  push:
+    branches: [compaction-ci]
+
+concurrency:
+  group: compaction
+  cancel-in-progress: true
+
+# The same ztest runs, from the same seed, on three trees: is the double free
+# of the first log block there without compaction, and does the fix of
+# openzfs#19831 end it?
+jobs:
+  ztest:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - tree: base
+          ref: e6f6f641fa40918f680ccadb0bef59ddfb3e3fae
+        - tree: compaction
+          ref: compaction-ci
+        - tree: compaction with the zil fix
+          ref: compaction-ci
+          patch: .github/zil-19831.diff
+    name: ${{ matrix.tree }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 206
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        ref: ${{ matrix.ref }}
+    - name: Tree
+      run: |
+        [ -z "${{ matrix.patch }}" ] || git apply -v ${{ matrix.patch }}
+        git log --oneline -1
+        git diff --stat
+        grep -c zl_crash_km module/zfs/zil.c || true
+        ls module/zfs/compact.c || true
+    - name: Dependencies
+      timeout-minutes: 5
+      run: |
+        sudo apt-get update >/dev/null
+        sudo apt-get purge -y snapd google-chrome-stable firefox >/dev/null
+        ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu24
+        sudo apt-get install -y ksh fio sysstat bc gdb >/dev/null
+    - name: Build
+      timeout-minutes: 11
+      run: |
+        ./autogen.sh >/dev/null
+        ./configure --prefix=/usr --sysconfdir=/etc --enable-debug --enable-debuginfo \
+            --enable-asan --enable-ubsan --enable-debug-kmem >/dev/null
+        make -j$(nproc) >/dev/null
+        sudo make install >/dev/null
+        sudo depmod
+        sudo mkdir -p /etc/zfs
+        sudo modprobe zfs
+    - name: ztest
+      timeout-minutes: 190
+      run: |
+        sudo mkdir -p /mnt/zloop/cores
+        # Only the run that crashed, over and over
+        sudo python3 - /usr/share/zfs/zloop.sh <<'EOS'
+        import sys
+        p = sys.argv[1]
+        s = open(p).read()
+        def after(line, new):
+            global s
+            assert s.count(line) == 1, line
+            s = s.replace(line, line + new)
+        after('\tzopt="$zopt -J $ztest_seed"\n',
+            '\tzopt="-G -VVVVV -K raidz -m 1 -r 0 -D 0 -S 0 -R 2 -v 4 -a 9'
+            ' -C special=random -s 512m -f $workdir -J '
+            '281112c26504686237591ba10cb93d9871205f172e7176d557ca4a96541c0413"\n')
+        after('\tztrc=$?\n',
+            '\techo "exit $ztrc, suspended $(grep -c "and has been suspended"'
+            ' ztest.out), resumed $(grep -c "resuming from suspended" ztest.out)"\n')
+        open(p, 'w').write(s)
+        EOS
+        bash -n /usr/share/zfs/zloop.sh
+        sudo bash -c 'ulimit -c unlimited; exec /usr/share/zfs/zloop.sh \
+            -S 1547 -t 10800 -k 900 -l -m 3 -c /mnt/zloop/cores -f /mnt/zloop \
+            -- -a 12 -T 120 -P 40 -V -G'
+    - name: Records of the crashes
+      timeout-minutes: 6
+      if: ${{ !cancelled() }}
+      run: |
+        cat > $RUNNER_TEMP/look.sh <<'EOS'
+        for d in /mnt/zloop/cores/*/; do
+            [ -f $d/ztest.out ] || continue
+            echo "==== $d"; ls -l $d
+            echo "== history"; cut -c1-400 $d/ztest.history | tail -20
+            echo "== suspended?"
+            grep -ic suspend $d/ztest.out
+            grep -in suspend $d/ztest.out | cut -c1-300 | tail -40
+            echo "== end of ztest.out"; tail -150 $d/ztest.out | cut -c1-300
+            echo "== backtrace"
+            sed -n '/Backtrace /,/Libraries/p' $d/ztest.gdb | cut -c1-400 | head -60
+            core=$(ls $d/core* 2>/dev/null | head -1)
+            if [ -n "$core" ]; then
+                gdb --batch --quiet \
+                    -ex 'set print pretty on' \
+                    -ex 'frame function zil_free_log_block' -ex 'info args' \
+                    -ex 'p/x *bp' \
+                    -ex 'frame function zil_parse' -ex 'info args' -ex 'info locals' \
+                    -ex 'p *zilog->zl_header' -ex 'p zilog->zl_sync' \
+                    -ex 'p zilog->zl_spa->spa_suspended' \
+                    -ex 'p zilog->zl_spa->spa_syncing_txg' \
+                    -ex 'frame function dsl_destroy_head_sync_impl' -ex 'info locals' \
+                    $(command -v ztest) $core 2>&1 | grep -v 'New LWP' | cut -c1-300 | tail -250
+            fi
+            echo "== zdb of zloop"
+            wc -l $d/ztest.zdb
+            head -30 $d/ztest.zdb | cut -c1-300; echo ...; tail -60 $d/ztest.zdb | cut -c1-300
+            echo "== log headers on disk"
+            timeout 60 zdb -e -p $d/vdev -ivv ztest 2>&1 |
+                grep -v '^$' | cut -c1-300 | head -200
+        done
+        EOS
+        sudo bash $RUNNER_TEMP/look.sh || true
