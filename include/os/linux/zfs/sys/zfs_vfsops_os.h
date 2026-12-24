@@ -95,6 +95,9 @@ struct zfsvfs {
 	krwlock_t	z_teardown_inactive_lock;
 	list_t		z_all_znodes;	/* all znodes in the fs */
 	unsigned long	z_rollback_time; /* last online rollback time */
+	uint64_t	z_mount_id;	/* random, different for each mount */
+	uint64_t	z_change_epoch;	/* see DS_FIELD_CHANGE_EPOCH */
+	boolean_t	z_leases_frozen; /* contents about to be exchanged */
 	uint64_t	z_snap_atime;	/* last snapshot access time */
 	kmutex_t	z_znodes_lock;	/* lock for z_all_znodes */
 	arc_prune_t	*z_arc_prune;	/* called by ARC to prune caches */

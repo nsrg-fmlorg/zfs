@@ -1791,6 +1791,36 @@ typedef struct zfs_rewrite_args {
 #define	ZFS_IOC_REWRITE		_IOW(0x83, 3, zfs_rewrite_args_t)
 
 /*
+ * The version of a file or directory, for programs that keep a copy of it.
+ *
+ * Two answers describe the same contents if pool_epoch, ds_guid, ds_epoch,
+ * object, gen and seq are all equal, both have ZFS_CHANGE_STABLE, and either
+ * the older one has ZFS_CHANGE_SYNCED or both have the same mount_id.
+ *
+ * The answer is a statement about the time of the call.  The caller has to
+ * exclude writers (with a lease or a delegation) if it reads the contents to
+ * go with it.
+ */
+typedef struct zfs_change {
+	uint64_t	pool_epoch;	/* replaced by a rewind of the pool */
+	uint64_t	ds_guid;	/* guid of the dataset */
+	uint64_t	ds_epoch;	/* replaced by rollback and receive */
+	uint64_t	mount_id;	/* different for each mount */
+	uint64_t	object;
+	uint64_t	gen;		/* generation of the object */
+	uint64_t	seq;		/* incremented by each change */
+	uint64_t	flags;
+} zfs_change_t;
+
+/* zfs_change flags */
+#define	ZFS_CHANGE_STABLE	0x1 /* seq is recorded, it can not go back. */
+#define	ZFS_CHANGE_SYNCED	0x2 /* ... and is on stable storage. */
+#define	ZFS_CHANGE_FROZEN	0x4 /* A rollback or receive is under way. */
+
+#define	ZFS_IOC_GETCHANGE	_IOR(0x83, 5, zfs_change_t)
+#define	ZFS_IOC_ENABLECHANGE	_IO(0x83, 6)
+
+/*
  * ZFS-specific error codes used for returning descriptive errors
  * to the userland through zfs ioctls.
  *

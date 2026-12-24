@@ -1289,6 +1289,50 @@ zpl_ioctl_rewrite(struct file *filp, void __user *arg)
 	return (err);
 }
 
+static int
+zpl_ioctl_getchange(struct file *filp, void __user *arg)
+{
+	struct inode *ip = file_inode(filp);
+	zfs_change_t zc = { 0 };
+	fstrans_cookie_t cookie;
+	int err;
+
+	/*
+	 * zpl_page_mkwrite() advances z_seq only when a clean page is stored
+	 * to.  Write the dirty pages, or a later store to one of them would
+	 * change the file and leave the version that is returned here.
+	 */
+	if (S_ISREG(ip->i_mode)) {
+		err = filemap_write_and_wait(ip->i_mapping);
+		if (err != 0)
+			return (err);
+	}
+
+	cookie = spl_fstrans_mark();
+	err = -zfs_getchange(ITOZ(ip), &zc);
+	spl_fstrans_unmark(cookie);
+	if (err != 0)
+		return (err);
+
+	return (copy_to_user(arg, &zc, sizeof (zc)) ? -EFAULT : 0);
+}
+
+static int
+zpl_ioctl_enablechange(struct file *filp)
+{
+	cred_t *cr = CRED();
+	fstrans_cookie_t cookie;
+	int err;
+
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	err = -zfs_enablechange(ITOZ(file_inode(filp)), cr);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+
+	return (err);
+}
+
 /*
  * Linux 6.9 added FS_IOC_GETFSUUID, together with super_set_uuid(), and
  * serves the ioctl in the VFS, from sb->s_uuid, before it calls the
@@ -1356,6 +1400,10 @@ zpl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return (zpl_ioctl_setdosflags(filp, (void *)arg));
 	case ZFS_IOC_REWRITE:
 		return (zpl_ioctl_rewrite(filp, (void *)arg));
+	case ZFS_IOC_GETCHANGE:
+		return (zpl_ioctl_getchange(filp, (void *)arg));
+	case ZFS_IOC_ENABLECHANGE:
+		return (zpl_ioctl_enablechange(filp));
 	default:
 		return (-ENOTTY);
 	}

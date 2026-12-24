@@ -459,6 +459,8 @@ zfsvfs_init(zfsvfs_t *zfsvfs, objset_t *os)
 	zfsvfs->z_max_blksz = SPA_OLD_MAXBLOCKSIZE;
 	zfsvfs->z_show_ctldir = ZFS_SNAPDIR_VISIBLE;
 	zfsvfs->z_os = os;
+	zfsvfs->z_change_epoch =
+	    dsl_dataset_change_epoch(dmu_objset_ds(os));
 
 	error = zfs_get_zplprop(os, ZFS_PROP_VERSION, &zfsvfs->z_version);
 	if (error == 0)
@@ -691,6 +693,8 @@ zfsvfs_create_impl(zfsvfs_t **zfvp, zfsvfs_t *zfsvfs, objset_t *os)
 
 	zfsvfs->z_vfs = NULL;
 	zfsvfs->z_sb = NULL;
+	(void) random_get_pseudo_bytes((uint8_t *)&zfsvfs->z_mount_id,
+	    sizeof (zfsvfs->z_mount_id));
 	zfsvfs->z_parent = zfsvfs;
 
 	mutex_init(&zfsvfs->z_znodes_lock, NULL, MUTEX_DEFAULT, NULL);
@@ -1913,11 +1917,18 @@ zfs_suspend_fs(zfsvfs_t *zfsvfs)
 
 	/*
 	 * A lease that is taken after zfs_break_leases() looked at the file is
-	 * not broken before the contents change.  zfs_resume_fs() breaks it.
+	 * not broken before the contents change.  ZFS_IOC_GETCHANGE reports
+	 * z_leases_frozen to let the holder know, and zfs_resume_fs() breaks
+	 * the ones whose holder does not ask.
 	 */
+	zfsvfs->z_leases_frozen = B_TRUE;
+	membar_sync();
+
 	if ((error = zfs_break_leases(zfsvfs)) != 0 ||
-	    (error = zfsvfs_teardown(zfsvfs, B_FALSE)) != 0)
+	    (error = zfsvfs_teardown(zfsvfs, B_FALSE)) != 0) {
+		zfsvfs->z_leases_frozen = B_FALSE;
 		return (error);
+	}
 
 	return (0);
 }
@@ -2077,6 +2088,7 @@ bail:
 
 	/* The caller holds the super block, so zfsvfs is still there. */
 	(void) zfs_break_leases(zfsvfs);
+	zfsvfs->z_leases_frozen = B_FALSE;
 
 	return (err);
 }

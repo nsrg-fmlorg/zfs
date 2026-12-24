@@ -46,6 +46,8 @@
 #include <sys/spa.h>
 #include <sys/txg.h>
 #include <sys/dbuf.h>
+#include <sys/dsl_dataset.h>
+#include <sys/spa_impl.h>
 #include <sys/zap.h>
 #include <sys/sa.h>
 #include <sys/policy.h>
@@ -1736,6 +1738,130 @@ update:
 out:
 	zfs_exit(zfsvfs, FTAG);
 
+	return (error);
+}
+
+/*
+ * Can z_seq return to a smaller value while the filesystem stays mounted?
+ * It can if the znode is evicted before the value was recorded.
+ */
+static boolean_t
+zfs_seq_is_stable(znode_t *zp)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	uint64_t seq, ctime[2];
+
+	if (!zp->z_is_sa)
+		return (B_FALSE);
+
+	if (sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs), &seq,
+	    sizeof (seq)) != 0) {
+		/* Not migrated yet.  See zfs_znode_alloc() for the seed. */
+		if (sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs), ctime,
+		    sizeof (ctime)) != 0)
+			return (B_FALSE);
+		seq = (ctime[0] + 1) << 32;
+	}
+
+	return (seq == zp->z_seq);
+}
+
+/*
+ * Is the last change of the znode covered by a synced txg?  May return false
+ * for a while after it is.
+ */
+static boolean_t
+zfs_znode_is_synced(znode_t *zp)
+{
+	spa_t *spa = dmu_objset_spa(ZTOZSB(zp)->z_os);
+	dmu_buf_t *db = sa_get_db(zp->z_sa_hdl);
+	boolean_t dirty;
+	uint64_t txg;
+
+	DB_DNODE_ENTER((dmu_buf_impl_t *)db);
+	dirty = dnode_is_dirty(DB_DNODE((dmu_buf_impl_t *)db));
+	DB_DNODE_EXIT((dmu_buf_impl_t *)db);
+	if (dirty)
+		return (B_FALSE);
+
+	/*
+	 * The dnode is clean as soon as it is written, which is before the
+	 * uberblock is.  The order of these reads matters.
+	 */
+	membar_consumer();
+	txg = spa_syncing_txg(spa);
+	membar_consumer();
+	return (spa_last_synced_txg(spa) >= txg);
+}
+
+/*
+ * Report the version of the file, for ZFS_IOC_GETCHANGE.
+ */
+int
+zfs_getchange(znode_t *zp, zfs_change_t *zc)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	int error;
+
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+
+	zc->pool_epoch = dmu_objset_spa(zfsvfs->z_os)->spa_change_epoch;
+	zc->ds_guid =
+	    dsl_dataset_phys(dmu_objset_ds(zfsvfs->z_os))->ds_guid;
+	zc->ds_epoch = zfsvfs->z_change_epoch;
+	zc->mount_id = zfsvfs->z_mount_id;
+	zc->object = zp->z_id;
+	zc->gen = ZTOI(zp)->i_generation;
+	zc->flags = 0;
+
+	mutex_enter(&zp->z_lock);
+	zc->seq = zp->z_seq;
+	if (zfs_seq_is_stable(zp)) {
+		zc->flags |= ZFS_CHANGE_STABLE;
+		if (zfs_znode_is_synced(zp))
+			zc->flags |= ZFS_CHANGE_SYNCED;
+	}
+	mutex_exit(&zp->z_lock);
+
+	zfs_exit(zfsvfs, FTAG);
+
+	/* Pairs with zfs_suspend_fs(). */
+	membar_sync();
+	if (zfsvfs->z_leases_frozen)
+		zc->flags |= ZFS_CHANGE_FROZEN;
+
+	return (0);
+}
+
+/*
+ * Start to maintain the epochs that zfs_getchange() reports.
+ */
+int
+zfs_enablechange(znode_t *zp, cred_t *cr)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	char *name;
+	uint64_t epoch;
+	int error;
+
+	if ((error = secpolicy_zfs(cr)) != 0)
+		return (error);
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	if (zfsvfs->z_issnap || zfs_is_readonly(zfsvfs)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EROFS));
+	}
+
+	name = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
+	dmu_objset_name(zfsvfs->z_os, name);
+	error = dsl_dataset_enable_change_epoch(name, &epoch);
+	if (error == 0)
+		zfsvfs->z_change_epoch = epoch;
+	kmem_free(name, ZFS_MAX_DATASET_NAME_LEN);
+
+	zfs_exit(zfsvfs, FTAG);
 	return (error);
 }
 
