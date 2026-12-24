@@ -4791,8 +4791,7 @@ receive_read_record(dmu_recv_cookie_t *drc)
 		 * a transaction open, and the whole pool would wait with it.
 		 * Besides, here we can be interrupted.
 		 */
-		err = zfs_iolimit_data_write(drc->drc_os, 0,
-		    drrw->drr_logical_size);
+		err = zfs_iolimit_receive(drc->drc_os, drrw->drr_logical_size);
 		if (err != 0)
 			return (err);
 
@@ -4825,7 +4824,7 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			return (err);
 		}
 
-		err = zfs_iolimit_data_write(drc->drc_os, 0, drrwe->drr_length);
+		err = zfs_iolimit_receive(drc->drc_os, drrwe->drr_length);
 		if (err != 0)
 			return (err);
 

@@ -137,6 +137,7 @@
 struct zfs_iolimit {
 	kmutex_t	iol_lock;
 	boolean_t	iol_physical;	/* iolimit_charge=physical */
+	boolean_t	iol_sendrecv;	/* iolimit_sendrecv=on */
 	uint64_t	iol_limits[ZFS_IOLIMIT_NTYPES];
 	hrtime_t	iol_busy[ZFS_IOLIMIT_NTYPES];
 };
@@ -148,6 +149,7 @@ struct zfs_iolimit {
 typedef struct iolimit_request {
 	uint64_t	ir_logical[ZFS_IOLIMIT_NTYPES];
 	uint64_t	ir_physical[ZFS_IOLIMIT_NTYPES];
+	boolean_t	ir_sendrecv;	/* it is part of a send or receive */
 } iolimit_request_t;
 
 /* os_iolimit_ratio is in units of 1/IOLIMIT_RATIO_ONE. */
@@ -197,6 +199,7 @@ zfs_prop_is_iolimit(zfs_prop_t prop)
 	case ZFS_PROP_IOLIMIT_OP_WRITE:
 	case ZFS_PROP_IOLIMIT_OP_TOTAL:
 	case ZFS_PROP_IOLIMIT_CHARGE:
+	case ZFS_PROP_IOLIMIT_SENDRECV:
 		return (B_TRUE);
 	default:
 		return (B_FALSE);
@@ -259,7 +262,7 @@ zfs_iolimit_free(struct zfs_iolimit *iol)
  */
 struct zfs_iolimit *
 zfs_iolimit_update(struct zfs_iolimit *iol, const uint64_t *limits,
-    boolean_t physical)
+    boolean_t physical, boolean_t sendrecv)
 {
 
 	if (iolimit_is_none(limits)) {
@@ -280,6 +283,7 @@ zfs_iolimit_update(struct zfs_iolimit *iol, const uint64_t *limits,
 		}
 	}
 	iol->iol_physical = physical;
+	iol->iol_sendrecv = sendrecv;
 
 	return (iol);
 }
@@ -497,8 +501,12 @@ iolimit_charge_locked(objset_t *os, const iolimit_request_t *ir,
 	iw->iw_gen = spa->spa_iolimit_gen;
 	for (dsl_dir_t *dd = iolimit_first(os, types); dd != NULL;
 	    dd = iolimit_parent(dd, types)) {
-		hrtime_t busy = iolimit_charge(dd->dd_iolimit, now, ir,
-		    queue);
+		hrtime_t busy;
+
+		if (ir->ir_sendrecv && !dd->dd_iolimit->iol_sendrecv) {
+			continue;
+		}
+		busy = iolimit_charge(dd->dd_iolimit, now, ir, queue);
 
 		/* MAX() evaluates its arguments twice. */
 		iw->iw_until = MAX(iw->iw_until, busy - IOLIMIT_BURST);
@@ -534,7 +542,9 @@ iolimit_refund_all(objset_t *os, const iolimit_request_t *ir,
 	if (iw->iw_gen == spa->spa_iolimit_gen) {
 		for (dsl_dir_t *dd = iolimit_first(os, types); dd != NULL;
 		    dd = iolimit_parent(dd, types)) {
-			iolimit_refund(dd->dd_iolimit, ir);
+			if (!ir->ir_sendrecv || dd->dd_iolimit->iol_sendrecv) {
+				iolimit_refund(dd->dd_iolimit, ir);
+			}
 		}
 	}
 
@@ -617,6 +627,7 @@ iolimit_request(objset_t *os, iolimit_request_t *ir, boolean_t write,
 {
 	uint64_t ratio;
 
+	ir->ir_sendrecv = B_FALSE;
 	iolimit_counts(ir->ir_logical, write, bytes, operations);
 	if (!write) {
 		memset(ir->ir_physical, 0, sizeof (ir->ir_physical));
@@ -642,14 +653,15 @@ iolimit_operations(size_t blocksize, size_t bytes)
 }
 
 static int
-iolimit_charge_wait(objset_t *os, boolean_t write, size_t bytes,
-    uint64_t operations)
+iolimit_charge_wait_impl(objset_t *os, boolean_t write, size_t bytes,
+    uint64_t operations, boolean_t sendrecv)
 {
 	iolimit_request_t ir;
 	zfs_iolimit_wait_t iw = {0};
 	int error;
 
 	iolimit_request(os, &ir, write, bytes, operations);
+	ir.ir_sendrecv = sendrecv;
 	iolimit_charge_all(os, &ir, &iw);
 	error = iolimit_wait(&iw);
 	if (error != 0) {
@@ -657,6 +669,15 @@ iolimit_charge_wait(objset_t *os, boolean_t write, size_t bytes,
 	}
 
 	return (error);
+}
+
+static int
+iolimit_charge_wait(objset_t *os, boolean_t write, size_t bytes,
+    uint64_t operations)
+{
+
+	return (iolimit_charge_wait_impl(os, write, bytes, operations,
+	    B_FALSE));
 }
 
 /*
@@ -692,6 +713,32 @@ zfs_iolimit_data_write(objset_t *os, size_t blocksize, size_t bytes)
 
 	return (iolimit_charge_wait(os, B_TRUE, bytes,
 	    iolimit_operations(blocksize, bytes)));
+}
+
+/*
+ * The same for a block of a stream being sent or received, which the limits of
+ * datasets with iolimit_sendrecv=off don't charge for.
+ */
+int
+zfs_iolimit_send(objset_t *os, size_t bytes)
+{
+
+	if (bytes == 0 || !iolimit_exists(os)) {
+		return (0);
+	}
+
+	return (iolimit_charge_wait_impl(os, B_FALSE, bytes, 1, B_TRUE));
+}
+
+int
+zfs_iolimit_receive(objset_t *os, size_t bytes)
+{
+
+	if (bytes == 0 || !iolimit_exists(os)) {
+		return (0);
+	}
+
+	return (iolimit_charge_wait_impl(os, B_TRUE, bytes, 1, B_TRUE));
 }
 
 /*
@@ -932,8 +979,8 @@ zfs_iolimit_miss_exit(zfs_iolimit_miss_t *im)
  * It is called from the middle of the DMU, so it doesn't wait, not even for the
  * limits being changed: whoever changes them may need a read to complete.
  */
-void
-zfs_iolimit_miss(objset_t *os, const blkptr_t *bp)
+static void
+iolimit_miss(objset_t *os, const blkptr_t *bp, boolean_t sendrecv)
 {
 	iolimit_request_t ir;
 	zfs_iolimit_wait_t iw = {0};
@@ -945,6 +992,7 @@ zfs_iolimit_miss(objset_t *os, const blkptr_t *bp)
 		return;
 	}
 
+	ir.ir_sendrecv = sendrecv;
 	memset(ir.ir_logical, 0, sizeof (ir.ir_logical));
 	iolimit_counts(ir.ir_physical, B_FALSE, BP_GET_PSIZE(bp), 1);
 
@@ -954,6 +1002,20 @@ zfs_iolimit_miss(objset_t *os, const blkptr_t *bp)
 	im = tsd_get(iolimit_miss_key);
 	iolimit_charge_locked(os, &ir, B_FALSE, im != NULL ? &im->im_iw : &iw);
 	rrm_exit(&spa->spa_iolimit_lock, FTAG);
+}
+
+void
+zfs_iolimit_miss(objset_t *os, const blkptr_t *bp)
+{
+
+	iolimit_miss(os, bp, B_FALSE);
+}
+
+void
+zfs_iolimit_send_miss(objset_t *os, const blkptr_t *bp)
+{
+
+	iolimit_miss(os, bp, B_TRUE);
 }
 
 /*

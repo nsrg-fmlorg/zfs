@@ -177,11 +177,13 @@ dsl_dir_evict_async(void *dbu)
  * receive.
  */
 static void
-dsl_dir_iolimit_read(dsl_dir_t *dd, uint64_t *limits, boolean_t *physical)
+dsl_dir_iolimit_read(dsl_dir_t *dd, uint64_t *limits, boolean_t *physical,
+    boolean_t *sendrecv)
 {
-	uint64_t charge;
+	uint64_t charge, enabled;
 
 	*physical = B_FALSE;
+	*sendrecv = B_TRUE;
 	memset(limits, 0, sizeof (uint64_t) * ZFS_IOLIMIT_NTYPES);
 
 	if (dsl_dir_phys(dd)->dd_props_zapobj == 0) {
@@ -201,6 +203,10 @@ dsl_dir_iolimit_read(dsl_dir_t *dd, uint64_t *limits, boolean_t *physical)
 	    &charge, NULL, B_FALSE) == 0) {
 		*physical = (charge == ZFS_IOLIMIT_CHARGE_PHYSICAL);
 	}
+	if (dsl_prop_get_dd(dd, zfs_prop_to_name(ZFS_PROP_IOLIMIT_SENDRECV), 8,
+	    1, &enabled, NULL, B_FALSE) == 0) {
+		*sendrecv = (enabled != 0);
+	}
 }
 
 /*
@@ -212,7 +218,7 @@ static void
 dsl_dir_iolimit_init(dsl_dir_t *dd)
 {
 	uint64_t limits[ZFS_IOLIMIT_NTYPES];
-	boolean_t physical;
+	boolean_t physical, sendrecv;
 
 	ASSERT(dsl_pool_config_held(dd->dd_pool));
 
@@ -221,8 +227,9 @@ dsl_dir_iolimit_init(dsl_dir_t *dd)
 		return;
 	}
 
-	dsl_dir_iolimit_read(dd, limits, &physical);
-	dd->dd_iolimit = zfs_iolimit_update(NULL, limits, physical);
+	dsl_dir_iolimit_read(dd, limits, &physical, &sendrecv);
+	dd->dd_iolimit = zfs_iolimit_update(NULL, limits, physical,
+	    sendrecv);
 	if (dd->dd_iolimit != NULL) {
 		dd->dd_iolimit_root = dd;
 	} else if (dd->dd_parent != NULL) {
@@ -2087,15 +2094,16 @@ dsl_dir_iolimit_sync(dsl_dir_t *dd, dmu_tx_t *tx)
 	spa_t *spa = dd->dd_pool->dp_spa;
 	dsl_dir_t *root = dd->dd_iolimit_root;
 	uint64_t limits[ZFS_IOLIMIT_NTYPES];
-	boolean_t physical;
+	boolean_t physical, sendrecv;
 
 	ASSERT(dmu_tx_is_syncing(tx));
 
-	dsl_dir_iolimit_read(dd, limits, &physical);
+	dsl_dir_iolimit_read(dd, limits, &physical, &sendrecv);
 
 	rrm_enter_write(&spa->spa_iolimit_lock);
 
-	dd->dd_iolimit = zfs_iolimit_update(dd->dd_iolimit, limits, physical);
+	dd->dd_iolimit = zfs_iolimit_update(dd->dd_iolimit, limits, physical,
+	    sendrecv);
 	if (dd->dd_iolimit != NULL) {
 		dd->dd_iolimit_root = dd;
 	} else if (dd->dd_parent != NULL) {

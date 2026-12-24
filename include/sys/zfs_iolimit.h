@@ -75,13 +75,15 @@ boolean_t zfs_prop_is_iolimit(zfs_prop_t prop);
 zfs_prop_t zfs_iolimit_type_to_prop(int type);
 
 struct zfs_iolimit *zfs_iolimit_update(struct zfs_iolimit *iol,
-    const uint64_t *limits, boolean_t physical);
+    const uint64_t *limits, boolean_t physical, boolean_t sendrecv);
 void zfs_iolimit_free(struct zfs_iolimit *iol);
 
 int zfs_iolimit_data_read(objset_t *os, size_t blocksize, size_t bytes);
 int zfs_iolimit_data_write(objset_t *os, size_t blocksize, size_t bytes);
 int zfs_iolimit_data_copy(objset_t *srcos, objset_t *dstos, size_t blocksize,
     size_t bytes);
+int zfs_iolimit_send(objset_t *os, size_t bytes);
+int zfs_iolimit_receive(objset_t *os, size_t bytes);
 int zfs_iolimit_metadata_read(objset_t *os);
 int zfs_iolimit_metadata_write(objset_t *os);
 
@@ -109,6 +111,7 @@ void zfs_iolimit_miss_enter(objset_t *os, zfs_iolimit_miss_t *im);
 int zfs_iolimit_miss_settle(zfs_iolimit_miss_t *im);
 void zfs_iolimit_miss_exit(zfs_iolimit_miss_t *im);
 void zfs_iolimit_miss(objset_t *os, const blkptr_t *bp);
+void zfs_iolimit_send_miss(objset_t *os, const blkptr_t *bp);
 
 void zfs_iolimit_written(objset_t *os, uint64_t bytes);
 void zfs_iolimit_synced(objset_t *os);

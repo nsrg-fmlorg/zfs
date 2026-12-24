@@ -1714,7 +1714,7 @@ issue_data_read(struct send_reader_thread_arg *srta, struct send_range *range)
 		zio_nowait(zio_read(NULL, os->os_spa, bp, srdp->abd,
 		    srdp->datasz, dmu_send_read_done, range,
 		    ZIO_PRIORITY_ASYNC_READ, zioflags, &zb));
-		zfs_iolimit_miss(os, bp);
+		zfs_iolimit_send_miss(os, bp);
 	}
 }
 
@@ -2667,7 +2667,7 @@ dmu_send_impl(struct dmu_send_params *dspp)
 		 * holds, and unlike it we can be interrupted.
 		 */
 		if (range->type == DATA && srt_arg->issue_reads) {
-			err = zfs_iolimit_data_read(os, 0,
+			err = zfs_iolimit_send(os,
 			    BP_GET_LSIZE(&range->sru.data.bp));
 			if (err != 0)
 				break;

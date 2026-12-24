@@ -759,6 +759,9 @@ zfs_prop_init(void)
 	    ZFS_IOLIMIT_CHARGE_LOGICAL, PROP_DEFAULT,
 	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME, "logical | physical",
 	    "IOCHARGE", iolimit_charge_table, sfeatures);
+	zprop_register_index(ZFS_PROP_IOLIMIT_SENDRECV, "iolimit_sendrecv",
+	    1, PROP_DEFAULT, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME, "on | off",
+	    "IOSENDRECV", boolean_table, sfeatures);
 
 	/* inherit number properties */
 	zprop_register_number(ZFS_PROP_RECORDSIZE, "recordsize",

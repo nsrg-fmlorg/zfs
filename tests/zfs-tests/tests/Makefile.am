@@ -2264,6 +2264,7 @@ ZTS_SCRIPT_FILES = \
 	functional/iolimit/iolimit_received.ksh \
 	functional/iolimit/iolimit_recv_txg.ksh \
 	functional/iolimit/iolimit_release.ksh \
+	functional/iolimit/iolimit_sendrecv.ksh \
 	functional/iolimit/ioweight.ksh \
 	functional/iolimit/ioweight_groups.ksh \
 	functional/iolimit/setup.ksh \

@@ -1361,6 +1361,7 @@ and
 reading via memory mapped files
 .It
 .Nm zfs Cm send
+.Pq see Sy iolimit_sendrecv
 .It
 .Nm zfs Cm rewrite
 .El
@@ -1379,6 +1380,7 @@ write-like syscalls, e.g.,
 writing via memory mapped files
 .It
 .Nm zfs Cm receive
+.Pq see Sy iolimit_sendrecv
 .It
 .Nm zfs Cm rewrite
 .El
@@ -1466,6 +1468,26 @@ As this is known only once they are written, new writes are charged at the
 ratio observed in the recent ones, so a limit is met on average and may be
 missed for a few seconds when the kind of data changes.
 Cloned blocks cost a single write operation per request.
+.It Sy iolimit_sendrecv Ns = Ns Sy on Ns | Ns Sy off
+Controls whether the
+.Sy iolimit_bw
+and
+.Sy iolimit_op
+limits set on this very dataset charge for
+.Nm zfs Cm send
+and
+.Nm zfs Cm receive ,
+of the dataset itself and of its descendants.
+The default is
+.Sy on .
+.Pp
+Set this to
+.Sy off
+to let backups and replication run at full speed while everything else remains
+limited.
+Limits set on other datasets up the tree still apply unless it is
+.Sy off
+there, too.
 .It Sy exec Ns = Ns Sy on Ns | Ns Sy off
 Controls whether processes can be executed from within this file system.
 The default value is
