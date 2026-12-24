@@ -5410,6 +5410,21 @@ zfs_check_settable(const char *dsname, nvpair_t *pair, cred_t *cr)
 		}
 		break;
 
+	case ZFS_PROP_COLDTIER:
+		if (nvpair_value_uint64(pair, &intval) == 0 && intval != 0) {
+			spa_t *spa;
+
+			if ((err = spa_open(dsname, &spa, FTAG)) != 0)
+				return (err);
+			if (!spa_feature_is_enabled(spa,
+			    SPA_FEATURE_COLD_CLASS))
+				err = SET_ERROR(ENOTSUP);
+			spa_close(spa, FTAG);
+			if (err != 0)
+				return (err);
+		}
+		break;
+
 	case ZFS_PROP_COPIES:
 		if (zfs_earlier_version(dsname, SPA_VERSION_DITTO_BLOCKS))
 			return (SET_ERROR(ENOTSUP));

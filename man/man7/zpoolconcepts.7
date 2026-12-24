@@ -244,6 +244,15 @@ allocations are load-balanced between those devices.
 For more information on special allocations, see the
 .Sx Special Allocation Class
 section.
+.It Sy cold
+A device dedicated solely for file data that was moved there with
+.Nm zfs Cm rewrite Fl P T Cm cold ,
+such as a slow and cheap one.
+The redundancy of this device need not match that of the other devices.
+.Pp
+For more information, see the
+.Sx Cold Allocation Class
+section.
 .It Sy cache
 A device used to cache storage pool data.
 A cache device cannot be configured as a mirror or raidz group.
@@ -580,3 +589,39 @@ property to nonzero.
 See
 .Xr zfsprops 7
 for more info on this property.
+.
+.Ss Cold Allocation Class
+The cold class holds data of files that have not been in use for a while, on
+devices that may be slow, or away at times.
+Nothing is written there on its own.
+A command, run regularly, moves the data of files that were neither read nor
+written lately, and another brings back what has been read since:
+.Dl # Nm zfs Cm rewrite Fl PSCr T Cm cold Fl a Ar 31d Pa /tank/data
+.Dl # Nm zfs Cm rewrite Fl Pr T Cm normal Fl a Ar 1d Pa /tank/data
+Only file systems with the
+.Sy coldtier
+property set take part.
+See
+.Xr zfs-rewrite 8 .
+.Pp
+Metadata, deduplicated blocks, blocks without a checksum and volumes stay in
+the other classes.
+Data in the cold class is part of the pool like any other: it is read in
+place, checked by a scrub, and sent and received.
+Encrypted data is stored there as encrypted.
+Space that is freed on a cold vdev is always trimmed, whatever the
+.Sy autotrim
+property says.
+.Pp
+A pool can be imported and used without its cold vdevs.
+It is
+.Sy DEGRADED
+then, and reads of the data in question fail until they return.
+If writes to the cold class fail, the data stays in the normal class.
+.Pp
+The space of the cold class is not part of the
+.Sy size ,
+.Sy allocated
+and
+.Sy free
+properties of the pool, but it is available to its file systems.

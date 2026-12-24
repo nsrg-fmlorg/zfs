@@ -377,6 +377,7 @@ typedef struct zio_prop {
 	boolean_t		zp_byteorder:1;
 	boolean_t		zp_direct_write:1;
 	boolean_t		zp_rewrite:1;
+	boolean_t		zp_cold:1;
 	uint32_t		zp_zpl_smallblk;
 	uint8_t			zp_salt[ZIO_DATA_SALT_LEN];
 	uint8_t			zp_iv[ZIO_DATA_IV_LEN];
@@ -446,6 +447,7 @@ typedef zio_t *zio_pipe_stage_t(zio_t *zio);
 #define	ZIO_POST_REEXECUTE	(1 << 0)
 #define	ZIO_POST_SUSPEND	(1 << 1)
 #define	ZIO_POST_DIO_CHKSUM_ERR	(1 << 2)
+#define	ZIO_POST_COLD		(1 << 3)
 
 /*
  * The io_trim flags are used to specify the type of TRIM to perform.  They

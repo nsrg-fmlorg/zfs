@@ -431,6 +431,13 @@ static int zfs_ddt_data_is_special = B_TRUE;
 static int zfs_user_indirect_is_special = B_TRUE;
 
 /*
+ * After a write to the cold class fails, allocate nothing there for this many
+ * seconds.  A device backed by a remote store refuses writes while the store
+ * is unreachable or its local staging space is full.
+ */
+static uint_t zfs_cold_retry_secs = 30;
+
+/*
  * The percentage of special class final space reserved for metadata only.
  * Once we allocate 100 - zfs_special_class_metadata_reserve_pct we only
  * let metadata into the class.
@@ -1433,6 +1440,7 @@ spa_vdev_config_exit_impl(spa_t *spa, vdev_t *vd, uint64_t txg, int error,
 	metaslab_class_validate(spa_special_class(spa));
 	metaslab_class_validate(spa_special_embedded_log_class(spa));
 	metaslab_class_validate(spa_dedup_class(spa));
+	metaslab_class_validate(spa_cold_class(spa));
 
 	spa_config_exit(spa, SCL_ALL, spa);
 
@@ -1915,6 +1923,33 @@ spa_deactivate_allocation_classes(spa_t *spa, dmu_tx_t *tx)
 }
 
 /*
+ * The cold_class feature is active while the pool has a cold vdev.
+ */
+void
+spa_activate_cold_class(spa_t *spa, dmu_tx_t *tx)
+{
+	ASSERT(spa_feature_is_enabled(spa, SPA_FEATURE_COLD_CLASS));
+	if (!spa_feature_is_active(spa, SPA_FEATURE_COLD_CLASS))
+		spa_feature_incr(spa, SPA_FEATURE_COLD_CLASS, tx);
+}
+
+void
+spa_deactivate_cold_class(spa_t *spa, dmu_tx_t *tx)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+
+	ASSERT(dmu_tx_is_syncing(tx));
+
+	if (!spa_feature_is_active(spa, SPA_FEATURE_COLD_CLASS))
+		return;
+	for (uint64_t c = 0; c < rvd->vdev_children; c++) {
+		if (vdev_is_cold(rvd->vdev_child[c]))
+			return;
+	}
+	spa_feature_decr(spa, SPA_FEATURE_COLD_CLASS, tx);
+}
+
+/*
  * ==========================================================================
  * Accessor functions
  * ==========================================================================
@@ -2208,6 +2243,7 @@ spa_update_dspace(spa_t *spa)
 	spa->spa_dspace = spa->spa_rdspace +
 	    metaslab_class_get_dalloc(spa_special_class(spa)) +
 	    metaslab_class_get_dalloc(spa_dedup_class(spa)) +
+	    metaslab_class_get_dalloc(spa_cold_class(spa)) +
 	    ddt_get_dedup_dspace(spa) +
 	    brt_get_dspace(spa);
 }
@@ -2276,6 +2312,47 @@ spa_dedup_class(spa_t *spa)
 	return (spa->spa_dedup_class);
 }
 
+metaslab_class_t *
+spa_cold_class(spa_t *spa)
+{
+	return (spa->spa_cold_class);
+}
+
+boolean_t
+spa_has_cold(spa_t *spa)
+{
+	return (spa->spa_cold_class->mc_groups != 0);
+}
+
+/*
+ * Whether the cold class takes allocations now, see zfs_cold_retry_secs.
+ */
+boolean_t
+spa_cold_accepting(spa_t *spa)
+{
+	return (spa_has_cold(spa) && gethrtime() >= spa->spa_cold_resume_time);
+}
+
+void
+spa_cold_write_failed(spa_t *spa)
+{
+	spa->spa_cold_resume_time = gethrtime() + SEC2NSEC(zfs_cold_retry_secs);
+}
+
+/*
+ * Whether a block of the given properties may be allocated in the cold class.
+ * The pool must stay usable without that class, so it only holds the data of
+ * files.  A deduplicated block may be shared with a file that is not cold.
+ * A block without a checksum would not show what the remote store lost.
+ */
+boolean_t
+spa_cold_eligible(const zio_prop_t *zp)
+{
+	return (zp->zp_level == 0 &&
+	    zp->zp_type == DMU_OT_PLAIN_FILE_CONTENTS &&
+	    !zp->zp_dedup && zp->zp_checksum != ZIO_CHECKSUM_OFF);
+}
+
 /*
  * Whether gang headers can be larger than SPA_OLD_GANGBLOCKSIZE.  While a
  * pool is being loaded, the MOS is read before the feature refcounts are,
@@ -2301,12 +2378,12 @@ spa_special_has_ddt(spa_t *spa)
 
 /*
  * Choose the allocation class of a block of the given properties and size.
- * tried_dedup and tried_special say whether an allocation already failed in
- * the dedup or the special class.
+ * tried_dedup, tried_special and tried_cold say whether an allocation already
+ * failed in the dedup, the special or the cold class.
  */
 static metaslab_class_t *
 spa_class_select(spa_t *spa, const zio_prop_t *zp, uint64_t size,
-    boolean_t tried_dedup, boolean_t tried_special)
+    boolean_t tried_dedup, boolean_t tried_special, boolean_t tried_cold)
 {
 	/*
 	 * Override object type for the purposes of selecting a storage class.
@@ -2331,6 +2408,10 @@ spa_class_select(spa_t *spa, const zio_prop_t *zp, uint64_t size,
 		else
 			return (spa_normal_class(spa));
 	}
+
+	if (zp->zp_cold && !tried_cold && !tried_special &&
+	    spa_cold_eligible(zp) && spa_cold_accepting(spa))
+		return (spa_cold_class(spa));
 
 	if (!spa_has_special(spa) || tried_special)
 		return (spa_normal_class(spa));
@@ -2364,6 +2445,7 @@ spa_preferred_class(spa_t *spa, const zio_t *zio)
 	metaslab_class_t *mc = zio->io_metaslab_class;
 	boolean_t tried_dedup = (mc == spa_dedup_class(spa));
 	boolean_t tried_special = (mc == spa_special_class(spa));
+	boolean_t tried_cold = (mc == spa_cold_class(spa));
 
 	/* Gang children should always use the class of their parents. */
 	if (zio->io_flags & ZIO_FLAG_GANG_CHILD) {
@@ -2373,16 +2455,17 @@ spa_preferred_class(spa_t *spa, const zio_t *zio)
 
 	/*
 	 * Allocations fall back from the dedup class to the special class
-	 * to the normal class.  The normal class is the last resort: a
-	 * block there has either failed in the other classes already or
-	 * never belonged in them, so the caller must gang it rather than
-	 * fall back again, or it would bounce between the classes forever.
+	 * to the normal class, and from the cold class to the other two.  The
+	 * normal class is the last resort: a block there has either failed in
+	 * the other classes already or never belonged in them, so the caller
+	 * must gang it rather than fall back again, or it would bounce between
+	 * the classes forever.
 	 */
 	if (mc == spa_normal_class(spa))
 		return (mc);
 
 	return (spa_class_select(spa, &zio->io_prop, zio->io_size,
-	    tried_dedup, tried_special));
+	    tried_dedup, tried_special, tried_cold));
 }
 
 void
@@ -2540,6 +2623,41 @@ bp_get_dsize(spa_t *spa, const blkptr_t *bp)
 }
 
 /*
+ * Whether every copy of the block is on a cold vdev.
+ */
+boolean_t
+bp_is_cold_sync(spa_t *spa, const blkptr_t *bp)
+{
+	int ndvas = BP_GET_NDVAS(bp);
+
+	ASSERT(spa_config_held(spa, SCL_ALL, RW_READER) != 0);
+
+	if (!spa_has_cold(spa) || ndvas == 0)
+		return (B_FALSE);
+	for (int d = 0; d < ndvas; d++) {
+		vdev_t *vd = vdev_lookup_top(spa,
+		    DVA_GET_VDEV(&bp->blk_dva[d]));
+		if (vd == NULL || !vdev_is_cold(vd))
+			return (B_FALSE);
+	}
+	return (B_TRUE);
+}
+
+boolean_t
+bp_is_cold(spa_t *spa, const blkptr_t *bp)
+{
+	boolean_t cold;
+
+	if (!spa_has_cold(spa) || BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp))
+		return (B_FALSE);
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	cold = bp_is_cold_sync(spa, bp);
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+
+	return (cold);
+}
+
+/*
  * Return B_TRUE if writing the block again in the given txg, with the write
  * properties zp, would leave it as it is: same checksum, compression, number
  * of copies and dedup, and on every DVA the same allocation class and, on a
@@ -2556,6 +2674,9 @@ bp_get_dsize(spa_t *spa, const blkptr_t *bp)
  * A block stored uncompressed, embedded or not, may be one that compression
  * did not shrink, so it is not taken as one to compress.  The compression
  * level is not recorded in the block pointer, and is not compared.
+ *
+ * The cold class is always current: a block is there because it was asked
+ * for, and only a rewrite that asks for the opposite is to undo it.
  */
 boolean_t
 bp_rewrite_is_current(spa_t *spa, const blkptr_t *bp, const zio_prop_t *zp,
@@ -2597,14 +2718,15 @@ bp_rewrite_is_current(spa_t *spa, const blkptr_t *bp, const zio_prop_t *zp,
 	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
 
 	metaslab_class_t *mc = spa_class_select(spa, zp, psize, B_FALSE,
-	    B_FALSE);
+	    B_FALSE, B_FALSE);
 	for (int d = 0; same && d < ndvas; d++) {
 		const dva_t *dva = &bp->blk_dva[d];
 		vdev_t *vd = vdev_lookup_top(spa, DVA_GET_VDEV(dva));
 
 		same = vd != NULL && vdev_is_concrete(vd) &&
 		    !vd->vdev_noalloc && !vd->vdev_removing &&
-		    vd->vdev_mg != NULL && vd->vdev_mg->mg_class == mc &&
+		    vd->vdev_mg != NULL && (vd->vdev_mg->mg_class == mc ||
+		    vd->vdev_mg->mg_class == spa_cold_class(spa)) &&
 		    (dedup || vd->vdev_ops != &vdev_raidz_ops ||
 		    vdev_raidz_same_logical_width(vd, birth, txg));
 	}
@@ -3495,6 +3617,7 @@ EXPORT_SYMBOL(spa_deflate);
 EXPORT_SYMBOL(spa_normal_class);
 EXPORT_SYMBOL(spa_log_class);
 EXPORT_SYMBOL(spa_special_class);
+EXPORT_SYMBOL(spa_cold_class);
 EXPORT_SYMBOL(spa_preferred_class);
 EXPORT_SYMBOL(spa_max_replication);
 EXPORT_SYMBOL(spa_prev_software_version);
@@ -3571,6 +3694,9 @@ ZFS_MODULE_PARAM_CALL(zfs_deadman, zfs_deadman_, synctime_ms,
 ZFS_MODULE_PARAM_CALL(zfs_deadman, zfs_deadman_, ziotime_ms,
 	param_set_deadman_ziotime, spl_param_get_u64, ZMOD_RW,
 	"IO expiration time in milliseconds");
+
+ZFS_MODULE_PARAM(zfs, zfs_, cold_retry_secs, UINT, ZMOD_RW,
+	"Seconds without cold class allocations after a failed write to it");
 
 ZFS_MODULE_PARAM(zfs, zfs_, special_class_metadata_reserve_pct, UINT, ZMOD_RW,
 	"Small file blocks in special vdevs depends on this much "

@@ -5457,8 +5457,16 @@ zio_vdev_io_assess(zio_t *zio)
 	/* A repair write bypass skips VDEV_IO_DONE entirely. */
 	zio->io_exec_next = zio_batch_leave(zio);
 
-	if (vd == NULL && !(zio->io_flags & ZIO_FLAG_CONFIG_WRITER))
+	if (vd == NULL && !(zio->io_flags & ZIO_FLAG_CONFIG_WRITER)) {
+		/*
+		 * Note that the block is in the cold class while the config
+		 * lock is still held.  zio_done() treats its errors apart.
+		 */
+		if (zio->io_error != 0 && zio->io_bp != NULL &&
+		    bp_is_cold_sync(zio->io_spa, zio->io_bp))
+			zio->io_post |= ZIO_POST_COLD;
 		spa_config_exit(zio->io_spa, SCL_ZIO, zio);
+	}
 
 	if (zio->io_vsd != NULL) {
 		zio->io_vsd_ops->vsd_free(zio);
@@ -6265,8 +6273,26 @@ zio_done(zio_t *zio)
 				zio->io_post |= ZIO_POST_SUSPEND;
 		}
 
+		/*
+		 * A cold vdev that takes no writes must not hold up the txg.
+		 * Write the block again to where it would be otherwise, and
+		 * leave the class alone for a while.
+		 */
+		if (zio->io_type == ZIO_TYPE_WRITE && zio->io_prop.zp_cold &&
+		    zio->io_metaslab_class ==
+		    spa_cold_class(zio->io_spa)) {
+			spa_cold_write_failed(zio->io_spa);
+			zio->io_prop.zp_cold = B_FALSE;
+			zio->io_metaslab_class = NULL;
+		}
+
+		/*
+		 * Nor does the pool suspend for a read from a cold vdev that
+		 * is gone.  Nothing but the reader depends on that data.
+		 */
 		if ((zio->io_type == ZIO_TYPE_READ ||
 		    zio->io_type == ZIO_TYPE_FREE) &&
+		    !(zio->io_post & ZIO_POST_COLD) &&
 		    !(zio->io_flags & ZIO_FLAG_SCAN_THREAD) &&
 		    zio->io_error == ENXIO &&
 		    spa_load_state(zio->io_spa) == SPA_LOAD_NONE &&
@@ -6299,8 +6325,14 @@ zio_done(zio_t *zio)
 		    !(IO_IS_ALLOCATING(zio) &&
 		    ((zio->io_post & ZIO_POST_REEXECUTE) ||
 		    (zio->io_flags & ZIO_FLAG_ZILWRITE)))) {
+			/*
+			 * A cold block that can't be read now is not known
+			 * to be damaged, unless its checksum is wrong.
+			 */
 			if (!(IO_IS_ALLOCATING(zio) &&
-			    (zio->io_post & ZIO_POST_SUSPEND))) {
+			    (zio->io_post & ZIO_POST_SUSPEND)) &&
+			    !((zio->io_post & ZIO_POST_COLD) &&
+			    zio->io_error != ECKSUM)) {
 				spa_log_error(zio->io_spa, &zio->io_bookmark,
 				    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
 			}

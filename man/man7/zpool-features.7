@@ -928,6 +928,21 @@ is used on any dataset, and will return to being
 .Sy enabled
 once all datasets that have ever used physical rewrite are destroyed.
 .
+.feature org.openzfs cold_class yes allocation_classes physical_rewrite
+This feature allows
+.Sy cold
+vdevs, for data that is rarely used.
+See
+.Sx Cold Allocation Class
+in
+.Xr zpoolconcepts 7 .
+.Pp
+This feature becomes
+.Sy active
+when a cold vdev is added, and returns to being
+.Sy enabled
+once all cold vdevs are removed.
+.
 .feature org.zfsonlinux project_quota yes extensible_dataset
 This feature allows administrators to account the spaces and objects usage
 information against the project identifier

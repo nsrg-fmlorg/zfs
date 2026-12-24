@@ -1170,6 +1170,10 @@ Enables storing ARC buffers in their on-disk compressed form, reducing
 memory pressure.
 When disabled, buffers are decompressed before being cached.
 .
+.It Sy zfs_cold_retry_secs Ns = Ns Sy 30 Ns s Pq uint
+After a write to the cold allocation class fails, use the other classes instead
+for this many seconds.
+.
 .It Sy zfs_condense_indirect_commit_entry_delay_ms Ns = Ns Sy 0 Ns ms Pq int
 Vdev indirection layer (used for device removal) sleeps for this many
 milliseconds during mapping generation.

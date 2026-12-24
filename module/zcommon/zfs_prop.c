@@ -801,6 +801,9 @@ zfs_prop_init(void)
 	    "SNAPSHOTS_CHANGED_NSECS", B_FALSE, B_TRUE, B_TRUE, NULL,
 	    sfeatures);
 
+	zprop_register_index(ZFS_PROP_COLDTIER, "coldtier", 0, PROP_INHERIT,
+	    ZFS_TYPE_FILESYSTEM, "on | off", "COLDTIER", boolean_table,
+	    sfeatures);
 	zprop_register_index(ZFS_PROP_LONGNAME, "longname", 0, PROP_INHERIT,
 	    ZFS_TYPE_FILESYSTEM, "on | off", "LONGNAME", boolean_table,
 	    sfeatures);

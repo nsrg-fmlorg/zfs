@@ -564,6 +564,8 @@ vdev_config_generate_impl(spa_t *spa, vdev_t *vd, nvlist_t *nv,
 		fnvlist_add_uint64(nv, ZPOOL_CONFIG_MIN_ALLOC,
 		    vdev_get_min_alloc(vd));
 		fnvlist_add_uint64(nv, ZPOOL_CONFIG_IS_LOG, vd->vdev_islog);
+		if (vdev_is_cold(vd))
+			fnvlist_add_uint64(nv, ZPOOL_CONFIG_IS_COLD, 1);
 		if (vd->vdev_noalloc) {
 			fnvlist_add_uint64(nv, ZPOOL_CONFIG_NONALLOCATING,
 			    vd->vdev_noalloc);
@@ -591,6 +593,9 @@ vdev_config_generate_impl(spa_t *spa, vdev_t *vd, nvlist_t *nv,
 				break;
 			case VDEV_BIAS_DEDUP:
 				bias = VDEV_ALLOC_BIAS_DEDUP;
+				break;
+			case VDEV_BIAS_COLD:
+				bias = VDEV_ALLOC_BIAS_COLD;
 				break;
 			default:
 				ASSERT3U(vd->vdev_alloc_bias, ==,
@@ -2179,7 +2184,8 @@ vdev_label_sync_list(spa_t *spa, int l, uint64_t txg, int flags)
 
 		good_writes = kmem_zalloc(sizeof (uint64_t), KM_SLEEP);
 		zio_t *vio = zio_null(zio, spa, NULL,
-		    (vd->vdev_islog || vd->vdev_aux != NULL) ?
+		    (vd->vdev_islog || vdev_is_cold(vd) ||
+		    vd->vdev_aux != NULL) ?
 		    vdev_label_sync_ignore_done : vdev_label_sync_top_done,
 		    good_writes, flags);
 		vdev_label_sync(vio, good_writes, vd, l, txg, flags);

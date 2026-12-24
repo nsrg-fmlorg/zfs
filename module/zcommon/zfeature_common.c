@@ -825,6 +825,19 @@ zpool_feature_init(void)
 	    ZFEATURE_FLAG_NO_UPGRADE,
 	    ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
+	{
+		static const spa_feature_t cold_class_deps[] = {
+			SPA_FEATURE_ALLOCATION_CLASSES,
+			SPA_FEATURE_PHYSICAL_REWRITE,
+			SPA_FEATURE_NONE
+		};
+		zfeature_register(SPA_FEATURE_COLD_CLASS,
+		    "org.openzfs:cold_class", "cold_class",
+		    "Support for a class of vdevs holding cold file data.",
+		    ZFEATURE_FLAG_READONLY_COMPAT, ZFEATURE_TYPE_BOOLEAN,
+		    cold_class_deps, sfeatures);
+	}
+
 	zfs_mod_list_supported_free(sfeatures);
 }
 

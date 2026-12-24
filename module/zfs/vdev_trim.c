@@ -181,7 +181,18 @@ vdev_autotrim_should_stop(vdev_t *tvd)
 	return (tvd->vdev_autotrim_exit_wanted ||
 	    !vdev_writeable(tvd) || tvd->vdev_removing ||
 	    tvd->vdev_rz_expanding ||
-	    spa_get_autotrim(tvd->vdev_spa) == SPA_AUTOTRIM_OFF);
+	    !vdev_autotrim_wanted(tvd));
+}
+
+/*
+ * Cold vdevs are always trimmed: the space freed on them is paid for until
+ * the store behind them is told that it is free.
+ */
+boolean_t
+vdev_autotrim_wanted(vdev_t *tvd)
+{
+	return (spa_get_autotrim(tvd->vdev_spa) == SPA_AUTOTRIM_ON ||
+	    vdev_is_cold(tvd));
 }
 
 /*
@@ -1515,7 +1526,7 @@ next:
 	 * When exiting because the autotrim property was set to off, then
 	 * abandon any unprocessed ms_trim ranges to reclaim the memory.
 	 */
-	if (spa_get_autotrim(spa) == SPA_AUTOTRIM_OFF) {
+	if (!vdev_autotrim_wanted(vd)) {
 		for (uint64_t i = 0; i < vd->vdev_ms_count; i++) {
 			metaslab_t *msp = vd->vdev_ms[i];
 
@@ -1547,7 +1558,8 @@ vdev_autotrim(spa_t *spa)
 		vdev_t *tvd = root_vd->vdev_child[i];
 
 		mutex_enter(&tvd->vdev_autotrim_lock);
-		if (vdev_writeable(tvd) && !tvd->vdev_removing &&
+		if (vdev_autotrim_wanted(tvd) &&
+		    vdev_writeable(tvd) && !tvd->vdev_removing &&
 		    tvd->vdev_autotrim_thread == NULL &&
 		    !tvd->vdev_rz_expanding) {
 			ASSERT3P(tvd->vdev_top, ==, tvd);
@@ -1620,8 +1632,7 @@ vdev_autotrim_restart(spa_t *spa)
 {
 	ASSERT(spa_namespace_held() ||
 	    spa->spa_load_thread == curthread);
-	if (spa->spa_autotrim)
-		vdev_autotrim(spa);
+	vdev_autotrim(spa);
 }
 
 static __attribute__((noreturn)) void

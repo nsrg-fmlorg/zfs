@@ -1331,6 +1331,7 @@ vdev_remove_complete_sync(void *arg, dmu_tx_t *tx)
 	 * one before this check existed.
 	 */
 	spa_deactivate_allocation_classes(spa, tx);
+	spa_deactivate_cold_class(spa, tx);
 
 	spa_finish_removal(dmu_tx_pool(tx)->dp_spa, DSS_FINISHED, tx);
 	/* vd->vdev_path is not available here */
@@ -2310,11 +2311,14 @@ spa_vdev_remove_top_check(vdev_t *vd)
 		 * there is always at least as much free space in the normal
 		 * class, as is allocated from the special (and dedup) class.
 		 * As a backup check, we will return ENOSPC if this is
-		 * violated. See also spa_update_dspace().
+		 * violated. See also spa_update_dspace().  The cold class
+		 * exists to hold more than the normal one, so there this is
+		 * the only check.
 		 */
 		uint64_t available = metaslab_class_get_space(normal) -
 		    metaslab_class_get_alloc(normal);
-		ASSERT3U(available, >=, vd->vdev_stat.vs_alloc);
+		IMPLY(mc != spa_cold_class(spa),
+		    available >= vd->vdev_stat.vs_alloc);
 		if (available < vd->vdev_stat.vs_alloc)
 			return (SET_ERROR(ENOSPC));
 	} else if (!vd->vdev_noalloc) {

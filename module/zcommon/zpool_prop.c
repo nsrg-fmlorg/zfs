@@ -389,6 +389,7 @@ vdev_prop_init(void)
 		{ "log",	VDEV_BIAS_LOG },
 		{ "special",	VDEV_BIAS_SPECIAL },
 		{ "dedup",	VDEV_BIAS_DEDUP },
+		{ "cold",	VDEV_BIAS_COLD },
 		{ NULL }
 	};
 

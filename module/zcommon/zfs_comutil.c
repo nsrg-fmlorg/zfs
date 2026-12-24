@@ -37,6 +37,7 @@ boolean_t
 zfs_allocatable_devs(nvlist_t *nv)
 {
 	uint64_t is_log;
+	const char *bias;
 	uint_t c;
 	nvlist_t **child;
 	uint_t children;
@@ -49,6 +50,11 @@ zfs_allocatable_devs(nvlist_t *nv)
 		is_log = 0;
 		(void) nvlist_lookup_uint64(child[c], ZPOOL_CONFIG_IS_LOG,
 		    &is_log);
+		/* Cold vdevs only take data moved from the normal class. */
+		if (nvlist_lookup_string(child[c],
+		    ZPOOL_CONFIG_ALLOCATION_BIAS, &bias) == 0 &&
+		    strcmp(bias, VDEV_ALLOC_BIAS_COLD) == 0)
+			continue;
 		if (!is_log)
 			return (B_TRUE);
 	}
@@ -74,7 +80,8 @@ zfs_special_devs(nvlist_t *nv, const char *type)
 		if (nvlist_lookup_string(child[c], ZPOOL_CONFIG_ALLOCATION_BIAS,
 		    &bias) == 0) {
 			if (strcmp(bias, VDEV_ALLOC_BIAS_SPECIAL) == 0 ||
-			    strcmp(bias, VDEV_ALLOC_BIAS_DEDUP) == 0) {
+			    strcmp(bias, VDEV_ALLOC_BIAS_DEDUP) == 0 ||
+			    strcmp(bias, VDEV_ALLOC_BIAS_COLD) == 0) {
 				if (type == NULL ||
 				    (type != NULL && strcmp(bias, type) == 0))
 					return (B_TRUE);

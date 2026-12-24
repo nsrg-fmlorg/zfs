@@ -195,6 +195,7 @@ typedef enum {
 	ZFS_PROP_DEFAULTPROJECTOBJQUOTA,
 	ZFS_PROP_SNAPSHOTS_CHANGED_NSECS,
 	ZFS_PROP_ZONED_UID,
+	ZFS_PROP_COLDTIER,
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -501,7 +502,8 @@ typedef enum vdev_alloc_bias {
 	VDEV_BIAS_NONE,
 	VDEV_BIAS_LOG,		/* dedicated to ZIL data (SLOG) */
 	VDEV_BIAS_SPECIAL,	/* dedicated to ddt, metadata, and small blks */
-	VDEV_BIAS_DEDUP		/* dedicated to dedup metadata */
+	VDEV_BIAS_DEDUP,	/* dedicated to dedup metadata */
+	VDEV_BIAS_COLD		/* dedicated to cold file data */
 } vdev_alloc_bias_t;
 
 /*
@@ -948,6 +950,7 @@ typedef struct zpool_load_policy {
 #define	ZPOOL_CONFIG_UNSPARE		"unspare"
 #define	ZPOOL_CONFIG_PHYS_PATH		"phys_path"
 #define	ZPOOL_CONFIG_IS_LOG		"is_log"
+#define	ZPOOL_CONFIG_IS_COLD		"is_cold"
 #define	ZPOOL_CONFIG_L2CACHE		"l2cache"
 #define	ZPOOL_CONFIG_HOLE_ARRAY		"hole_array"
 #define	ZPOOL_CONFIG_VDEV_CHILDREN	"vdev_children"
@@ -1087,6 +1090,7 @@ typedef struct zpool_load_policy {
 /* vdev metaslab allocation bias */
 #define	VDEV_ALLOC_BIAS_LOG		"log"
 #define	VDEV_ALLOC_BIAS_SPECIAL		"special"
+#define	VDEV_ALLOC_BIAS_COLD		"cold"
 #define	VDEV_ALLOC_BIAS_DEDUP		"dedup"
 
 /* vdev initialize state */
@@ -1787,6 +1791,14 @@ typedef struct zfs_rewrite_args {
 #define	ZFS_REWRITE_SKIP_SNAPSHOT	0x2 /* Skip snapshot-shared blocks. */
 #define	ZFS_REWRITE_SKIP_BRT		0x4 /* Skip BRT-cloned blocks. */
 #define	ZFS_REWRITE_SKIP_CURRENT	0x8 /* Skip blocks already current. */
+/*
+ * With one of the next two flags, zfs_rewrite_args.arg may hold a time, in
+ * seconds since the epoch.  Only files not read since then, and only blocks
+ * not written since then, are moved to the cold class; only files read since
+ * then are moved back.  Zero moves everything.
+ */
+#define	ZFS_REWRITE_TO_COLD		0x10 /* Move to the cold class. */
+#define	ZFS_REWRITE_FROM_COLD		0x20 /* Move back from it. */
 
 #define	ZFS_IOC_REWRITE		_IOW(0x83, 3, zfs_rewrite_args_t)
 

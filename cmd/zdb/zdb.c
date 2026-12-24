@@ -2092,6 +2092,8 @@ print_vdev_metaslab_header(vdev_t *vd)
 		bias_str = VDEV_ALLOC_BIAS_SPECIAL;
 	} else if (alloc_bias == VDEV_BIAS_DEDUP) {
 		bias_str = VDEV_ALLOC_BIAS_DEDUP;
+	} else if (alloc_bias == VDEV_BIAS_COLD) {
+		bias_str = VDEV_ALLOC_BIAS_COLD;
 	}
 
 	uint64_t ms_flush_data_obj = 0;
@@ -7701,6 +7703,7 @@ zdb_leak_init(spa_t *spa, zdb_cb_t *zcb)
 	 * use the tree.
 	 */
 	spa->spa_normal_class->mc_ops = &zdb_metaslab_ops;
+	spa->spa_cold_class->mc_ops = &zdb_metaslab_ops;
 	spa->spa_log_class->mc_ops = &zdb_metaslab_ops;
 	spa->spa_embedded_log_class->mc_ops = &zdb_metaslab_ops;
 	spa->spa_special_embedded_log_class->mc_ops = &zdb_metaslab_ops;
@@ -8195,6 +8198,7 @@ dump_block_stats(spa_t *spa)
 	zcb->zcb_totalasize = metaslab_class_get_alloc(spa_normal_class(spa));
 	zcb->zcb_totalasize += metaslab_class_get_alloc(spa_special_class(spa));
 	zcb->zcb_totalasize += metaslab_class_get_alloc(spa_dedup_class(spa));
+	zcb->zcb_totalasize += metaslab_class_get_alloc(spa_cold_class(spa));
 	zcb->zcb_totalasize +=
 	    metaslab_class_get_alloc(spa_embedded_log_class(spa));
 	zcb->zcb_totalasize +=
@@ -8250,6 +8254,7 @@ dump_block_stats(spa_t *spa)
 	    metaslab_class_get_alloc(spa_special_embedded_log_class(spa)) +
 	    metaslab_class_get_alloc(spa_special_class(spa)) +
 	    metaslab_class_get_alloc(spa_dedup_class(spa)) +
+	    metaslab_class_get_alloc(spa_cold_class(spa)) +
 	    get_unflushed_alloc_space(spa);
 	total_found =
 	    tzb->zb_asize - zcb->zcb_dedup_asize - zcb->zcb_clone_asize +
@@ -8319,6 +8324,14 @@ dump_block_stats(spa_t *spa)
 		(void) printf("\t%-16s %14llu     used: %5.2f%%\n",
 		    "Dedup class", (u_longlong_t)alloc,
 		    100.0 * alloc / space);
+	}
+
+	if (spa_cold_class(spa)->mc_allocator[0].mca_rotor != NULL) {
+		uint64_t alloc = metaslab_class_get_alloc(spa_cold_class(spa));
+		uint64_t space = metaslab_class_get_space(spa_cold_class(spa));
+
+		(void) printf("\t%-16s %14llu     used: %5.2f%%\n",
+		    "Cold class", (u_longlong_t)alloc, 100.0 * alloc / space);
 	}
 
 	if (spa_embedded_log_class(spa)->mc_allocator[0].mca_rotor != NULL) {

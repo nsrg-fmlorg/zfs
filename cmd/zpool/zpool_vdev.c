@@ -607,6 +607,7 @@ get_replication(nvlist_t *nvroot, boolean_t fatal,
 	 */
 	for (t = 0; t < 2 * toplevels; t++) {
 		uint64_t is_log = B_FALSE;
+		const char *bias;
 
 		nv = top[t % toplevels];
 		rep.zprl_bias = nvlist_exists(nv,
@@ -620,6 +621,14 @@ get_replication(nvlist_t *nvroot, boolean_t fatal,
 		 */
 		(void) nvlist_lookup_uint64(nv, ZPOOL_CONFIG_IS_LOG, &is_log);
 		if (is_log)
+			continue;
+
+		/*
+		 * Nor do they apply to cold vdevs: the store behind one is
+		 * expected to keep its own copies.
+		 */
+		if (nvlist_lookup_string(nv, ZPOOL_CONFIG_ALLOCATION_BIAS,
+		    &bias) == 0 && strcmp(bias, VDEV_ALLOC_BIAS_COLD) == 0)
 			continue;
 
 		/*
@@ -1385,7 +1394,8 @@ is_grouping(const char *type, int *mindev, int *maxdev)
 	}
 
 	if (strcmp(type, VDEV_ALLOC_BIAS_SPECIAL) == 0 ||
-	    strcmp(type, VDEV_ALLOC_BIAS_DEDUP) == 0) {
+	    strcmp(type, VDEV_ALLOC_BIAS_DEDUP) == 0 ||
+	    strcmp(type, VDEV_ALLOC_BIAS_COLD) == 0) {
 		if (mindev != NULL)
 			*mindev = 1;
 		return (type);
@@ -1652,7 +1662,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 	nvlist_t *nvroot, *nv, **top, **spares, **l2cache;
 	int t, toplevels, mindev, maxdev, nspares, nlogs, nl2cache;
 	const char *type, *fulltype;
-	boolean_t is_log, is_special, is_dedup, is_spare;
+	boolean_t is_log, is_special, is_dedup, is_cold, is_spare;
 	boolean_t seen_logs;
 	uint64_t ashift = 0;
 
@@ -1685,7 +1695,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 	nspares = 0;
 	nlogs = 0;
 	nl2cache = 0;
-	is_log = is_special = is_dedup = is_spare = B_FALSE;
+	is_log = is_special = is_dedup = is_cold = is_spare = B_FALSE;
 	seen_logs = B_FALSE;
 	nvroot = NULL;
 
@@ -1712,6 +1722,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 				}
 				is_spare = B_TRUE;
 				is_log = is_special = is_dedup = B_FALSE;
+				is_cold = B_FALSE;
 			}
 
 			if (strcmp(type, VDEV_TYPE_LOG) == 0) {
@@ -1725,6 +1736,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 				seen_logs = B_TRUE;
 				is_log = B_TRUE;
 				is_special = is_dedup = is_spare = B_FALSE;
+				is_cold = B_FALSE;
 				argc--;
 				argv++;
 				/*
@@ -1737,6 +1749,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 			if (strcmp(type, VDEV_ALLOC_BIAS_SPECIAL) == 0) {
 				is_special = B_TRUE;
 				is_log = is_dedup = is_spare = B_FALSE;
+				is_cold = B_FALSE;
 				argc--;
 				argv++;
 				continue;
@@ -1745,6 +1758,16 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 			if (strcmp(type, VDEV_ALLOC_BIAS_DEDUP) == 0) {
 				is_dedup = B_TRUE;
 				is_log = is_special = is_spare = B_FALSE;
+				is_cold = B_FALSE;
+				argc--;
+				argv++;
+				continue;
+			}
+
+			if (strcmp(type, VDEV_ALLOC_BIAS_COLD) == 0) {
+				is_cold = B_TRUE;
+				is_log = is_special = is_spare = B_FALSE;
+				is_dedup = B_FALSE;
 				argc--;
 				argv++;
 				continue;
@@ -1759,7 +1782,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 					goto spec_out;
 				}
 				is_log = is_special = B_FALSE;
-				is_dedup = is_spare = B_FALSE;
+				is_dedup = is_spare = is_cold = B_FALSE;
 			}
 
 			if (is_log) {
@@ -1818,7 +1841,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 					zpool_no_memory();
 				if ((nv = make_leaf_vdev(argv[c],
 				    !(is_log || is_special || is_dedup ||
-				    is_spare), ashift)) == NULL) {
+				    is_cold || is_spare), ashift)) == NULL) {
 					for (c = 0; c < children - 1; c++)
 						nvlist_free(child[c]);
 					free(child);
@@ -1968,6 +1991,11 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 					    ZPOOL_CONFIG_ALLOCATION_BIAS,
 					    VDEV_ALLOC_BIAS_DEDUP) == 0);
 				}
+				if (is_cold) {
+					fnvlist_add_string(nv,
+					    ZPOOL_CONFIG_ALLOCATION_BIAS,
+					    VDEV_ALLOC_BIAS_COLD);
+				}
 				if (ashift > 0) {
 					fnvlist_add_uint64(nv,
 					    ZPOOL_CONFIG_ASHIFT, ashift);
@@ -2010,7 +2038,7 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 			 * construct the appropriate nvlist describing the vdev.
 			 */
 			if ((nv = make_leaf_vdev(argv[0], !(is_log ||
-			    is_special || is_dedup || is_spare),
+			    is_special || is_dedup || is_cold || is_spare),
 			    ashift)) == NULL)
 				goto spec_out;
 
@@ -2032,6 +2060,11 @@ construct_spec(nvlist_t *props, int argc, char **argv)
 				verify(nvlist_add_string(nv,
 				    ZPOOL_CONFIG_ALLOCATION_BIAS,
 				    VDEV_ALLOC_BIAS_DEDUP) == 0);
+			}
+			if (is_cold) {
+				fnvlist_add_string(nv,
+				    ZPOOL_CONFIG_ALLOCATION_BIAS,
+				    VDEV_ALLOC_BIAS_COLD);
 			}
 			argc--;
 			argv++;

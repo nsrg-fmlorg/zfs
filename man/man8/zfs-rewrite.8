@@ -23,6 +23,7 @@
 .Nm zfs
 .Cm rewrite
 .Oo Fl CPSWrvx Ns Oc
+.Oo Fl T Cm cold Ns | Ns Cm normal Oo Fl a Ar age Oc Oc
 .Op Fl l Ar length
 .Op Fl o Ar offset
 .Ar file Ns | Ns Ar directory Ns …
@@ -82,6 +83,45 @@ A block stored uncompressed is taken as one that compression did not shrink,
 so it is not rewritten only to be compressed, and a change of the
 .Sy compression
 level alone is not seen.
+.It Fl T Cm cold Ns | Ns Cm normal
+Move the blocks to the cold allocation class, or from there to where they would
+be otherwise.
+This needs
+.Fl P .
+Blocks that are there already are skipped without being read.
+Moving to the cold class needs the
+.Sy coldtier
+property of the file system.
+If the class is full or takes no writes, try again for up to ten minutes.
+.Pp
+The copy of a block that a snapshot or a clone refers to does not move with the
+file, so its space is not freed.
+Use
+.Fl S
+and
+.Fl C
+to leave shared blocks where they are.
+.It Fl a Ar age
+With
+.Fl T Cm cold ,
+move only files that were not read for this long, and of these only blocks that
+were not written, or moved, for as long.
+With
+.Fl T Cm normal ,
+move only files that were read since.
+The age is in days, or has a suffix of
+.Sy s , m , h
+or
+.Sy d .
+This relies on the access time of the files, so the
+.Sy atime
+property must be on.
+With
+.Sy relatime ,
+an access time may be a day late.
+The time of writes is known with the resolution of the
+.Sy spa_note_txg_time
+module parameter.
 .It Fl l Ar length
 Rewrite at most this number of bytes.
 .It Fl o Ar offset

@@ -1042,6 +1042,15 @@ vdev_disk_io_rw(zio_t *zio)
 	}
 
 	/*
+	 * A pool goes on without its cold vdev, and a failed flush does not
+	 * stop the txg.  So a block must not count as written, and its former
+	 * copy as free, while it is only in a cache that goes away with the
+	 * device.
+	 */
+	if (zio->io_type == ZIO_TYPE_WRITE && vdev_is_cold(v->vdev_top))
+		flags |= REQ_FUA;
+
+	/*
 	 * Check alignment of the incoming ABD. If any part of it would require
 	 * submitting a page that is not aligned to both the logical block size
 	 * and the page size, then we take a copy into a new memory region with

@@ -329,11 +329,14 @@ mmp_next_leaf(spa_t *spa)
 		 * devices as they are either not legal targets or the write
 		 * may fail or not be seen by other hosts.  Skipped dRAID
 		 * spares can never be written so the fail mask is not set.
+		 * Cold vdevs may be slow, and the pool must not be suspended
+		 * on their account.
 		 */
 		if (!vdev_writeable(leaf) || leaf->vdev_offline ||
 		    leaf->vdev_detached) {
 			fail_mask |= MMP_FAIL_NOT_WRITABLE;
-		} else if (leaf->vdev_ops == &vdev_draid_spare_ops) {
+		} else if (leaf->vdev_ops == &vdev_draid_spare_ops ||
+		    leaf->vdev_top->vdev_iscold) {
 			continue;
 		} else if (leaf->vdev_mmp_pending != 0) {
 			fail_mask |= MMP_FAIL_WRITE_PENDING;
@@ -577,7 +580,7 @@ mmp_claim_uberblock_sync(zio_t *zio, uint64_t *good_writes,
 	for (uint64_t c = 0; c < vd->vdev_children; c++) {
 		vdev_t *cvd = vd->vdev_child[c];
 
-		if (cvd->vdev_islog || cvd->vdev_isspare ||
+		if (cvd->vdev_islog || cvd->vdev_iscold || cvd->vdev_isspare ||
 		    cvd->vdev_isl2cache || cvd->vdev_ishole ||
 		    cvd->vdev_ops == &vdev_indirect_ops)
 			continue;

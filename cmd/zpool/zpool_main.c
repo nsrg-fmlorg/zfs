@@ -1576,6 +1576,16 @@ zpool_do_add(int argc, char **argv)
 			    VDEV_ALLOC_BIAS_SPECIAL, name_flags);
 		}
 
+		if (zfs_special_devs(poolnvroot, VDEV_ALLOC_BIAS_COLD)) {
+			print_vdev_tree(zhp, "cold", poolnvroot, 0,
+			    VDEV_ALLOC_BIAS_COLD, name_flags);
+			print_vdev_tree(zhp, NULL, nvroot, 0,
+			    VDEV_ALLOC_BIAS_COLD, name_flags);
+		} else if (zfs_special_devs(nvroot, VDEV_ALLOC_BIAS_COLD)) {
+			print_vdev_tree(zhp, "cold", nvroot, 0,
+			    VDEV_ALLOC_BIAS_COLD, name_flags);
+		}
+
 		if (num_logs(poolnvroot) > 0) {
 			print_vdev_tree(zhp, "logs", poolnvroot, 0,
 			    VDEV_ALLOC_BIAS_LOG, name_flags);
@@ -2233,6 +2243,8 @@ zpool_do_create(int argc, char **argv)
 		    VDEV_ALLOC_BIAS_DEDUP, 0);
 		print_vdev_tree(NULL, "special", nvroot, 0,
 		    VDEV_ALLOC_BIAS_SPECIAL, 0);
+		print_vdev_tree(NULL, "cold", nvroot, 0,
+		    VDEV_ALLOC_BIAS_COLD, 0);
 		print_vdev_tree(NULL, "logs", nvroot, 0,
 		    VDEV_ALLOC_BIAS_LOG, 0);
 		print_cache_list(nvroot, 0);
@@ -3768,6 +3780,7 @@ show_import(nvlist_t *config, boolean_t report_error)
 
 	print_class_vdevs(NULL, &cb, nvroot, VDEV_ALLOC_BIAS_DEDUP);
 	print_class_vdevs(NULL, &cb, nvroot, VDEV_ALLOC_BIAS_SPECIAL);
+	print_class_vdevs(NULL, &cb, nvroot, VDEV_ALLOC_BIAS_COLD);
 	print_class_vdevs(NULL, &cb, nvroot, VDEV_ALLOC_CLASS_LOGS);
 
 	if (reason == ZPOOL_STATUS_BAD_GUID_SUM) {
@@ -5574,6 +5587,7 @@ print_iostat_default(vdev_stat_t *vs, iostat_cbdata_t *cb, double scale)
 static const char *const class_name[] = {
 	VDEV_ALLOC_BIAS_DEDUP,
 	VDEV_ALLOC_BIAS_SPECIAL,
+	VDEV_ALLOC_BIAS_COLD,
 	VDEV_ALLOC_CLASS_LOGS
 };
 
@@ -11457,6 +11471,8 @@ status_callback_json(zpool_handle_t *zhp, void *data)
 			class_vdevs_nvlist(zhp, cbp, nvroot,
 			    VDEV_ALLOC_BIAS_SPECIAL, vds);
 			class_vdevs_nvlist(zhp, cbp, nvroot,
+			    VDEV_ALLOC_BIAS_COLD, vds);
+			class_vdevs_nvlist(zhp, cbp, nvroot,
 			    VDEV_ALLOC_CLASS_LOGS, vds);
 			l2cache_nvlist(zhp, cbp, nvroot, vds);
 			spares_nvlist(zhp, cbp, nvroot, vds);
@@ -11471,6 +11487,8 @@ status_callback_json(zpool_handle_t *zhp, void *data)
 			    VDEV_ALLOC_BIAS_DEDUP, item);
 			class_vdevs_nvlist(zhp, cbp, nvroot,
 			    VDEV_ALLOC_BIAS_SPECIAL, item);
+			class_vdevs_nvlist(zhp, cbp, nvroot,
+			    VDEV_ALLOC_BIAS_COLD, item);
 			class_vdevs_nvlist(zhp, cbp, nvroot,
 			    VDEV_ALLOC_CLASS_LOGS, item);
 			l2cache_nvlist(zhp, cbp, nvroot, item);
@@ -11640,6 +11658,7 @@ status_callback(zpool_handle_t *zhp, void *data)
 
 		print_class_vdevs(zhp, cbp, nvroot, VDEV_ALLOC_BIAS_DEDUP);
 		print_class_vdevs(zhp, cbp, nvroot, VDEV_ALLOC_BIAS_SPECIAL);
+		print_class_vdevs(zhp, cbp, nvroot, VDEV_ALLOC_BIAS_COLD);
 		print_class_vdevs(zhp, cbp, nvroot, VDEV_ALLOC_CLASS_LOGS);
 
 		if (nvlist_lookup_nvlist_array(nvroot, ZPOOL_CONFIG_L2CACHE,

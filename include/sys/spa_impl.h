@@ -266,6 +266,8 @@ struct spa {
 	metaslab_class_t *spa_special_class;	/* special allocation class */
 	metaslab_class_t *spa_special_embedded_log_class; /* log on special */
 	metaslab_class_t *spa_dedup_class;	/* dedup allocation class */
+	metaslab_class_t *spa_cold_class;	/* cold data allocation class */
+	hrtime_t	spa_cold_resume_time;	/* no cold allocs until */
 	uint64_t	spa_first_txg;		/* first txg after spa_open() */
 	uint64_t	spa_claim_min_txg;	/* ZIL: first uncommitted txg */
 	uint64_t	spa_final_txg;		/* txg of export/destroy */

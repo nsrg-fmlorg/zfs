@@ -334,6 +334,8 @@ vdev_derive_alloc_bias(const char *bias)
 		alloc_bias = VDEV_BIAS_SPECIAL;
 	else if (strcmp(bias, VDEV_ALLOC_BIAS_DEDUP) == 0)
 		alloc_bias = VDEV_BIAS_DEDUP;
+	else if (strcmp(bias, VDEV_ALLOC_BIAS_COLD) == 0)
+		alloc_bias = VDEV_BIAS_COLD;
 
 	return (alloc_bias);
 }
@@ -842,7 +844,7 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 {
 	vdev_ops_t *ops;
 	const char *type;
-	uint64_t guid = 0, islog;
+	uint64_t guid = 0, islog, iscold;
 	vdev_t *vd;
 	vdev_indirect_config_t *vic;
 	const char *tmp = NULL;
@@ -901,6 +903,16 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 	if (ops == &vdev_hole_ops && spa_version(spa) < SPA_VERSION_HOLES)
 		return (SET_ERROR(ENOTSUP));
 
+	/*
+	 * Cold vdevs are also marked in the config, not only in the vdev ZAP,
+	 * since the pool can be opened without them.
+	 */
+	iscold = 0;
+	if (top_level && alloctype != VDEV_ALLOC_ADD)
+		(void) nvlist_lookup_uint64(nv, ZPOOL_CONFIG_IS_COLD, &iscold);
+	if (iscold > 1 || (iscold && islog))
+		return (SET_ERROR(EINVAL));
+
 	if (top_level && alloctype == VDEV_ALLOC_ADD) {
 		const char *bias;
 
@@ -916,6 +928,12 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 			if (spa->spa_load_state != SPA_LOAD_CREATE &&
 			    !spa_feature_is_enabled(spa,
 			    SPA_FEATURE_ALLOCATION_CLASSES)) {
+				return (SET_ERROR(ENOTSUP));
+			}
+			iscold = (alloc_bias == VDEV_BIAS_COLD);
+			if (iscold && spa->spa_load_state != SPA_LOAD_CREATE &&
+			    !spa_feature_is_enabled(spa,
+			    SPA_FEATURE_COLD_CLASS)) {
 				return (SET_ERROR(ENOTSUP));
 			}
 		}
@@ -951,6 +969,7 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 	vd = vdev_alloc_common(spa, id, guid, ops);
 	vd->vdev_tsd = tsd;
 	vd->vdev_islog = islog;
+	vd->vdev_iscold = iscold;
 
 	if (top_level && alloc_bias != VDEV_BIAS_NONE)
 		vd->vdev_alloc_bias = alloc_bias;
@@ -1441,6 +1460,9 @@ vdev_top_transfer(vdev_t *svd, vdev_t *tvd)
 	tvd->vdev_islog = svd->vdev_islog;
 	svd->vdev_islog = 0;
 
+	tvd->vdev_iscold = svd->vdev_iscold;
+	svd->vdev_iscold = 0;
+
 	dsl_scan_io_queue_vdev_xfer(svd, tvd);
 }
 
@@ -1608,6 +1630,9 @@ vdev_metaslab_group_create(vdev_t *vd)
 			break;
 		case VDEV_BIAS_DEDUP:
 			mc = spa_dedup_class(spa);
+			break;
+		case VDEV_BIAS_COLD:
+			mc = spa_cold_class(spa);
 			break;
 		default:
 			mc = spa_normal_class(spa);
@@ -3747,7 +3772,8 @@ vdev_zap_allocation_data(vdev_t *vd, dmu_tx_t *tx)
 	string =
 	    (alloc_bias == VDEV_BIAS_LOG) ? VDEV_ALLOC_BIAS_LOG :
 	    (alloc_bias == VDEV_BIAS_SPECIAL) ? VDEV_ALLOC_BIAS_SPECIAL :
-	    (alloc_bias == VDEV_BIAS_DEDUP) ? VDEV_ALLOC_BIAS_DEDUP : NULL;
+	    (alloc_bias == VDEV_BIAS_DEDUP) ? VDEV_ALLOC_BIAS_DEDUP :
+	    (alloc_bias == VDEV_BIAS_COLD) ? VDEV_ALLOC_BIAS_COLD : NULL;
 
 	ASSERT(string != NULL);
 	VERIFY0(zap_add(mos, vd->vdev_top_zap, VDEV_TOP_ZAP_ALLOCATION_BIAS,
@@ -3756,6 +3782,8 @@ vdev_zap_allocation_data(vdev_t *vd, dmu_tx_t *tx)
 	if (alloc_bias == VDEV_BIAS_SPECIAL || alloc_bias == VDEV_BIAS_DEDUP) {
 		spa_activate_allocation_classes(spa, tx);
 	}
+	if (alloc_bias == VDEV_BIAS_COLD)
+		spa_activate_cold_class(spa, tx);
 }
 
 void
@@ -4094,6 +4122,19 @@ vdev_load(vdev_t *vd)
 			    (u_longlong_t)vd->vdev_top_zap, error);
 			return (error);
 		}
+	}
+
+	/*
+	 * The config and the vdev ZAP are written in the same txg, so a vdev
+	 * that is cold in only one of them is damaged.
+	 */
+	if (vd == vd->vdev_top && vdev_is_concrete(vd) &&
+	    (vd->vdev_iscold != 0) != (vd->vdev_alloc_bias == VDEV_BIAS_COLD)) {
+		vdev_set_state(vd, B_FALSE, VDEV_STATE_CANT_OPEN,
+		    VDEV_AUX_CORRUPT_DATA);
+		vdev_dbgmsg(vd, "vdev_load: is_cold=%llu does not match the "
+		    "allocation bias", (u_longlong_t)vd->vdev_iscold);
+		return (SET_ERROR(EINVAL));
 	}
 
 	if (vd == vd->vdev_top && vd->vdev_top_zap != 0) {
@@ -5843,9 +5884,11 @@ vdev_propagate_state(vdev_t *vd)
 				/*
 				 * Root special: if there is a top-level log
 				 * device, treat the root vdev as if it were
-				 * degraded.
+				 * degraded.  The same goes for a cold vdev,
+				 * which holds nothing but file data.
 				 */
-				if (child->vdev_islog && vd == rvd)
+				if (vd == rvd && (child->vdev_islog ||
+				    vdev_is_cold(child)))
 					degraded++;
 				else
 					faulted++;
@@ -6072,6 +6115,16 @@ vdev_is_concrete(vdev_t *vd)
 	} else {
 		return (B_TRUE);
 	}
+}
+
+/*
+ * Whether the top-level vdev belongs to the cold class.  The pool stays
+ * usable without such vdevs, except for the data that was moved to them.
+ */
+boolean_t
+vdev_is_cold(vdev_t *vd)
+{
+	return (vd->vdev_iscold && vdev_is_concrete(vd));
 }
 
 /*
@@ -6710,8 +6763,8 @@ vdev_prop_set(spa_t *spa, nvlist_t *innvl, nvlist_t *outnvl)
 				error = ENOTSUP;
 				break;
 			}
-			/* Log vdevs are not supported: remove and re-add. */
-			if (vd->vdev_islog) {
+			/* Log and cold vdevs must be removed and re-added. */
+			if (vd->vdev_islog || vd->vdev_iscold) {
 				error = ENOTSUP;
 				break;
 			}

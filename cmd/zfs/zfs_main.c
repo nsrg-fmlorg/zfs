@@ -51,6 +51,7 @@
 #include <sys/mnttab.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/fs/zfs.h>
 #include <sys/systeminfo.h>
 #include <sys/types.h>
@@ -412,8 +413,9 @@ get_usage(zfs_help_t idx)
 		return ("\tredact <snapshot> <bookmark> "
 		    "<redaction_snapshot> ...\n");
 	case HELP_REWRITE:
-		return ("\trewrite [-CPSWrvx] [-o <offset>] "
-		    "[-l <length>] <directory|file ...>\n");
+		return ("\trewrite [-CPSWrvx] [-T <cold|normal> [-a <age>]] "
+		    "[-o <offset>]\n"
+		    "\t    [-l <length>] <directory|file ...>\n");
 	case HELP_JAIL:
 		return ("\tjail <jailid|jailname> <filesystem>\n");
 	case HELP_UNJAIL:
@@ -9089,10 +9091,112 @@ zfs_do_project(int argc, char **argv)
 	return (ret);
 }
 
+/* The kernel locks the range it moves, so move large files in pieces. */
+#define	REWRITE_COLD_CHUNK	(64ULL << 20)
+
+/* How often, and how many times in a row, to ask a full or cut off tier. */
+#define	REWRITE_COLD_WAIT	10
+#define	REWRITE_COLD_TRIES	60
+
+/*
+ * Parse an age like "31", "31d", "12h", "30m" or "90s", days by default, and
+ * return the time that long ago in seconds since the epoch.
+ */
+static uint64_t
+zfs_rewrite_parse_age(const char *str)
+{
+	unsigned long long age, unit = 24 * 60 * 60;
+	uint64_t now = (uint64_t)time(NULL);
+	char *end;
+
+	errno = 0;
+	age = strtoull(str, &end, 10);
+	if (strcmp(end, "s") == 0)
+		unit = 1;
+	else if (strcmp(end, "m") == 0)
+		unit = 60;
+	else if (strcmp(end, "h") == 0)
+		unit = 60 * 60;
+	else if (*end != '\0' && strcmp(end, "d") != 0)
+		errno = EINVAL;
+
+	if (!isdigit(str[0]) || errno != 0 || age == 0 || age >= now / unit) {
+		(void) fprintf(stderr, "invalid age '%s'\n", str);
+		usage(B_FALSE);
+	}
+	return (now - age * unit);
+}
+
+/*
+ * Whether the file system of an open file records when files are read.
+ */
+static int
+zfs_rewrite_has_atime(int fd, boolean_t *atime)
+{
+#ifdef __FreeBSD__
+	struct statfs fsb;
+
+	if (fstatfs(fd, &fsb) != 0)
+		return (errno);
+	*atime = (fsb.f_flags & MNT_NOATIME) == 0;
+#else
+	struct statvfs fsb;
+
+	if (fstatvfs(fd, &fsb) != 0)
+		return (errno);
+	*atime = (fsb.f_flag & ST_NOATIME) == 0;
+#endif
+	return (0);
+}
+
+/*
+ * Move a file to or from the cold class.  EAGAIN means that the cold vdevs
+ * refuse writes for now, as when their staging space is full.  Blocks already
+ * moved are skipped, so it is enough to repeat the piece that failed.
+ */
+static int
+zfs_rewrite_cold(int fd, const char *path, const zfs_rewrite_args_t *orig)
+{
+	zfs_rewrite_args_t args = *orig;
+	boolean_t atime = B_FALSE;
+	struct stat st;
+	uint64_t end;
+	int err, tries = 0;
+
+	if ((err = zfs_rewrite_has_atime(fd, &atime)) != 0)
+		return (err);
+	if (fstat(fd, &st) != 0)
+		return (errno);
+	if (args.arg != 0 && !atime) {
+		(void) fprintf(stderr, "%s: atime is off, so '-a' can't tell "
+		    "when the file was last read\n", path);
+		return (EINVAL);
+	}
+
+	end = st.st_size;
+	if (orig->len != 0 && orig->off < end)
+		end = MIN(end, orig->off + MIN(orig->len, end - orig->off));
+
+	while (args.off < end) {
+		args.len = MIN(end - args.off, REWRITE_COLD_CHUNK);
+		if (ioctl(fd, ZFS_IOC_REWRITE, &args) == 0) {
+			args.off += args.len;
+			tries = 0;
+			continue;
+		}
+		if (errno != EAGAIN || ++tries > REWRITE_COLD_TRIES)
+			return (errno);
+		(void) sleep(REWRITE_COLD_WAIT);
+	}
+	return (0);
+}
+
 static int
 zfs_rewrite_file(const char *path, boolean_t verbose, zfs_rewrite_args_t *args)
 {
 	int fd, ret = 0;
+	boolean_t cold = (args->flags &
+	    (ZFS_REWRITE_TO_COLD | ZFS_REWRITE_FROM_COLD)) != 0;
 
 	fd = open(path, O_WRONLY);
 	if (fd < 0) {
@@ -9102,10 +9206,14 @@ zfs_rewrite_file(const char *path, boolean_t verbose, zfs_rewrite_args_t *args)
 		return (ret);
 	}
 
-	if (ioctl(fd, ZFS_IOC_REWRITE, args) < 0) {
+	if (cold)
+		ret = zfs_rewrite_cold(fd, path, args);
+	else if (ioctl(fd, ZFS_IOC_REWRITE, args) < 0)
 		ret = errno;
-		(void) fprintf(stderr, "failed to rewrite %s: %s\n",
-		    path, strerror(errno));
+	if (ret != 0) {
+		(void) fprintf(stderr, "failed to rewrite %s: %s\n", path,
+		    (cold && ret == ENOTSUP) ? "no cold vdev in the pool, "
+		    "or the coldtier property is off" : strerror(ret));
 	} else if (verbose) {
 		printf("%s\n", path);
 	}
@@ -9223,7 +9331,7 @@ zfs_do_rewrite(int argc, char **argv)
 	zfs_rewrite_args_t args;
 	memset(&args, 0, sizeof (args));
 
-	while ((c = getopt(argc, argv, "CPSWl:o:rvx")) != -1) {
+	while ((c = getopt(argc, argv, "CPST:Wa:l:o:rvx")) != -1) {
 		switch (c) {
 		case 'C':
 			args.flags |= ZFS_REWRITE_SKIP_BRT;
@@ -9234,8 +9342,24 @@ zfs_do_rewrite(int argc, char **argv)
 		case 'S':
 			args.flags |= ZFS_REWRITE_SKIP_SNAPSHOT;
 			break;
+		case 'T':
+			args.flags &= ~(ZFS_REWRITE_TO_COLD |
+			    ZFS_REWRITE_FROM_COLD);
+			if (strcmp(optarg, "cold") == 0) {
+				args.flags |= ZFS_REWRITE_TO_COLD;
+			} else if (strcmp(optarg, "normal") == 0) {
+				args.flags |= ZFS_REWRITE_FROM_COLD;
+			} else {
+				(void) fprintf(stderr, "invalid class '%s': "
+				    "must be 'cold' or 'normal'\n", optarg);
+				usage(B_FALSE);
+			}
+			break;
 		case 'W':
 			args.flags |= ZFS_REWRITE_SKIP_CURRENT;
+			break;
+		case 'a':
+			args.arg = zfs_rewrite_parse_age(optarg);
 			break;
 		case 'l':
 			args.len = strtoll(optarg, NULL, 0);
@@ -9264,6 +9388,15 @@ zfs_do_rewrite(int argc, char **argv)
 	if (argc == 0) {
 		(void) fprintf(stderr,
 		    "missing file or directory target(s)\n");
+		usage(B_FALSE);
+	}
+	if ((args.flags & (ZFS_REWRITE_TO_COLD | ZFS_REWRITE_FROM_COLD)) == 0) {
+		if (args.arg != 0) {
+			(void) fprintf(stderr, "'-a' needs '-T'\n");
+			usage(B_FALSE);
+		}
+	} else if ((args.flags & ZFS_REWRITE_PHYSICAL) == 0) {
+		(void) fprintf(stderr, "'-T' needs '-P'\n");
 		usage(B_FALSE);
 	}
 

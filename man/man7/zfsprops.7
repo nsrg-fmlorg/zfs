@@ -1046,6 +1046,18 @@ This flag sets the SELinux context for the root inode of the file system.
 See
 .Xr selinux 8
 for more information.
+.It Sy coldtier Ns = Ns Sy off Ns | Ns Sy on
+Controls whether
+.Nm zfs Cm rewrite Fl P T Cm cold
+may move data of this file system to the cold allocation class.
+Turning it off leaves data that is there already where it is.
+The
+.Sy cold_class
+feature must be enabled to turn it on.
+See the
+.Sx Cold Allocation Class
+section of
+.Xr zpoolconcepts 7 .
 .It Sy copies Ns = Ns Sy 1 Ns | Ns Sy 2 Ns | Ns Sy 3
 Controls the number of copies of data stored for this dataset.
 These copies are in addition to any redundancy provided by the pool, for

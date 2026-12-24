@@ -354,6 +354,14 @@ direct_changed_cb(void *arg, uint64_t newval)
 }
 
 static void
+coldtier_changed_cb(void *arg, uint64_t newval)
+{
+	objset_t *os = arg;
+
+	os->os_coldtier = (newval != 0);
+}
+
+static void
 logbias_changed_cb(void *arg, uint64_t newval)
 {
 	objset_t *os = arg;
@@ -628,6 +636,11 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 				err = dsl_prop_register(ds,
 				    zfs_prop_to_name(ZFS_PROP_DIRECT),
 				    direct_changed_cb, os);
+			}
+			if (err == 0) {
+				err = dsl_prop_register(ds,
+				    zfs_prop_to_name(ZFS_PROP_COLDTIER),
+				    coldtier_changed_cb, os);
 			}
 		}
 		if (err != 0) {

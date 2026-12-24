@@ -43,6 +43,10 @@
 #include <sys/dsl_crypt.h>
 #include <sys/dsl_dataset.h>
 #include <sys/spa.h>
+#include <sys/spa_impl.h>
+#include <sys/metaslab.h>
+#include <sys/vdev.h>
+#include <sys/vdev_impl.h>
 #include <sys/zio_checksum.h>
 #include <sys/txg.h>
 #include <sys/blkptr.h>
@@ -1137,7 +1141,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
  */
 static boolean_t
 zfs_rewrite_skip(dmu_buf_t *db, objset_t *os, uint64_t flags,
-    const zio_prop_t *wp, uint64_t txg)
+    const zio_prop_t *wp, uint64_t txg, uint64_t cold_txg)
 {
 	/*
 	 * This may be slightly stale and racy, but should be OK for
@@ -1157,6 +1161,23 @@ zfs_rewrite_skip(dmu_buf_t *db, objset_t *os, uint64_t flags,
 			return (B_TRUE);
 	}
 
+	/*
+	 * The physical birth is when the block was last written or moved, so
+	 * a block that was just moved back is not cold again at once.
+	 */
+	if (flags & ZFS_REWRITE_TO_COLD) {
+		if (BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp) ||
+		    BP_GET_PHYSICAL_BIRTH(bp) > cold_txg ||
+		    BP_GET_DEDUP(bp) || !spa_cold_eligible(wp) ||
+		    bp_is_cold(os->os_spa, bp))
+			return (B_TRUE);
+	}
+
+	if (flags & ZFS_REWRITE_FROM_COLD) {
+		if (!bp_is_cold(os->os_spa, bp))
+			return (B_TRUE);
+	}
+
 	if (flags & ZFS_REWRITE_SKIP_CURRENT) {
 		if (bp_rewrite_is_current(os->os_spa, bp, wp, txg))
 			return (B_TRUE);
@@ -1166,13 +1187,183 @@ zfs_rewrite_skip(dmu_buf_t *db, objset_t *os, uint64_t flags,
 }
 
 /*
+ * Seconds since the epoch of the last access to the file, as far as the atime
+ * and relatime properties record it.
+ */
+static uint64_t
+zfs_rewrite_atime(znode_t *zp)
+{
+#ifdef __linux__
+	inode_timespec_t atime = zpl_inode_get_atime(ZTOI(zp));
+
+	return (atime.tv_sec > 0 ? atime.tv_sec : 0);
+#else
+	return ((int64_t)zp->z_atime[0] > 0 ? zp->z_atime[0] : 0);
+#endif
+}
+
+/*
+ * Check whether a rewrite may move the file to or from the cold class, before
+ * any of its blocks is looked at.  Sets cold_txg to the last txg whose blocks
+ * may go to the cold class.  Returns ESRCH if there is nothing to do.
+ */
+static int
+zfs_rewrite_cold_check(znode_t *zp, uint64_t flags, uint64_t cutoff,
+    uint64_t *cold_txg)
+{
+	objset_t *os = ZTOZSB(zp)->z_os;
+	spa_t *spa = os->os_spa;
+
+	*cold_txg = UINT64_MAX;
+	if (!(flags & (ZFS_REWRITE_TO_COLD | ZFS_REWRITE_FROM_COLD)))
+		return (0);
+
+	if (!spa_has_cold(spa))
+		return (SET_ERROR(ENOTSUP));
+
+	if (flags & ZFS_REWRITE_FROM_COLD) {
+		if (cutoff != 0 && zfs_rewrite_atime(zp) < cutoff)
+			return (ESRCH);
+		return (0);
+	}
+
+	if (!os->os_coldtier)
+		return (SET_ERROR(ENOTSUP));
+	if (cutoff == 0)
+		return (0);
+	if (zfs_rewrite_atime(zp) >= cutoff)
+		return (ESRCH);
+
+	mutex_enter(&spa->spa_txg_log_time_lock);
+	*cold_txg = dbrrd_query(&spa->spa_txg_log_time, cutoff, DBRRD_FLOOR);
+	mutex_exit(&spa->spa_txg_log_time_lock);
+
+	return (*cold_txg == 0 ? ESRCH : 0);
+}
+
+static boolean_t
+zfs_rewrite_cold_writeable(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+	boolean_t writeable = B_FALSE;
+
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	for (uint64_t c = 0; c < rvd->vdev_children && !writeable; c++) {
+		vdev_t *vd = rvd->vdev_child[c];
+
+		writeable = vdev_is_cold(vd) && vdev_writeable(vd);
+	}
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+
+	return (writeable);
+}
+
+/*
+ * Whether the cold class takes this much data now.  Asking first saves the
+ * rewrite of blocks that would only go back to where they are.
+ */
+static int
+zfs_rewrite_cold_space(spa_t *spa, uint64_t size)
+{
+	metaslab_class_t *mc = spa_cold_class(spa);
+
+	if (!spa_cold_accepting(spa) || !zfs_rewrite_cold_writeable(spa))
+		return (SET_ERROR(EAGAIN));
+	if (metaslab_class_get_space(mc) <
+	    metaslab_class_get_alloc(mc) + size * 2)
+		return (SET_ERROR(ENOSPC));
+	return (0);
+}
+
+/*
+ * Move the blocks of a range of a file to or from the cold class.  Unlike a
+ * plain rewrite, this reads only the blocks that will move, and reads them
+ * before it opens a transaction: a read from the cold class may take long or
+ * fail, and neither may hold up the txg or be paid for without need.
+ */
+static int
+zfs_rewrite_cold_range(objset_t *os, dnode_t *dn, uint64_t off, uint64_t len,
+    uint64_t flags, uint64_t cold_txg, uint64_t *nr, uint64_t *nw)
+{
+	const boolean_t to_cold = (flags & ZFS_REWRITE_TO_COLD) != 0;
+	uint64_t size = 0;
+	zio_prop_t wp;
+	dmu_buf_t **dbp;
+	int numbufs, error;
+
+	/* The properties a write would give the blocks of the file. */
+	dmu_write_policy(os, dn, 0, 0, &wp);
+
+	error = dmu_buf_hold_array_by_dnode(dn, off, len, B_FALSE, FTAG,
+	    &numbufs, &dbp, DMU_READ_NO_PREFETCH);
+	if (error != 0)
+		return (error);
+
+	for (int i = 0; i < numbufs; i++) {
+		if (zfs_rewrite_skip(dbp[i], os, flags, &wp, 0, cold_txg)) {
+			dmu_buf_rele(dbp[i], FTAG);
+			dbp[i] = NULL;
+			continue;
+		}
+		size += dbp[i]->db_size;
+	}
+	if (size == 0)
+		goto out;
+	if (to_cold && (error = zfs_rewrite_cold_space(os->os_spa, size)) != 0)
+		goto out;
+
+	zio_t *rio = zio_root(os->os_spa, NULL, NULL, ZIO_FLAG_CANFAIL);
+	for (int i = 0; i < numbufs; i++) {
+		if (dbp[i] == NULL)
+			continue;
+		(void) dbuf_read((dmu_buf_impl_t *)dbp[i], rio,
+		    DB_RF_CANFAIL | DB_RF_NEVERWAIT | DMU_READ_NO_PREFETCH |
+		    DMU_UNCACHEDIO);
+	}
+	error = zio_wait(rio);
+
+	/* This also waits for the reads that someone else started. */
+	for (int i = 0; i < numbufs && error == 0; i++) {
+		if (dbp[i] == NULL)
+			continue;
+		error = dbuf_read((dmu_buf_impl_t *)dbp[i], NULL,
+		    DB_RF_CANFAIL | DMU_READ_NO_PREFETCH | DMU_UNCACHEDIO);
+	}
+	if (error != 0)
+		goto out;
+	*nr += size;
+
+	dmu_tx_t *tx = dmu_tx_create(os);
+	dmu_tx_hold_write_by_dnode(tx, dn, off, len);
+	/* This makes space where it is short, so a full pool is no obstacle. */
+	if (to_cold)
+		dmu_tx_mark_netfree(tx);
+	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (error != 0) {
+		dmu_tx_abort(tx);
+		goto out;
+	}
+	for (int i = 0; i < numbufs; i++) {
+		if (dbp[i] == NULL || dmu_buf_is_dirty(dbp[i], tx))
+			continue;
+		*nw += dbp[i]->db_size;
+		dmu_buf_will_rewrite(dbp[i], to_cold, tx);
+	}
+	dmu_tx_commit(tx);
+out:
+	dmu_buf_rele_array(dbp, numbufs, FTAG);
+	return (error);
+}
+
+/*
  * Rewrite a range of file as-is without modification.
  *
  *	IN:	zp	- znode of file to be rewritten.
  *		off	- Offset of the range to rewrite.
  *		len	- Length of the range to rewrite.
  *		flags	- Random rewrite parameters.
- *		arg	- flags-specific argument.
+ *		arg	- With a flag to or from the cold class, the time
+ *			  that divides cold from warm, or 0.
  *
  *	RETURN:	0 if success
  *		error code if failure
@@ -1185,9 +1376,20 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 
 #define	ZFS_REWRITE_VALID_FLAGS \
 	(ZFS_REWRITE_PHYSICAL | ZFS_REWRITE_SKIP_SNAPSHOT | \
-	ZFS_REWRITE_SKIP_BRT | ZFS_REWRITE_SKIP_CURRENT)
+	ZFS_REWRITE_SKIP_BRT | ZFS_REWRITE_SKIP_CURRENT | \
+	ZFS_REWRITE_TO_COLD | ZFS_REWRITE_FROM_COLD)
+#define	ZFS_REWRITE_COLD_FLAGS \
+	(ZFS_REWRITE_TO_COLD | ZFS_REWRITE_FROM_COLD)
 
-	if ((flags & ~ZFS_REWRITE_VALID_FLAGS) != 0 || arg != 0)
+	const uint64_t cold_flags = flags & ZFS_REWRITE_COLD_FLAGS;
+	uint64_t cold_txg;
+
+	if ((flags & ~ZFS_REWRITE_VALID_FLAGS) != 0 ||
+	    (arg != 0 && cold_flags == 0) || arg > INT64_MAX)
+		return (SET_ERROR(EINVAL));
+	/* Moving a block changes no data, so it must keep its birth time. */
+	if (cold_flags == ZFS_REWRITE_COLD_FLAGS ||
+	    (cold_flags != 0 && !(flags & ZFS_REWRITE_PHYSICAL)))
 		return (SET_ERROR(EINVAL));
 
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
@@ -1205,6 +1407,12 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 	if (zfs_is_readonly(zfsvfs)) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EROFS));
+	}
+
+	error = zfs_rewrite_cold_check(zp, flags, arg, &cold_txg);
+	if (error != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error == ESRCH ? 0 : error);
 	}
 
 	if (off >= zp->z_size) {
@@ -1255,17 +1463,27 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 		}
 		ASSERT3U(noff, >, off);
 
-		if (zfs_id_overblockquota(zfsvfs, DMU_USERUSED_OBJECT, uid) ||
+		/* Moving a block does not change what is used. */
+		if (cold_flags == 0 &&
+		    (zfs_id_overblockquota(zfsvfs, DMU_USERUSED_OBJECT, uid) ||
 		    zfs_id_overblockquota(zfsvfs, DMU_GROUPUSED_OBJECT, gid) ||
 		    (projid != ZFS_DEFAULT_PROJID &&
 		    zfs_id_overblockquota(zfsvfs, DMU_PROJECTUSED_OBJECT,
-		    projid))) {
+		    projid)))) {
 			error = SET_ERROR(EDQUOT);
 			break;
 		}
 
 		n = MIN(MIN(len, noff - off),
 		    DMU_MAX_ACCESS / 2 - P2PHASE(off, zp->z_blksz));
+
+		if (cold_flags != 0) {
+			error = zfs_rewrite_cold_range(zfsvfs->z_os, dn, off,
+			    n, flags, cold_txg, &nr, &nw);
+			if (error != 0)
+				break;
+			goto next;
+		}
 
 		dmu_tx_t *tx = dmu_tx_create(zfsvfs->z_os);
 		dmu_tx_hold_write_by_dnode(tx, dn, off, n);
@@ -1295,19 +1513,19 @@ zfs_rewrite(znode_t *zp, uint64_t off, uint64_t len, uint64_t flags,
 				continue;
 
 			if (zfs_rewrite_skip(dbp[i], zfsvfs->z_os, flags, &wp,
-			    dmu_tx_get_txg(tx)))
+			    dmu_tx_get_txg(tx), cold_txg))
 				continue;
 
 			nw += dbp[i]->db_size;
 			if (flags & ZFS_REWRITE_PHYSICAL)
-				dmu_buf_will_rewrite(dbp[i], tx);
+				dmu_buf_will_rewrite(dbp[i], B_FALSE, tx);
 			else
 				dmu_buf_will_dirty(dbp[i], tx);
 		}
 		dmu_buf_rele_array(dbp, numbufs, FTAG);
 
 		dmu_tx_commit(tx);
-
+next:
 		len -= n;
 		off += n;
 

@@ -37,6 +37,7 @@ vdev_root_core_tvds(vdev_t *vd)
 		vdev_t *cvd = vd->vdev_child[c];
 
 		if (!cvd->vdev_ishole && !cvd->vdev_islog &&
+		    !vdev_is_cold(cvd) &&
 		    cvd->vdev_ops != &vdev_indirect_ops) {
 			tvds++;
 		}
@@ -90,6 +91,7 @@ vdev_root_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 		vdev_t *cvd = vd->vdev_child[c];
 
 		if (cvd->vdev_open_error && !cvd->vdev_islog &&
+		    !vdev_is_cold(cvd) &&
 		    cvd->vdev_ops != &vdev_indirect_ops) {
 			lasterror = cvd->vdev_open_error;
 			numerrors++;
