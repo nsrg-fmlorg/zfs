@@ -134,6 +134,8 @@
     <elf-symbol name='lzc_wait_fs' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_wait_inject' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_wait_tag' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='lzc_worm_lock' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='lzc_worm_log' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='mkdirp' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='mutex_destroy' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='mutex_enter' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
@@ -2448,6 +2450,8 @@
       <enumerator name='ZFS_IOC_DDT_PRUNE' value='23129'/>
       <enumerator name='ZFS_IOC_POOL_CONDENSE' value='23130'/>
       <enumerator name='ZFS_IOC_WAIT_INJECT' value='23131'/>
+      <enumerator name='ZFS_IOC_WORM_LOG' value='23132'/>
+      <enumerator name='ZFS_IOC_WORM_LOCK' value='23133'/>
       <enumerator name='ZFS_IOC_PLATFORM' value='23168'/>
       <enumerator name='ZFS_IOC_EVENTS_NEXT' value='23169'/>
       <enumerator name='ZFS_IOC_EVENTS_CLEAR' value='23170'/>
@@ -4120,6 +4124,18 @@
     <function-decl name='lzc_wait_inject' mangled-name='lzc_wait_inject' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_wait_inject'>
       <parameter type-id='5d6479ae' name='state'/>
       <parameter type-id='cebdd548' name='timeout'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
+    <function-decl name='lzc_worm_log' mangled-name='lzc_worm_log' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_worm_log'>
+      <parameter type-id='80f4b756' name='pool'/>
+      <parameter type-id='9c313c2d' name='offset'/>
+      <parameter type-id='857bb57e' name='result'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
+    <function-decl name='lzc_worm_lock' mangled-name='lzc_worm_lock' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_worm_lock'>
+      <parameter type-id='5ce45b60' name='snaps'/>
+      <parameter type-id='9c313c2d' name='period'/>
+      <parameter type-id='857bb57e' name='errlist'/>
       <return type-id='95e97e5e'/>
     </function-decl>
     <function-decl name='lzc_ioctl_fd_os' visibility='default' binding='global' size-in-bits='64'>
