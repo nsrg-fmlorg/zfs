@@ -561,6 +561,13 @@ zio_checksum_error(zio_t *zio, zio_bad_cksum_t *info)
 	uint64_t offset = zio->io_offset;
 	abd_t *data = zio->io_abd;
 
+	if (zio->io_packed_size != 0) {
+		/* Verify just this block, not the sector that it's in. */
+		data = abd_get_offset_size(zio->io_abd, zio->io_packed_off,
+		    zio->io_packed_size);
+		size = MIN(size, zio->io_packed_size);
+	}
+
 	if (bp && BP_IS_GANG(bp)) {
 		if (spa_dynamic_gang_header(zio->io_spa))
 			size = zio->io_size;
@@ -589,6 +596,9 @@ zio_checksum_error(zio_t *zio, zio_bad_cksum_t *info)
 			gn->gn_gangblocksize = SPA_OLD_GANGBLOCKSIZE;
 		}
 	}
+
+	if (data != zio->io_abd)
+		abd_free(data);
 
 	if (zio_injection_enabled && error == 0 && zio->io_error == 0) {
 		error = zio_handle_fault_injection(zio, ECKSUM);

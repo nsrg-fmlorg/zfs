@@ -1046,6 +1046,39 @@ This flag sets the SELinux context for the root inode of the file system.
 See
 .Xr selinux 8
 for more information.
+.It Sy compaction Ns = Ns Sy off Ns | Ns Sy data Ns | Ns Sy all
+Controls whether blocks that are smaller than a sector of the pool's devices
+.Pq that is 2 to the power of Sy ashift Pq see Xr zpoolprops 7
+after compression are written together with others into one sector.
+Otherwise each of them takes a sector for itself.
+This saves space with files or blocks of a few kilobytes, particularly on
+devices with large sectors.
+It doesn't change how larger blocks are stored.
+.Pp
+The value
+.Sy data
+applies to the contents of files and volumes,
+.Sy all
+to the metadata of the dataset as well.
+The default is
+.Sy off .
+.Pp
+A sector can only be used again once all the blocks in it have been freed.
+Until then, the space of those that have been is not available.
+Blocks written by a synchronous write of the
+.Em indirect
+kind or with Direct I/O, blocks that are deduplicated, and blocks on special
+or dRAID vdevs are not affected, nor are those on pools with vdevs of
+different
+.Sy ashift .
+.Pp
+This property can only be set to a value other than
+.Sy off
+when the
+.Sy compaction
+feature is enabled, see
+.Xr zpool-features 7 .
+Changing it only affects newly-written data.
 .It Sy copies Ns = Ns Sy 1 Ns | Ns Sy 2 Ns | Ns Sy 3
 Controls the number of copies of data stored for this dataset.
 These copies are in addition to any redundancy provided by the pool, for

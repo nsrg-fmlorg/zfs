@@ -354,6 +354,20 @@ direct_changed_cb(void *arg, uint64_t newval)
 }
 
 static void
+compaction_changed_cb(void *arg, uint64_t newval)
+{
+	objset_t *os = arg;
+
+	/*
+	 * Inheritance and range checking should have been done by now.
+	 */
+	ASSERT(newval == ZFS_COMPACTION_OFF || newval == ZFS_COMPACTION_DATA ||
+	    newval == ZFS_COMPACTION_ALL);
+
+	os->os_compaction = newval;
+}
+
+static void
 logbias_changed_cb(void *arg, uint64_t newval)
 {
 	objset_t *os = arg;
@@ -629,6 +643,11 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 				    zfs_prop_to_name(ZFS_PROP_DIRECT),
 				    direct_changed_cb, os);
 			}
+			if (err == 0) {
+				err = dsl_prop_register(ds,
+				    zfs_prop_to_name(ZFS_PROP_COMPACTION),
+				    compaction_changed_cb, os);
+			}
 		}
 		if (err != 0) {
 			dsl_prop_unregister_all(ds, os);
@@ -651,6 +670,7 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 		os->os_secondary_cache = ZFS_CACHE_ALL;
 		os->os_dnodesize = DNODE_MIN_SIZE;
 		os->os_prefetch = ZFS_PREFETCH_ALL;
+		os->os_compaction = ZFS_COMPACTION_OFF;
 	}
 
 	if (ds == NULL || !ds->ds_is_snapshot)

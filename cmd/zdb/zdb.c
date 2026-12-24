@@ -80,6 +80,7 @@
 #include <sys/btree.h>
 #include <sys/brt.h>
 #include <sys/brt_impl.h>
+#include <sys/compact.h>
 #include <zfs_comutil.h>
 #include <sys/vdev_raidz.h>
 #include <sys/vdev_raidz_impl.h>
@@ -1820,13 +1821,42 @@ dump_spacemap_refcount_mismatch_details(spa_t *spa,
 	}
 }
 
+typedef struct compaction_refcount_arg {
+	zfs_range_tree_t *cra_spacemap_objs;
+	uint64_t cra_refcount;
+} compaction_refcount_arg_t;
+
+static void
+compaction_refcount_cb(void *arg, uint64_t object, boolean_t is_space_map)
+{
+	compaction_refcount_arg_t *cra = arg;
+
+	if (!is_space_map)
+		return;
+	if (!zfs_range_tree_contains(cra->cra_spacemap_objs, object, 1))
+		zfs_range_tree_add(cra->cra_spacemap_objs, object, 1);
+	cra->cra_refcount++;
+}
+
+static uint64_t
+get_compaction_refcount(spa_t *spa, zfs_range_tree_t *spacemap_objs)
+{
+	compaction_refcount_arg_t cra = {
+		.cra_spacemap_objs = spacemap_objs
+	};
+
+	compact_walk_objects(spa, compaction_refcount_cb, &cra);
+	return (cra.cra_refcount);
+}
+
 static int
 verify_spacemap_refcounts(spa_t *spa)
 {
 	uint64_t expected_refcount = 0;
 	uint64_t actual_refcount = 0;
 	uint64_t dtl_refcount, metaslab_refcount, obsolete_refcount,
-	    prev_obsolete_refcount, checkpoint_refcount, log_spacemap_refcount;
+	    prev_obsolete_refcount, checkpoint_refcount, log_spacemap_refcount,
+	    compaction_refcount;
 	zfs_range_tree_t *spacemap_objs = zfs_range_tree_create_flags(
 	    NULL, ZFS_RANGE_SEG64, NULL, 0, 0, 0,
 	    "verify_spacemap_refcounts:spacemap_objs");
@@ -1844,9 +1874,10 @@ verify_spacemap_refcounts(spa_t *spa)
 	checkpoint_refcount = get_checkpoint_refcount(spa->spa_root_vdev,
 	    spacemap_objs);
 	log_spacemap_refcount = get_log_spacemap_refcount(spa, spacemap_objs);
+	compaction_refcount = get_compaction_refcount(spa, spacemap_objs);
 	actual_refcount = dtl_refcount + metaslab_refcount +
 	    obsolete_refcount + prev_obsolete_refcount +
-	    checkpoint_refcount + log_spacemap_refcount;
+	    checkpoint_refcount + log_spacemap_refcount + compaction_refcount;
 
 	if (expected_refcount != actual_refcount) {
 		(void) printf("space map refcount mismatch: expected %llu != "
@@ -1855,13 +1886,14 @@ verify_spacemap_refcounts(spa_t *spa)
 		    (u_longlong_t)actual_refcount);
 		(void) printf("\tDTL: %llu, metaslab: %llu, obsolete: %llu, "
 		    "prev obsolete: %llu, checkpoint: %llu, "
-		    "log spacemap: %llu\n",
+		    "log spacemap: %llu, compaction: %llu\n",
 		    (u_longlong_t)dtl_refcount,
 		    (u_longlong_t)metaslab_refcount,
 		    (u_longlong_t)obsolete_refcount,
 		    (u_longlong_t)prev_obsolete_refcount,
 		    (u_longlong_t)checkpoint_refcount,
-		    (u_longlong_t)log_spacemap_refcount);
+		    (u_longlong_t)log_spacemap_refcount,
+		    (u_longlong_t)compaction_refcount);
 		dump_spacemap_refcount_mismatch_details(spa, expected_refcount,
 		    actual_refcount, spacemap_objs);
 		zfs_range_tree_vacate(spacemap_objs, NULL, NULL);
@@ -2280,6 +2312,34 @@ dump_metaslabs(spa_t *spa)
 			dump_metaslab(vd->vdev_ms[m]);
 		(void) printf("\n");
 	}
+}
+
+static void
+dump_compaction_region(void *arg, vdev_t *vd, const compact_region_phys_t *crp,
+    zfs_range_tree_t *live, zfs_range_tree_t *dead)
+{
+	(void) arg;
+
+	(void) printf("\tvdev %llu spacemap %llu sectors %llu live %llu "
+	    "freed %llu empty %llu segments %llu\n",
+	    (u_longlong_t)vd->vdev_id, (u_longlong_t)crp->crp_sm_object,
+	    (u_longlong_t)crp->crp_sectors, (u_longlong_t)crp->crp_live,
+	    (u_longlong_t)crp->crp_freed,
+	    (u_longlong_t)zfs_range_tree_space(dead),
+	    (u_longlong_t)zfs_range_tree_numsegs(live));
+}
+
+static void
+dump_compaction(spa_t *spa)
+{
+	if (!spa_feature_is_active(spa, SPA_FEATURE_COMPACTION))
+		return;
+
+	(void) printf("\nCompaction Regions in Pool:\n");
+	int error = compact_walk_regions(spa, dump_compaction_region, NULL);
+	if (error != 0)
+		(void) printf("compaction map error %d\n", error);
+	(void) printf("\n");
 }
 
 static void
@@ -6476,6 +6536,8 @@ typedef struct zdb_cb {
 	uint32_t	**zcb_vd_obsolete_counts;
 	avl_tree_t	zcb_brt;
 	boolean_t	zcb_brt_is_active;
+	zfs_range_tree_t **zcb_vd_packed;
+	uint64_t	zcb_packed_free_size;
 } zdb_cb_t;
 
 /* test if two DVA offsets from same vdev are within the same metaslab */
@@ -6680,6 +6742,154 @@ dump_size_histograms(zdb_cb_t *zcb)
 		}
 		(void) printf("\n");
 	}
+}
+
+/*
+ * Claim the sectors that packed blocks share, and remember which parts of
+ * them should be in use.  Those are claimed by zdb_claim_packed() as we come
+ * across the blocks.
+ */
+static void
+zdb_claim_packed_sectors(void *arg, uint64_t start, uint64_t size)
+{
+	vdev_t *vd = arg;
+	uint64_t sector = 1ULL << vd->vdev_ashift;
+
+	for (uint64_t offset = start; offset < start + size;
+	    offset += sector) {
+		blkptr_t bp;
+
+		BP_ZERO(&bp);
+		DVA_SET_VDEV(&bp.blk_dva[0], vd->vdev_id);
+		DVA_SET_OFFSET(&bp.blk_dva[0], offset);
+		DVA_SET_ASIZE(&bp.blk_dva[0], vdev_psize_to_asize(vd, sector));
+		BP_SET_BIRTH(&bp, TXG_INITIAL, 0);
+		int error = metaslab_claim(vd->vdev_spa, &bp,
+		    spa_min_claim_txg(vd->vdev_spa));
+		if (error != 0) {
+			(void) printf("shared sector claim error %d: "
+			    "<%llu:%llx>\n", error,
+			    (u_longlong_t)vd->vdev_id, (u_longlong_t)offset);
+		}
+	}
+}
+
+typedef struct zdb_sectors {
+	zfs_range_tree_t *zs_tree;
+	uint64_t zs_size;	/* of a sector */
+} zdb_sectors_t;
+
+static void
+zdb_add_packed_sectors(void *arg, uint64_t start, uint64_t size)
+{
+	zdb_sectors_t *zs = arg;
+	uint64_t sector = zs->zs_size;
+	uint64_t first = P2ALIGN_TYPED(start, sector, uint64_t);
+	uint64_t end = P2ROUNDUP_TYPED(start + size, sector, uint64_t);
+
+	zfs_range_tree_clear(zs->zs_tree, first, end - first);
+	zfs_range_tree_add(zs->zs_tree, first, end - first);
+}
+
+static void
+zdb_leak_init_packed_cb(void *arg, vdev_t *vd,
+    const compact_region_phys_t *crp, zfs_range_tree_t *live,
+    zfs_range_tree_t *dead)
+{
+	zdb_cb_t *zcb = arg;
+	zfs_range_tree_t **packed = &zcb->zcb_vd_packed[vd->vdev_id];
+	uint64_t sector = 1ULL << vd->vdev_ashift;
+	uint64_t ratio = vdev_psize_to_asize(vd, sector) >> vd->vdev_ashift;
+	zdb_sectors_t zs = { .zs_size = sector };
+
+	if (*packed == NULL) {
+		*packed = zfs_range_tree_create_flags(NULL, ZFS_RANGE_SEG64,
+		    NULL, 0, 0, 0, "zdb_leak_init_packed_cb:packed");
+	}
+	zfs_range_tree_walk(live, zfs_range_tree_add, *packed);
+
+	zs.zs_tree = zfs_range_tree_create_flags(NULL, ZFS_RANGE_SEG64,
+	    NULL, 0, 0, 0, "zdb_leak_init_packed_cb:sectors");
+	zfs_range_tree_walk(live, zdb_add_packed_sectors, &zs);
+	zfs_range_tree_walk(dead, zdb_add_packed_sectors, &zs);
+	if (zfs_range_tree_space(zs.zs_tree) != crp->crp_sectors) {
+		(void) printf("shared sectors on vdev %llu: %llu bytes, "
+		    "expected %llu\n", (u_longlong_t)vd->vdev_id,
+		    (u_longlong_t)zfs_range_tree_space(zs.zs_tree),
+		    (u_longlong_t)crp->crp_sectors);
+		zcb->zcb_haderrors = 1;
+	}
+	zcb->zcb_packed_free_size += ratio *
+	    (zfs_range_tree_space(zs.zs_tree) - zfs_range_tree_space(live));
+	zfs_range_tree_vacate(zs.zs_tree, zdb_claim_packed_sectors, vd);
+	zfs_range_tree_destroy(zs.zs_tree);
+}
+
+static void
+zdb_leak_init_packed(spa_t *spa, zdb_cb_t *zcb)
+{
+	uint64_t children = spa->spa_root_vdev->vdev_children;
+
+	zcb->zcb_vd_packed = kmem_zalloc(children *
+	    sizeof (zfs_range_tree_t *), KM_SLEEP);
+	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
+	int error = compact_walk_regions(spa, zdb_leak_init_packed_cb, zcb);
+	spa_config_exit(spa, SCL_CONFIG, FTAG);
+	if (error != 0) {
+		(void) printf("compaction map error %d\n", error);
+		zcb->zcb_haderrors = 1;
+	}
+}
+
+static int
+zdb_claim_packed(zdb_cb_t *zcb, const blkptr_t *bp)
+{
+	for (int d = 0; d < BP_GET_NDVAS(bp); d++) {
+		const dva_t *dva = &bp->blk_dva[d];
+		uint64_t offset = DVA_GET_OFFSET(dva);
+		vdev_t *vd = vdev_lookup_top(zcb->zcb_spa, DVA_GET_VDEV(dva));
+		uint64_t size = compact_dva_data_size(vd, dva);
+		zfs_range_tree_t *packed = zcb->zcb_vd_packed[vd->vdev_id];
+
+		if (!compact_dva_is_valid(vd, dva, BP_GET_PSIZE(bp)))
+			return (EINVAL);
+		if (packed == NULL ||
+		    !zfs_range_tree_contains(packed, offset, size))
+			return (ENOENT);
+		zfs_range_tree_remove(packed, offset, size);
+	}
+	return (0);
+}
+
+static void
+zdb_leak_packed(void *arg, uint64_t start, uint64_t size)
+{
+	vdev_t *vd = arg;
+
+	(void) printf("leaked packed space: vdev %llu, offset 0x%llx, "
+	    "size %llu\n", (u_longlong_t)vd->vdev_id, (u_longlong_t)start,
+	    (u_longlong_t)size);
+}
+
+static boolean_t
+zdb_leak_fini_packed(spa_t *spa, zdb_cb_t *zcb)
+{
+	uint64_t children = spa->spa_root_vdev->vdev_children;
+	boolean_t leaks = B_FALSE;
+
+	for (uint64_t c = 0; c < children; c++) {
+		zfs_range_tree_t *packed = zcb->zcb_vd_packed[c];
+
+		if (packed == NULL)
+			continue;
+		if (!zfs_range_tree_is_empty(packed))
+			leaks = B_TRUE;
+		zfs_range_tree_vacate(packed, zdb_leak_packed,
+		    spa->spa_root_vdev->vdev_child[c]);
+		zfs_range_tree_destroy(packed);
+	}
+	kmem_free(zcb->zcb_vd_packed, children * sizeof (zfs_range_tree_t *));
+	return (leaks);
 }
 
 static void
@@ -7039,9 +7249,17 @@ hist_skipped:
 	if (claimed || dump_opt['L'])
 		return;
 
-	int claim_err = zio_wait(zio_claim(NULL, zcb->zcb_spa,
-	    spa_min_claim_txg(zcb->zcb_spa), bp, NULL, NULL,
-	    ZIO_FLAG_CANFAIL));
+	int claim_err;
+	spa_config_enter(zcb->zcb_spa, SCL_CONFIG, FTAG, RW_READER);
+	boolean_t packed = compact_bp_is_packed(zcb->zcb_spa, bp);
+	if (packed)
+		claim_err = zdb_claim_packed(zcb, bp);
+	spa_config_exit(zcb->zcb_spa, SCL_CONFIG, FTAG);
+	if (!packed) {
+		claim_err = zio_wait(zio_claim(NULL, zcb->zcb_spa,
+		    spa_min_claim_txg(zcb->zcb_spa), bp, NULL, NULL,
+		    ZIO_FLAG_CANFAIL));
+	}
 	if (claim_err != 0) {
 		char blkbuf[BP_SPRINTF_LEN];
 		snprintf_blkptr(blkbuf, sizeof (blkbuf), bp);
@@ -7740,6 +7958,8 @@ zdb_leak_init(spa_t *spa, zdb_cb_t *zcb)
 	zdb_leak_init_exclude_checkpoint(spa, zcb);
 	ASSERT3U(zcb->zcb_checkpoint_size, ==, spa_get_checkpoint_space(spa));
 
+	zdb_leak_init_packed(spa, zcb);
+
 	/* for cleaner progress output */
 	(void) fprintf(stderr, "\n");
 
@@ -7854,6 +8074,8 @@ zdb_leak_fini(spa_t *spa, zdb_cb_t *zcb)
 
 	if (dump_opt['L'])
 		return (leaks);
+
+	leaks |= zdb_leak_fini_packed(spa, zcb);
 
 	/*
 	 * Report leaked DDT entries whose refcount was not fully consumed by
@@ -8253,7 +8475,8 @@ dump_block_stats(spa_t *spa)
 	    get_unflushed_alloc_space(spa);
 	total_found =
 	    tzb->zb_asize - zcb->zcb_dedup_asize - zcb->zcb_clone_asize +
-	    zcb->zcb_removing_size + zcb->zcb_checkpoint_size;
+	    zcb->zcb_removing_size + zcb->zcb_checkpoint_size +
+	    zcb->zcb_packed_free_size;
 
 	if (total_found == total_alloc && !dump_opt['L']) {
 		(void) printf("\n\tNo leaks (block sum matches space"
@@ -8296,6 +8519,10 @@ dump_block_stats(spa_t *spa)
 	(void) printf("\t%-16s %14llu    count: %6llu\n",
 	    "bp cloned:", (u_longlong_t)zcb->zcb_clone_asize,
 	    (u_longlong_t)zcb->zcb_clone_blocks);
+	if (spa_feature_is_active(spa, SPA_FEATURE_COMPACTION)) {
+		(void) printf("\t%-16s %14llu\n", "bp packed, free:",
+		    (u_longlong_t)zcb->zcb_packed_free_size);
+	}
 	(void) printf("\t%-16s %14llu     used: %5.2f%%\n", "Normal class:",
 	    (u_longlong_t)norm_alloc, 100.0 * norm_alloc / norm_space);
 
@@ -9272,6 +9499,13 @@ mos_leak_vdev_top_zap(vdev_t *vd)
 }
 
 static void
+mos_leak_compaction_cb(void *arg, uint64_t object, boolean_t is_space_map)
+{
+	(void) arg, (void) is_space_map;
+	mos_obj_refd(object);
+}
+
+static void
 mos_leak_vdev(vdev_t *vd)
 {
 	mos_obj_refd(vd->vdev_dtl_object);
@@ -9413,6 +9647,7 @@ dump_mos_leaks(spa_t *spa)
 		count_dir_mos_objects(dp->dp_leak_dir);
 
 	mos_leak_vdev(spa->spa_root_vdev);
+	compact_walk_objects(spa, mos_leak_compaction_cb, NULL);
 
 	for (uint64_t c = 0; c < ZIO_CHECKSUM_FUNCTIONS; c++) {
 		ddt_t *ddt = spa->spa_ddt[c];
@@ -9684,6 +9919,7 @@ dump_zpool(spa_t *spa)
 	if (dump_opt['d'] > 2 || dump_opt['m']) {
 		dump_log_spacemaps(spa);
 		dump_log_spacemap_obsolete_stats(spa);
+		dump_compaction(spa);
 	}
 
 	if (dump_opt['d'] || dump_opt['i']) {

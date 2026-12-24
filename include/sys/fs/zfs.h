@@ -195,6 +195,7 @@ typedef enum {
 	ZFS_PROP_DEFAULTPROJECTOBJQUOTA,
 	ZFS_PROP_SNAPSHOTS_CHANGED_NSECS,
 	ZFS_PROP_ZONED_UID,
+	ZFS_PROP_COMPACTION,
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -666,6 +667,12 @@ typedef enum {
 	ZFS_DIRECT_ALWAYS
 } zfs_direct_t;
 
+typedef enum {
+	ZFS_COMPACTION_OFF = 0,
+	ZFS_COMPACTION_DATA,
+	ZFS_COMPACTION_ALL
+} zfs_compaction_t;
+
 typedef enum zfs_keystatus {
 	ZFS_KEYSTATUS_NONE = 0,
 	ZFS_KEYSTATUS_UNAVAILABLE,
@@ -1083,6 +1090,9 @@ typedef struct zpool_load_policy {
 	"org.openzfs:raidz_expand_end_time"
 #define	VDEV_TOP_ZAP_RAIDZ_EXPAND_BYTES_COPIED \
 	"org.openzfs:raidz_expand_bytes_copied"
+
+#define	VDEV_TOP_ZAP_COMPACTION_MAP \
+	"org.openzfs:compaction_map"
 
 /* vdev metaslab allocation bias */
 #define	VDEV_ALLOC_BIAS_LOG		"log"

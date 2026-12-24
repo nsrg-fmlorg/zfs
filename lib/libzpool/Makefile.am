@@ -213,6 +213,7 @@ endif
 # the libzpool API, which we do not want at this time.
 nodist_libzpool_la_SOURCES += \
 	module/zfs/btree.c \
+	module/zfs/compact.c \
 	module/zfs/range_tree.c
 
 libzpool_la_LIBADD = \

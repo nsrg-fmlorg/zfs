@@ -29,6 +29,7 @@
 #include <sys/zio.h>
 #include <sys/zio_checksum.h>
 #include <sys/abd.h>
+#include <sys/compact.h>
 #include <sys/fs/zfs.h>
 #include <sys/vdev_mirror.h>
 
@@ -274,6 +275,7 @@ vdev_mirror_map_init(zio_t *zio)
 		if ((zio->io_flags & ZIO_FLAG_SCRUB) &&
 		    !(zio->io_flags & ZIO_FLAG_IO_RETRY) &&
 		    !(zio->io_flags & ZIO_FLAG_GANG_CHILD) &&
+		    !compact_bp_is_packed(spa, zio->io_bp) &&
 		    dsl_scan_scrubbing(spa->spa_dsl_pool) &&
 		    scn->scn_is_sorted) {
 			c = 1;

@@ -2582,6 +2582,7 @@ dmu_write_policy(objset_t *os, dnode_t *dn, int level, int wp, zio_prop_t *zp)
 	enum zio_compress compress = os->os_compress;
 	uint8_t complevel = os->os_complevel;
 	enum zio_checksum dedup_checksum = os->os_dedup_checksum;
+	boolean_t compact = B_FALSE;
 	boolean_t dedup = B_FALSE;
 	boolean_t nopwrite = B_FALSE;
 	boolean_t dedup_verify = os->os_dedup_verify;
@@ -2754,6 +2755,16 @@ dmu_write_policy(objset_t *os, dnode_t *dn, int level, int wp, zio_prop_t *zp)
 		}
 	}
 
+	/*
+	 * Only what spa_sync() writes can share a sector.  The entries of a
+	 * dedup table are shared among blocks as they are.
+	 */
+	if (dn != NULL && !dedup &&
+	    !(wp & (WP_NOFILL | WP_DMU_SYNC | WP_DIRECT_WR))) {
+		compact = (os->os_compaction == ZFS_COMPACTION_ALL ||
+		    (os->os_compaction == ZFS_COMPACTION_DATA && !ismd));
+	}
+
 	zp->zp_compress = compress;
 	zp->zp_complevel = complevel;
 	zp->zp_checksum = checksum;
@@ -2769,6 +2780,7 @@ dmu_write_policy(objset_t *os, dnode_t *dn, int level, int wp, zio_prop_t *zp)
 	zp->zp_byteorder = ZFS_HOST_BYTEORDER;
 	zp->zp_direct_write = (wp & WP_DIRECT_WR) ? B_TRUE : B_FALSE;
 	zp->zp_rewrite = B_FALSE;
+	zp->zp_compact = compact;
 	memset(zp->zp_salt, 0, ZIO_DATA_SALT_LEN);
 	memset(zp->zp_iv, 0, ZIO_DATA_IV_LEN);
 	memset(zp->zp_mac, 0, ZIO_DATA_MAC_LEN);

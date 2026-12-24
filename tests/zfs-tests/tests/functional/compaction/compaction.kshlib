@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 Showta Ishizaki <zakinko@snowrabbit.org>
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+# Not TEST_BASE_DIR itself, which may have files of other pools in it.
+COMPACTION_DIR=$TEST_BASE_DIR/compaction
+COMPACTION_VDEV=$COMPACTION_DIR/vdev
+COMPACTION_SUMS=$TEST_BASE_DIR/compaction.sums
+
+function compaction_cleanup
+{
+	poolexists $TESTPOOL && destroy_pool $TESTPOOL
+	rm -rf $COMPACTION_DIR $COMPACTION_SUMS*
+}
+
+# Create a pool on file vdevs.
+# $1: number of files, $2: ashift, the rest: vdev type and more options
+function compaction_pool
+{
+	typeset -i count=$1 ashift=$2
+	shift 2
+	typeset vdevs=""
+
+	log_must mkdir -p $COMPACTION_DIR
+	for ((i = 0; i < count; i++)); do
+		log_must rm -f $COMPACTION_VDEV.$i
+		log_must truncate -s 512M $COMPACTION_VDEV.$i
+		vdevs="$vdevs $COMPACTION_VDEV.$i"
+	done
+	log_must zpool create -f -o ashift=$ashift -O atime=off \
+	    -O mountpoint=/$TESTPOOL $TESTPOOL "$@" $vdevs
+}
+
+# Write files that take one block of $3 bytes each, that can't be compressed.
+# $1: directory, $2: number of files, $3: size of each
+function small_files
+{
+	log_must mkdir -p $1
+	log_must eval "head -c $(($2 * $3)) /dev/urandom |
+	    split -a 5 -b $3 - $1/$3."
+	sync_pool $TESTPOOL
+}
+
+# A mix of sizes, some of which leave little or no room in a sector
+function mixed_files
+{
+	typeset size
+
+	for size in 500 1000 1500 2600 3400 3600 4096 9000; do
+		small_files $1 ${2:-200} $size
+	done
+}
+
+function save_sums
+{
+	log_must eval "(cd $1 && find . -type f | sort | xargs xxh128sum) > \
+	    $COMPACTION_SUMS${2:-}"
+}
+
+function check_sums
+{
+	log_must eval "(cd $1 && find . -type f | sort | xargs xxh128sum) | \
+	    cmp - $COMPACTION_SUMS${2:-}"
+}
+
+# Check that all blocks are referenced as they should be, and that their
+# checksums are good.
+function check_pool
+{
+	sync_pool $TESTPOOL
+	log_must zpool export $TESTPOOL
+	log_must eval "zdb -e -p $COMPACTION_DIR -bcc $TESTPOOL > \
+	    $COMPACTION_SUMS.zdb 2>&1 || (cat $COMPACTION_SUMS.zdb; false)"
+	log_must grep "No leaks" $COMPACTION_SUMS.zdb
+	log_mustnot grep "leaked packed space\|shared sector" $COMPACTION_SUMS.zdb
+	log_must zpool import -d $COMPACTION_DIR $TESTPOOL
+}
+
+function check_scrub
+{
+	log_must zpool scrub -w $TESTPOOL
+	log_must zpool status -v $TESTPOOL
+	log_must eval "zpool status -v $TESTPOOL |
+	    grep 'repaired 0B in .* with 0 errors'"
+}
+
+function compaction_state
+{
+	get_pool_prop feature@compaction $TESTPOOL
+}
+
+# Make sure that something frees sectors in a few txgs
+function sync_a_few
+{
+	for ((i = 0; i < 5; i++)); do
+		log_must touch /$TESTPOOL/.sync
+		sync_pool $TESTPOOL true
+	done
+}

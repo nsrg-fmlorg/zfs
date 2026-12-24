@@ -267,6 +267,7 @@ SRCS+=	abd.c \
 	bqueue.c \
 	brt.c \
 	btree.c \
+	compact.c \
 	dataset_kstats.c \
 	dbuf.c \
 	dbuf_stats.c \

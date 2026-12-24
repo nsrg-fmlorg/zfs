@@ -471,6 +471,20 @@ while a sequential resilver is in progress, and returns to
 .Sy enabled
 when the resilver completes.
 .
+.feature org.openzfs compaction no
+This feature lets several blocks share one sector, if each of them is smaller
+than a sector.
+It is used by datasets with the
+.Sy compaction
+property set, see
+.Xr zfsprops 7 .
+.Pp
+This feature becomes
+.Sy active
+when blocks are first written this way, and returns to being
+.Sy enabled
+once all of them have been freed.
+.
 .feature com.delphix device_removal no
 This feature enables the
 .Nm zpool Cm remove

@@ -84,6 +84,11 @@ extern "C" {
  * and added to a write pipeline if a user has enabled dedup on that
  * particular dataset.
  *
+ * Compaction:
+ * A write that is to share a sector with others goes through the
+ * ZIO_STAGE_COMPACT stage, which zio_write_compress() adds to the write
+ * pipeline.  From there it depends on a child zio that writes the sector.
+ *
  * NOP Write:
  * The NOP write feature is performed by the ZIO_STAGE_NOP_WRITE stage
  * and is added to an existing write pipeline if a cryptographically
@@ -139,21 +144,23 @@ enum zio_stage {
 	ZIO_STAGE_GANG_ASSEMBLE		= 1 << 14,	/* RWFC-- */
 	ZIO_STAGE_GANG_ISSUE		= 1 << 15,	/* RWFC-- */
 
-	ZIO_STAGE_DVA_THROTTLE		= 1 << 16,	/* -W---- */
-	ZIO_STAGE_DVA_ALLOCATE		= 1 << 17,	/* -W---- */
-	ZIO_STAGE_DVA_FREE		= 1 << 18,	/* --F--- */
-	ZIO_STAGE_DVA_CLAIM		= 1 << 19,	/* ---C-- */
+	ZIO_STAGE_COMPACT		= 1 << 16,	/* -W---- */
 
-	ZIO_STAGE_READY			= 1 << 20,	/* RWFCXT */
+	ZIO_STAGE_DVA_THROTTLE		= 1 << 17,	/* -W---- */
+	ZIO_STAGE_DVA_ALLOCATE		= 1 << 18,	/* -W---- */
+	ZIO_STAGE_DVA_FREE		= 1 << 19,	/* --F--- */
+	ZIO_STAGE_DVA_CLAIM		= 1 << 20,	/* ---C-- */
 
-	ZIO_STAGE_VDEV_IO_START		= 1 << 21,	/* RW--XT */
-	ZIO_STAGE_VDEV_IO_DONE		= 1 << 22,	/* RW--XT */
-	ZIO_STAGE_VDEV_IO_ASSESS	= 1 << 23,	/* RW--XT */
+	ZIO_STAGE_READY			= 1 << 21,	/* RWFCXT */
 
-	ZIO_STAGE_CHECKSUM_VERIFY	= 1 << 24,	/* R----- */
-	ZIO_STAGE_DIO_CHECKSUM_VERIFY	= 1 << 25,	/* -W---- */
+	ZIO_STAGE_VDEV_IO_START		= 1 << 22,	/* RW--XT */
+	ZIO_STAGE_VDEV_IO_DONE		= 1 << 23,	/* RW--XT */
+	ZIO_STAGE_VDEV_IO_ASSESS	= 1 << 24,	/* RW--XT */
 
-	ZIO_STAGE_DONE			= 1 << 26	/* RWFCXT */
+	ZIO_STAGE_CHECKSUM_VERIFY	= 1 << 25,	/* R----- */
+	ZIO_STAGE_DIO_CHECKSUM_VERIFY	= 1 << 26,	/* -W---- */
+
+	ZIO_STAGE_DONE			= 1 << 27	/* RWFCXT */
 };
 
 #define	ZIO_ROOT_PIPELINE			\

@@ -395,6 +395,13 @@ zfs_prop_init(void)
 		{ NULL }
 	};
 
+	static const zprop_index_t compaction_table[] = {
+		{ "off",	ZFS_COMPACTION_OFF },
+		{ "data",	ZFS_COMPACTION_DATA },
+		{ "all",	ZFS_COMPACTION_ALL },
+		{ NULL }
+	};
+
 	struct zfs_mod_supported_features *sfeatures =
 	    zfs_mod_list_supported(ZFS_SYSFS_DATASET_PROPERTIES);
 
@@ -483,6 +490,10 @@ zfs_prop_init(void)
 	    ZFS_DIRECT_STANDARD, PROP_INHERIT, ZFS_TYPE_FILESYSTEM,
 	    "disabled | standard | always", "DIRECT", direct_table,
 	    sfeatures);
+	zprop_register_index(ZFS_PROP_COMPACTION, "compaction",
+	    ZFS_COMPACTION_OFF, PROP_INHERIT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME,
+	    "off | data | all", "COMPACTION", compaction_table, sfeatures);
 
 	/* inherit index (boolean) properties */
 	zprop_register_index(ZFS_PROP_ATIME, "atime", 1, PROP_INHERIT,

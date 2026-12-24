@@ -2064,7 +2064,8 @@
       <enumerator name='ZFS_PROP_DEFAULTPROJECTOBJQUOTA' value='105'/>
       <enumerator name='ZFS_PROP_SNAPSHOTS_CHANGED_NSECS' value='106'/>
       <enumerator name='ZFS_PROP_ZONED_UID' value='107'/>
-      <enumerator name='ZFS_NUM_PROPS' value='108'/>
+      <enumerator name='ZFS_PROP_COMPACTION' value='108'/>
+      <enumerator name='ZFS_NUM_PROPS' value='109'/>
     </enum-decl>
     <typedef-decl name='zfs_prop_t' type-id='4b000d60' id='58603c44'/>
     <enum-decl name='zprop_source_t' naming-typedef-id='a2256d42' id='5903f80e'>
@@ -6548,7 +6549,8 @@
       <enumerator name='SPA_FEATURE_DRAID_FAIL_DOMAINS' value='47'/>
       <enumerator name='SPA_FEATURE_ANYRAID' value='48'/>
       <enumerator name='SPA_FEATURE_TINYZAP' value='49'/>
-      <enumerator name='SPA_FEATURES' value='50'/>
+      <enumerator name='SPA_FEATURE_COMPACTION' value='50'/>
+      <enumerator name='SPA_FEATURES' value='51'/>
     </enum-decl>
     <typedef-decl name='spa_feature_t' type-id='33ecb627' id='d6618c78'/>
     <pointer-type-def type-id='9b23c9ad' size-in-bits='64' id='c0563f85'/>

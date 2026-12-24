@@ -27,6 +27,7 @@
 #include <sys/vdev_anyraid.h>
 #include <sys/vdev_draid.h>
 #include <sys/zio.h>
+#include <sys/compact.h>
 #include <sys/spa_impl.h>
 #include <sys/zfeature.h>
 #include <sys/vdev_indirect_mapping.h>
@@ -5833,6 +5834,13 @@ spa_remap_blkptr(spa_t *spa, blkptr_t *bp, spa_remap_cb_t callback, void *arg)
 	if (vd->vdev_ops->vdev_op_remap == NULL)
 		return (B_FALSE);
 
+	/*
+	 * A packed block can not be remapped, because its sector is tracked
+	 * by the vdev that it was allocated on (see compact.c).
+	 */
+	if (compact_dva_is_packed(vd, dva))
+		return (B_FALSE);
+
 	rbca.rbca_bp = bp;
 	rbca.rbca_cb = callback;
 	rbca.rbca_remap_vd = vd;
@@ -6294,7 +6302,12 @@ metaslab_free(spa_t *spa, const blkptr_t *bp, uint64_t txg, boolean_t now)
 	spa_config_enter(spa, SCL_FREE, FTAG, RW_READER);
 
 	for (int d = 0; d < ndvas; d++) {
-		if (now) {
+		vdev_t *vd = vdev_lookup_top(spa, DVA_GET_VDEV(&dva[d]));
+
+		if (vd != NULL && compact_dva_is_packed(vd, &dva[d])) {
+			/* Its sector is freed once nothing is left in it. */
+			compact_free_dva(vd, &dva[d]);
+		} else if (now) {
 			metaslab_unalloc_dva(spa, &dva[d], txg);
 		} else {
 			ASSERT3U(txg, ==, spa_syncing_txg(spa));
@@ -6415,6 +6428,9 @@ metaslab_check_free(spa_t *spa, const blkptr_t *bp)
 			size = vdev_gang_header_asize(vd);
 
 		ASSERT3P(vd, !=, NULL);
+
+		if (compact_dva_is_packed(vd, &bp->blk_dva[i]))
+			continue;
 
 		metaslab_check_free_impl(vd, offset, size);
 	}

@@ -48,6 +48,7 @@
 #include <sys/zap.h>
 #include <sys/zil.h>
 #include <sys/brt.h>
+#include <sys/compact.h>
 #include <sys/ddt.h>
 #include <sys/vdev_impl.h>
 #include <sys/vdev_removal.h>
@@ -2439,6 +2440,7 @@ spa_unload(spa_t *spa)
 
 	ddt_unload(spa);
 	brt_unload(spa);
+	compact_unload(spa);
 	spa_unload_log_sm_metadata(spa);
 
 	/*
@@ -5809,6 +5811,20 @@ spa_ld_load_brt(spa_t *spa)
 }
 
 static int
+spa_ld_load_compaction(spa_t *spa)
+{
+	int error = compact_load(spa);
+
+	if (error != 0) {
+		spa_load_failed(spa, "compact_load failed [error=%d]", error);
+		return (spa_vdev_err(spa->spa_root_vdev, VDEV_AUX_CORRUPT_DATA,
+		    EIO));
+	}
+
+	return (0);
+}
+
+static int
 spa_ld_verify_logs(spa_t *spa, spa_import_type_t type, const char **ereport)
 {
 	vdev_t *rvd = spa->spa_root_vdev;
@@ -6333,6 +6349,10 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	error = spa_ld_load_brt(spa);
 	if (error == 0)
 		error = ZINJECT_POINT(spa, "spa_load:brt", NULL);
+	if (error != 0)
+		goto fail;
+
+	error = spa_ld_load_compaction(spa);
 	if (error != 0)
 		goto fail;
 
@@ -7565,6 +7585,7 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 	 * Create BRT table and BRT table object.
 	 */
 	brt_create(spa);
+	compact_create(spa);
 
 	spa_update_dspace(spa);
 
@@ -11324,6 +11345,7 @@ spa_sync_iterate_to_convergence(spa_t *spa, dmu_tx_t *tx)
 		ddt_sync(spa, txg);
 		dsl_scan_sync(dp, tx);
 		dsl_errorscrub_sync(dp, tx);
+		compact_sync(spa, tx);
 		svr_sync(spa, tx);
 		spa_sync_upgrades(spa, tx);
 

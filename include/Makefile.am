@@ -37,6 +37,7 @@ COMMON_H = \
 	sys/btree.h \
 	sys/brt.h \
 	sys/brt_impl.h \
+	sys/compact.h \
 	sys/dataset_kstats.h \
 	sys/dbuf.h \
 	sys/ddt.h \

@@ -1170,6 +1170,18 @@ Enables storing ARC buffers in their on-disk compressed form, reducing
 memory pressure.
 When disabled, buffers are decompressed before being cached.
 .
+.It Sy zfs_compaction_reclaim_pct Ns = Ns Sy 10 Ns % Pq uint
+Sectors shared by small blocks
+.Pq see the Sy compaction No property in Xr zfsprops 7
+that are no longer in use are given back once this much of the data in such
+sectors has been freed in a part of a vdev of the size of a metaslab.
+A lower value makes the space available sooner, at the cost of reading and
+rewriting the space maps of these sectors more often.
+.
+.It Sy zfs_compaction_reclaim_regions Ns = Ns Sy 8 Pq uint
+In how many such parts of vdevs sectors are given back, at most, in each
+transaction group.
+.
 .It Sy zfs_condense_indirect_commit_entry_delay_ms Ns = Ns Sy 0 Ns ms Pq int
 Vdev indirection layer (used for device removal) sleeps for this many
 milliseconds during mapping generation.

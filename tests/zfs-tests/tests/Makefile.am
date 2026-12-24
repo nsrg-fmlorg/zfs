@@ -311,6 +311,7 @@ ZTS_DATA_FILES = \
 	functional/cli_user/misc/misc.cfg \
 	functional/cli_user/zfs_list/zfs_list.cfg \
 	functional/cli_user/zfs_list/zfs_list.kshlib \
+	functional/compaction/compaction.kshlib \
 	functional/compression/compress.cfg \
 	functional/compression/testpool_zstd.tar.gz \
 	functional/deadman/deadman.cfg \
@@ -1732,6 +1733,17 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_user/zpool_status/zpool_status_-c_disable.ksh \
 	functional/cli_user/zpool_status/zpool_status_-c_homedir.ksh \
 	functional/cli_user/zpool_status/zpool_status_-c_searchpath.ksh \
+	functional/compaction/cleanup.ksh \
+	functional/compaction/compaction_checkpoint.ksh \
+	functional/compaction/compaction_damaged_map.ksh \
+	functional/compaction/compaction_free.ksh \
+	functional/compaction/compaction_props.ksh \
+	functional/compaction/compaction_removal.ksh \
+	functional/compaction/compaction_repair.ksh \
+	functional/compaction/compaction_replace.ksh \
+	functional/compaction/compaction_send.ksh \
+	functional/compaction/compaction_write.ksh \
+	functional/compaction/setup.ksh \
 	functional/compression/cleanup.ksh \
 	functional/compression/compress_001_pos.ksh \
 	functional/compression/compress_002_pos.ksh \

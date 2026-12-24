@@ -825,6 +825,11 @@ zpool_feature_init(void)
 	    ZFEATURE_FLAG_NO_UPGRADE,
 	    ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
+	zfeature_register(SPA_FEATURE_COMPACTION,
+	    "org.openzfs:compaction", "compaction",
+	    "Several small blocks can share one sector.",
+	    0, ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
+
 	zfs_mod_list_supported_free(sfeatures);
 }
 

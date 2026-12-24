@@ -342,6 +342,7 @@ ZFS_OBJS := \
 	bqueue.o \
 	brt.o \
 	btree.o \
+	compact.o \
 	dataset_kstats.o \
 	dbuf.o \
 	dbuf_stats.o \

@@ -6442,7 +6442,8 @@ ztest_dsl_prop_get_set(ztest_ds_t *zd, uint64_t id)
 		ZFS_PROP_CHECKSUM,
 		ZFS_PROP_COMPRESSION,
 		ZFS_PROP_COPIES,
-		ZFS_PROP_DEDUP
+		ZFS_PROP_DEDUP,
+		ZFS_PROP_COMPACTION
 	};
 
 	(void) pthread_rwlock_rdlock(&ztest_name_lock);

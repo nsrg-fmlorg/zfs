@@ -50,6 +50,7 @@
 #include <sys/metaslab_impl.h>
 #include <sys/arc.h>
 #include <sys/brt.h>
+#include <sys/compact.h>
 #include <sys/ddt.h>
 #include <sys/kstat.h>
 #include "zfs_prop.h"
@@ -837,6 +838,8 @@ spa_add(const char *name, nvlist_t *config, const char *altroot)
 	mutex_init(&spa->spa_txg_log_time_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&spa->spa_condense_stats_lock, NULL, MUTEX_DEFAULT, NULL);
 
+	compact_init(spa);
+
 	cv_init(&spa->spa_async_cv, NULL, CV_DEFAULT, NULL);
 	cv_init(&spa->spa_evicting_os_cv, NULL, CV_DEFAULT, NULL);
 	cv_init(&spa->spa_proc_cv, NULL, CV_DEFAULT, NULL);
@@ -1030,6 +1033,8 @@ spa_remove(spa_t *spa)
 	mutex_destroy(&spa->spa_activities_lock);
 	mutex_destroy(&spa->spa_txg_log_time_lock);
 	mutex_destroy(&spa->spa_condense_stats_lock);
+
+	compact_fini(spa);
 
 	kmem_free(spa, sizeof (spa_t));
 }
@@ -2205,6 +2210,10 @@ spa_update_dspace(spa_t *spa)
 		ASSERT3U(spa->spa_rdspace, >=, spa->spa_nonallocating_dspace);
 		spa->spa_rdspace -= spa->spa_nonallocating_dspace;
 	}
+	/*
+	 * What was freed in sectors that are still shared can't be allocated.
+	 */
+	spa->spa_rdspace -= MIN(spa->spa_rdspace, compact_get_dead_dspace(spa));
 	spa->spa_dspace = spa->spa_rdspace +
 	    metaslab_class_get_dalloc(spa_special_class(spa)) +
 	    metaslab_class_get_dalloc(spa_dedup_class(spa)) +

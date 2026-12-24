@@ -36,6 +36,7 @@
 #include <sys/dmu_objset.h>
 #include <sys/arc.h>
 #include <sys/brt.h>
+#include <sys/compact.h>
 #include <sys/ddt.h>
 #include <sys/blkptr.h>
 #include <sys/zfeature.h>
@@ -539,7 +540,7 @@ zio_subblock(zio_t *zio, abd_t *data, uint64_t size)
 	ASSERT(zio->io_size > size);
 
 	if (zio->io_type == ZIO_TYPE_READ)
-		abd_copy(data, zio->io_abd, size);
+		abd_copy_off(data, zio->io_abd, 0, zio->io_packed_off, size);
 }
 
 static void
@@ -1302,6 +1303,12 @@ zfs_blkptr_verify(spa_t *spa, const blkptr_t *bp,
 			    "blkptr at %px DVA %u has invalid OFFSET %llu",
 			    bp, i, (longlong_t)offset);
 		}
+		if (unlikely(compact_dva_is_packed(vd, dva) &&
+		    !compact_dva_is_valid(vd, dva, BP_GET_PSIZE(bp)))) {
+			errors += zfs_blkptr_verify_log(spa, bp, blk_verify,
+			    "blkptr at %px DVA %u has invalid packed ASIZE "
+			    "%llu", bp, i, (longlong_t)asize);
+		}
 	}
 	if (blk_config == BLK_CONFIG_NEEDED || blk_config ==
 	    BLK_CONFIG_NEEDED_TRY)
@@ -1713,6 +1720,15 @@ zio_vdev_child_io(zio_t *pio, blkptr_t *bp, vdev_t *vd, uint64_t offset,
 	    ZIO_STAGE_VDEV_IO_START >> 1, pipeline);
 	ASSERT3U(zio->io_child_type, ==, ZIO_CHILD_VDEV);
 
+	/*
+	 * A child that verifies the checksum, or that repairs, is only
+	 * concerned with the packed block, not with all of the sector.
+	 */
+	if (bp != NULL || (flags & ZIO_FLAG_IO_REPAIR)) {
+		zio->io_packed_off = pio->io_packed_off;
+		zio->io_packed_size = pio->io_packed_size;
+	}
+
 	if (pio->io_child_batch != NULL) {
 		/*
 		 * Whatever wakes this child up, all it has left to do are the
@@ -1970,6 +1986,40 @@ zio_write_bp_init(zio_t *zio)
 	return (zio);
 }
 
+/*
+ * The size up to which a write can share a sector, or 0 if it can't.  What
+ * was written in this txg already is left alone, for spa_sync() to converge.
+ */
+static uint64_t
+zio_write_compact_max(zio_t *zio)
+{
+	const blkptr_t *bp = zio->io_bp;
+
+	if (!zio->io_prop.zp_compact || zio->io_prop.zp_dedup ||
+	    zio->io_child_type != ZIO_CHILD_LOGICAL ||
+	    zio->io_priority != ZIO_PRIORITY_ASYNC_WRITE ||
+	    (zio->io_flags & ZIO_FLAG_NODATA) ||
+	    zio->io_txg != spa_syncing_txg(zio->io_spa) ||
+	    (!BP_IS_HOLE(bp) && BP_GET_BIRTH(bp) == zio->io_txg))
+		return (0);
+
+	return (compact_max_psize(zio->io_spa));
+}
+
+/*
+ * The size to which to round up a compressed block.  Zeros at its end would
+ * be of no use in a sector that is shared.
+ */
+static uint64_t
+zio_roundup_psize(spa_t *spa, uint64_t psize, uint64_t compact_max)
+{
+	uint64_t rounded = P2ROUNDUP_TYPED(psize, SPA_MINBLOCKSIZE, uint64_t);
+
+	if (rounded <= compact_max)
+		return (rounded);
+	return (zio_roundup_alloc_size(spa, psize));
+}
+
 static zio_t *
 zio_write_compress(zio_t *zio)
 {
@@ -2031,6 +2081,8 @@ zio_write_compress(zio_t *zio)
 		    == BP_GET_NDVAS(bp));
 	}
 
+	const uint64_t compact_max = zio_write_compact_max(zio);
+
 	/* If it's a compressed write that is not raw, compress the buffer. */
 	if (compress != ZIO_COMPRESS_OFF &&
 	    !(zio->io_flags & ZIO_FLAG_RAW_COMPRESS)) {
@@ -2042,8 +2094,10 @@ zio_write_compress(zio_t *zio)
 		else
 			psize = zio_compress_data(compress, zio->io_abd, &cabd,
 			    lsize,
-			    zio_get_compression_max_size(compress,
+			    MAX(zio_get_compression_max_size(compress,
 			    spa->spa_gcd_alloc, spa->spa_min_alloc, lsize),
+			    MIN(compact_max, P2ALIGN_TYPED(lsize - (lsize >> 3),
+			    SPA_MINBLOCKSIZE, uint64_t))),
 			    zp->zp_complevel);
 		if (psize == 0) {
 			compress = ZIO_COMPRESS_OFF;
@@ -2076,8 +2130,8 @@ zio_write_compress(zio_t *zio)
 			 * in that we charge for the padding used to fill out
 			 * the last sector.
 			 */
-			size_t rounded = (size_t)zio_roundup_alloc_size(spa,
-			    psize);
+			size_t rounded = (size_t)zio_roundup_psize(spa,
+			    psize, compact_max);
 			if (rounded >= lsize) {
 				compress = ZIO_COMPRESS_OFF;
 				abd_free(cabd);
@@ -2120,8 +2174,8 @@ zio_write_compress(zio_t *zio)
 		 * take this codepath because it will change the on-disk block
 		 * and decryption will fail.
 		 */
-		size_t rounded = MIN((size_t)zio_roundup_alloc_size(spa, psize),
-		    lsize);
+		size_t rounded = MIN((size_t)zio_roundup_psize(spa, psize,
+		    compact_max), lsize);
 
 		if (rounded != psize) {
 			abd_t *cdata = abd_alloc_linear(rounded, B_TRUE);
@@ -2145,7 +2199,7 @@ zio_write_compress(zio_t *zio)
 	 */
 	if (!BP_IS_HOLE(bp) && BP_GET_BIRTH(bp) == zio->io_txg &&
 	    BP_GET_PSIZE(bp) == psize &&
-	    pass >= zfs_sync_pass_rewrite) {
+	    pass >= zfs_sync_pass_rewrite && !compact_bp_is_packed(spa, bp)) {
 		VERIFY3U(psize, !=, 0);
 		enum zio_stage gang_stages = zio->io_pipeline & ZIO_GANG_STAGES;
 
@@ -2154,6 +2208,8 @@ zio_write_compress(zio_t *zio)
 	} else {
 		BP_ZERO(bp);
 		zio->io_pipeline = ZIO_WRITE_PIPELINE;
+		if (psize <= compact_max)
+			zio->io_pipeline |= ZIO_STAGE_COMPACT;
 	}
 
 	if (psize == 0) {
@@ -5212,9 +5268,18 @@ zio_vdev_io_start(zio_t *zio)
 		uint64_t asize = P2ROUNDUP(zio->io_size, align);
 		abd_t *abuf = abd_alloc_sametype(zio->io_abd, asize);
 		ASSERT(vd == vd->vdev_top);
+		if (compact_zio_is_packed(zio)) {
+			zio->io_packed_off = P2PHASE(zio->io_offset, align);
+			zio->io_packed_size = zio->io_size;
+			zio->io_offset -= zio->io_packed_off;
+		}
 		if (zio->io_type == ZIO_TYPE_WRITE) {
-			abd_copy(abuf, zio->io_abd, zio->io_size);
-			abd_zero_off(abuf, zio->io_size, asize - zio->io_size);
+			uint64_t end = zio->io_packed_off + zio->io_size;
+
+			abd_zero_off(abuf, 0, zio->io_packed_off);
+			abd_copy_off(abuf, zio->io_abd, zio->io_packed_off, 0,
+			    zio->io_size);
+			abd_zero_off(abuf, end, asize - end);
 		}
 		zio_push_transform(zio, abuf, asize, asize, zio_subblock);
 	}
@@ -5287,6 +5352,13 @@ zio_vdev_io_start(zio_t *zio)
 		zio_vdev_io_bypass(zio);
 		return (zio);
 	}
+
+	/*
+	 * To repair a packed block, the rest of its sector has to be read.
+	 */
+	if (vd->vdev_ops->vdev_op_leaf && zio->io_type == ZIO_TYPE_WRITE &&
+	    zio->io_packed_size != 0 && compact_repair_start(zio))
+		return (NULL);
 
 	/*
 	 * Select the next best leaf I/O to process.  Distributed spares are
@@ -5437,7 +5509,14 @@ zio_vsd_default_cksum_report(zio_t *zio, zio_cksum_report_t *zcr)
 {
 	void *abd = abd_alloc_sametype(zio->io_abd, zio->io_size);
 
-	abd_copy(abd, zio->io_abd, zio->io_size);
+	if (zio->io_packed_size != 0) {
+		/* The good data won't have the rest of the sector. */
+		abd_zero(abd, zio->io_size);
+		abd_copy_off(abd, zio->io_abd, 0, zio->io_packed_off,
+		    zio->io_packed_size);
+	} else {
+		abd_copy(abd, zio->io_abd, zio->io_size);
+	}
 
 	zcr->zcr_cbinfo = zio->io_size;
 	zcr->zcr_cbdata = abd;
@@ -5453,6 +5532,9 @@ zio_vdev_io_assess(zio_t *zio)
 	if (zio_wait_for_children(zio, ZIO_CHILD_VDEV_BIT, ZIO_WAIT_DONE)) {
 		return (NULL);
 	}
+
+	if (zio->io_packed_repair != NULL)
+		compact_repair_done(zio);
 
 	/* A repair write bypass skips VDEV_IO_DONE entirely. */
 	zio->io_exec_next = zio_batch_leave(zio);
@@ -6512,6 +6594,7 @@ static zio_pipe_stage_t *zio_pipeline[] = {
 	zio_brt_free,
 	zio_gang_assemble,
 	zio_gang_issue,
+	compact_zio_write,
 	zio_dva_throttle,
 	zio_dva_allocate,
 	zio_dva_free,

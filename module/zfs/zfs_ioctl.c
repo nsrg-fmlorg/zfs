@@ -5460,6 +5460,23 @@ zfs_check_settable(const char *dsname, nvpair_t *pair, cred_t *cr)
 		}
 		break;
 
+	case ZFS_PROP_COMPACTION:
+		if (nvpair_value_uint64(pair, &intval) == 0 &&
+		    intval != ZFS_COMPACTION_OFF) {
+			spa_t *spa;
+
+			if ((err = spa_open(dsname, &spa, FTAG)) != 0)
+				return (err);
+
+			if (!spa_feature_is_enabled(spa,
+			    SPA_FEATURE_COMPACTION)) {
+				spa_close(spa, FTAG);
+				return (SET_ERROR(ENOTSUP));
+			}
+			spa_close(spa, FTAG);
+		}
+		break;
+
 	case ZFS_PROP_ZONED_UID:
 		/* Only a nonzero assignment needs a namespace owner. */
 		if (nvpair_value_uint64(pair, &intval) != 0 || intval == 0)

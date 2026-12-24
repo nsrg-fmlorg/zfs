@@ -41,6 +41,7 @@
 #include <sys/zil_impl.h>
 #include <sys/zio_checksum.h>
 #include <sys/brt.h>
+#include <sys/compact.h>
 #include <sys/ddt.h>
 #include <sys/sa.h>
 #include <sys/sa_impl.h>
@@ -5023,9 +5024,11 @@ dsl_scan_enqueue(dsl_pool_t *dp, const blkptr_t *bp, int zio_flags,
 
 	/*
 	 * Gang blocks are hard to issue sequentially, so we just issue them
-	 * here immediately instead of queuing them.
+	 * here immediately instead of queuing them.  Packed blocks don't
+	 * start at a sector, which is what the queues count in.
 	 */
-	if (!dp->dp_scan->scn_is_sorted || BP_IS_GANG(bp)) {
+	if (!dp->dp_scan->scn_is_sorted || BP_IS_GANG(bp) ||
+	    compact_bp_is_packed(spa, bp)) {
 		scan_exec_io(dp, bp, zio_flags, zb, NULL);
 		return;
 	}

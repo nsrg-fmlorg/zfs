@@ -2982,6 +2982,28 @@ raidz_checksum_verify(zio_t *zio)
 }
 
 /*
+ * Compare a parity column with what it should be.  For a packed block, the
+ * data that it was generated from is only known to be good in its own part
+ * of the sector.
+ */
+static int
+raidz_parity_cmp(zio_t *zio, abd_t *a, abd_t *b)
+{
+	abd_t *pa, *pb;
+	int cmp;
+
+	if (zio->io_packed_size == 0)
+		return (abd_cmp(a, b));
+
+	pa = abd_get_offset_size(a, zio->io_packed_off, zio->io_packed_size);
+	pb = abd_get_offset_size(b, zio->io_packed_off, zio->io_packed_size);
+	cmp = abd_cmp(pa, pb);
+	abd_free(pa);
+	abd_free(pb);
+	return (cmp);
+}
+
+/*
  * Generate the parity from the data columns. If we tried and were able to
  * read the parity without error, verify that the generated parity matches the
  * data we read. If it doesn't, we fire off a checksum error. Return the
@@ -3032,7 +3054,7 @@ raidz_parity_verify(zio_t *zio, raidz_row_t *rr)
 		if (!rc->rc_tried || rc->rc_error != 0)
 			continue;
 
-		if (abd_cmp(orig[c], rc->rc_abd) != 0) {
+		if (raidz_parity_cmp(zio, orig[c], rc->rc_abd) != 0) {
 			vdev_raidz_checksum_error(zio, rc, orig[c]);
 			rc->rc_error = SET_ERROR(ECKSUM);
 			ret++;
