@@ -1,0 +1,81 @@
+name: wearskew
+on:
+  push:
+    branches: [wearskew-ci]
+concurrency:
+  group: wearskew
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) ksh fio acl attr bc lsscsi \
+            parted mandoc shellcheck devscripts smartmontools abigail-tools xxhash
+          chmod a+rx $HOME
+      - name: Build
+        run: |
+          set -o pipefail
+          ./autogen.sh >/dev/null
+          ./configure --enable-debug --with-config=all > configure.log
+          make -s -j$(nproc) 2>&1 | tee build.log
+          ! grep -E '(vdev|zpool_prop|libzfs_pool|libzfs_util)\.c:.*(warning|error):' build.log
+      - name: Style
+        if: always()
+        run: |
+          rc=0
+          make -s cstyle || rc=1
+          make -s mancheck || rc=1
+          make -s shellcheck || rc=1
+          make -s checkbashisms || rc=1
+          exit $rc
+      - name: ZTS
+        if: always()
+        run: |
+          sudo ./scripts/zfs-helpers.sh -i
+          sudo ./scripts/zfs.sh
+          for t in fault/wear_skew_neg fault/wear_skew_replace fault/scrub_after_resilver \
+              cli_root/zpool_get/vdev_get_001_pos cli_root/zpool_set/vdev_set_001_pos \
+              cli_root/zpool_status/zpool_status_003_pos fault/auto_spare_001_pos; do
+            sleep 2
+            ./scripts/zfs-tests.sh -v -t tests/functional/$t 2>&1 |
+              tee -a zts.log | grep -E '\[(PASS|FAIL|SKIP|KILLED)\]' || true
+          done
+          if grep -E '\[(FAIL|KILLED)\]' zts.log; then
+            sed -n '/wear_skew/,$p' zts.log | tail -5
+            for d in /var/tmp/test_results/2*/; do
+              sudo grep -q '\[\(FAIL\|KILLED\)\]' $d/log && sudo tail -300 $d/log
+            done
+            exit 1
+          fi
+          test $(grep -c 'wear_skew_.*\[PASS\]' zts.log) = 2
+      - name: Break the checks, the tests must fail
+        if: always()
+        run: |
+          Z=cmd/zed/zed.d/scrub_finish-wear_skew.sh
+          cp $Z orig.sh
+          broken() { # test, sed expression
+            cp orig.sh $Z; sed -i "$2" $Z
+            cmp -s orig.sh $Z && { echo "MUTANT not applied: $2"; exit 1; }
+            ./scripts/zfs-tests.sh -v -t tests/functional/fault/$1 > m.log 2>&1 || true
+            if grep -q "$1 .*\[FAIL\]" m.log; then
+              echo "MUTANT caught by $1: $2"
+              sudo grep -h 'ERROR' $(ls -td /var/tmp/test_results/2*/ | head -1)/log | head -2
+            else
+              echo "MUTANT MISSED by $1: $2"; missed=1
+            fi
+            cp orig.sh $Z
+          }
+          broken wear_skew_replace 's/slack -= skew/slack -= 0/'
+          broken wear_skew_replace 's/ detach "${ZEVENT_POOL}"/ list "${ZEVENT_POOL}"/'
+          broken wear_skew_neg 's/ \&\& $3 <= max//'
+          broken wear_skew_neg 's/value <= 255/value <= 999/'
+          broken wear_skew_neg 's/ZED_WEAR_SKEW_REPLACE:-0}" = "1"/ZED_WEAR_SKEW_REPLACE:-0}" != "2"/'
+          exit ${missed:-0}
