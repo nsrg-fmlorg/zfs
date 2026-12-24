@@ -1,0 +1,172 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\" Copyright (c) 2026, Showta Ishizaki
+.\"
+.Dd December 24, 2026
+.Dt ZCOLDD 8
+.Os
+.
+.Sh NAME
+.Nm zcoldd
+.Nd serve a block device that is kept in an S3 compatible object store
+.Sh SYNOPSIS
+.Nm
+.Op Fl c Ar size | Fl R
+.Op Fl F
+.Op Fl a Ar cafile
+.Op Fl d Ar seconds
+.Op Fl l Ar size
+.Op Fl n Ar uploads
+.Op Fl p Ar prefix
+.Op Fl r Ar region
+.Op Fl t Ar seconds
+.Fl b Ar bucket
+.Fl s Ar statedir
+.Fl u Ar url
+.Ar socket
+.
+.Sh DESCRIPTION
+.Nm
+serves a block device over the NBD protocol on the local
+.Ar socket .
+The device is meant to be a
+.Sy cold
+vdev of a pool, see
+.Xr zpoolconcepts 7 .
+Its contents are stored in objects of up to 4 MiB in the
+.Ar bucket .
+.Pp
+What is written goes to the directory
+.Ar statedir
+first, is safe there once flushed, and is uploaded in the background.
+Until then, this is the only copy, so the directory should be on redundant
+storage.
+It must not be on ZFS.
+Trimmed space is deleted from the store.
+.Pp
+While the store does not answer, reads of what is only there fail after a
+time, writes are accepted as long as there is room in the
+.Ar statedir ,
+and uploads go on when it answers again.
+The labels of the vdev are always at hand locally.
+.Xr zed 8
+may still fault the vdev for too many errors, as set by its
+.Sy io_n
+and
+.Sy io_t
+properties.
+Then
+.Nm zpool Cm clear
+puts it back to use.
+.Pp
+The access key is taken from the environment variables
+.Ev AWS_ACCESS_KEY_ID
+and
+.Ev AWS_SECRET_ACCESS_KEY .
+.Bl -tag -width "-a cafile"
+.It Fl a Ar cafile
+Verify the certificate of the store with the authorities in this file.
+.It Fl b Ar bucket
+The bucket, which must exist.
+.It Fl c Ar size
+Create a new device of this size.
+There must not be any objects under the prefix.
+.It Fl d Ar seconds
+Upload data this long after the last write to its neighborhood, 30 by default.
+.It Fl F
+Accept a
+.Ar statedir
+on ZFS.
+If it is on the pool that uses the device, or needs it, the system can hang.
+.It Fl l Ar size
+Refuse writes when this much data waits for upload, 10G by default.
+.It Fl n Ar uploads
+The number of uploads at a time, 4 by default.
+.It Fl p Ar prefix
+Start the names of all objects with
+.Ar prefix Ns / .
+.It Fl r Ar region
+The region of the store, us-east-1 by default.
+.It Fl R
+The
+.Ar statedir
+is lost: make a new one from what is in the store.
+Data that had not been uploaded is lost, which a scrub will show.
+.It Fl s Ar statedir
+The directory for the state, and for data on its way to the store.
+.It Fl t Ar seconds
+Retry this long before an error is reported, 30 by default.
+.It Fl u Ar url
+The endpoint of the store.
+Use HTTPS unless the network is trusted.
+.El
+.Pp
+On
+.Sy SIGUSR1 ,
+upload everything at once.
+On
+.Sy SIGTERM ,
+exit.
+.
+.Sh FILES
+.Bl -tag -width "statedir/status"
+.It Ar statedir Ns Pa /map
+Which data is where.
+Never restore this from a backup, use
+.Fl R
+instead.
+.It Ar statedir Ns Pa /stage
+Data that waits for upload.
+.It Ar statedir Ns Pa /status
+The state of the store and some counters, in JSON.
+.El
+.
+.Sh EXAMPLES
+.Ss Example 1 : No Adding an object store to a pool on Linux
+.Bd -literal -compact -offset Ds
+.No # Nm zcoldd Fl c Ar 10T Fl b Ar bucket Fl p Ar tank Fl s Ar /var/lib/zcoldd/tank \e
+.No "    " Fl u Ar https://s3.example.com /run/zcoldd-tank &
+.No # Nm nbd-client Fl unix Ar /run/zcoldd-tank /dev/nbd0 Fl b Ar 4096 Fl timeout Ar 90
+.No # Nm zpool Cm add Ar tank Sy cold Ar /dev/nbd0
+.No # Nm zfs Cm set Sy coldtier Ns = Ns Sy on Ar tank/data
+.Ed
+.Pp
+From then on, omit
+.Fl c .
+Start both programs before the pool is imported.
+.Pp
+Never leave out
+.Fl timeout :
+without it, Linux waits forever for the requests that were under way when
+.Nm
+ended, and the pool waits with it.
+It must be longer than
+.Fl t .
+.Ss Example 2 : No Continuing after zcoldd ended while the pool was in use
+The cold vdev is faulted then, and the rest of the pool works on.
+.Bd -literal -compact -offset Ds
+.No # Nm nbd-client Fl d Ar /dev/nbd0
+.No # Nm zcoldd Fl b Ar bucket Fl p Ar tank Fl s Ar /var/lib/zcoldd/tank \e
+.No "    " Fl u Ar https://s3.example.com /run/zcoldd-tank &
+.No # Nm nbd-client Fl unix Ar /run/zcoldd-tank /dev/nbd0 Fl b Ar 4096 Fl timeout Ar 90
+.No # Nm zpool Cm clear Ar tank
+.No # Nm zpool Cm trim Ar tank
+.Ed
+.Pp
+The last command deletes what was freed meanwhile from the store.
+.
+.Sh SEE ALSO
+.Xr zpoolconcepts 7 ,
+.Xr zed 8 ,
+.Xr zfs-rewrite 8 ,
+.Xr zpool-add 8 ,
+.Xr zpool-clear 8

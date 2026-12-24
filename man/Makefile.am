@@ -103,6 +103,7 @@ dist_man_MANS = \
 	%D%/man8/zpool-trim.8 \
 	%D%/man8/zpool-upgrade.8 \
 	%D%/man8/zpool-wait.8 \
+	%D%/man8/zcoldd.8 \
 	%D%/man8/zstream.8 \
 	%D%/man8/zstreamdump.8 \
 	%D%/man8/zpool_influxdb.8
