@@ -1,0 +1,205 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\"
+.\" Copyright (c) 2026, Showta Ishizaki
+.\"
+.Dd December 24, 2026
+.Dt ZMOVE 8
+.Os
+.
+.Sh NAME
+.Nm zmove
+.Nd move a ZFS file system or volume while it is in use
+.Sh SYNOPSIS
+.Nm zmove
+.Cm start
+.Op Fl Dvw
+.Op Fl a Ar attempts
+.Op Fl H Ar hook
+.Op Fl i Ar seconds
+.Op Fl r Ar rsh
+.Op Fl t Ar seconds
+.Ar source destination
+.Nm zmove
+.Cm cutover Ns | Ns Cm abort
+.Ar source
+.Nm zmove
+.Cm recover
+.Op Fl D
+.Op Fl v
+.Ar source
+.Nm zmove
+.Cm status
+.Op Ar source
+.
+.Sh DESCRIPTION
+.Nm
+copies a file system or volume to another pool, on the same machine or on
+another one, by incremental sends that have less and less to catch up on.
+Then it holds back writes for as long as the last one takes, and lets them
+continue on the
+.Ar destination .
+Up to that point, any failure leaves the
+.Ar source
+in service.
+.Pp
+Within a machine, files and devices stay open and mounts stay in place.
+Between machines, that is up to a
+.Ar hook
+and the protocol by which clients use the dataset.
+.Bl -tag -width "abort source"
+.It Cm start
+Start to move, or continue where an earlier one was interrupted.
+.Bl -tag -width "-t seconds"
+.It Fl a Ar attempts
+Give up after so many attempts to cut over.
+The default is 3.
+.It Fl D
+Destroy the
+.Ar source ,
+with its snapshots, once it was moved, unless one of them is held.
+By default it is left behind, read-only.
+.It Fl H Ar hook
+A program to run at each step, see
+.Sx HOOKS .
+.It Fl i Ar seconds
+How long to wait between attempts.
+The default is 10.
+.It Fl r Ar rsh
+A command to reach the other machine by, such as
+.Dq ssh root@host .
+Its last argument will be a line for the shell.
+.It Fl t Ar seconds
+How long writes may be held for the last incremental send.
+The default is 30.
+Finding out whether the
+.Ar destination
+is active, after the connection was lost, may take longer.
+.It Fl v
+Be verbose, twice to print the commands that are run.
+.It Fl w
+Keep copying, and wait for
+.Nm zmove Cm cutover .
+.El
+.It Cm cutover Ar source
+Tell a
+.Nm
+that was started with
+.Fl w
+to cut over.
+.It Cm abort Ar source
+Leave the
+.Ar source
+where it is, and destroy the copy.
+.It Cm recover Ar source
+After
+.Nm
+or a machine died, bring the one of the two into service that is to be used,
+and clean up.
+.It Cm status
+List the datasets that are being, or were, moved.
+.El
+.Pp
+The
+.Ar source
+must not have children, be delegated to a container, be the root file system,
+or have WORM files.
+Encrypted datasets are sent raw, and the key has to be loaded at the
+.Ar destination
+before the cutover.
+Bookmarks are not moved.
+.
+.Sh HOOKS
+A hook is run on the machine of the
+.Ar source ,
+with a phase, the
+.Ar source
+and the
+.Ar destination
+as arguments:
+.Bl -tag -width "deactivate" -compact
+.It Sy prepare
+Before anything is copied.
+.It Sy quiesce
+Clients should wait from now on.
+.It Sy resume
+They are served by the
+.Ar source
+again.
+.It Sy activate
+They are served by the
+.Ar destination .
+.It Sy deactivate
+Undo what
+.Sy activate
+may have done before it failed.
+.It Sy finish
+The
+.Ar source
+is no longer needed.
+.It Sy abort
+The
+.Ar destination
+is no longer wanted.
+.El
+.Pp
+.Ev ZMOVE_RSH ,
+.Ev ZMOVE_ID
+and
+.Ev ZMOVE_TYPE ,
+which is
+.Dq filesystem
+or
+.Dq volume ,
+are in the environment.
+These come with
+.Nm
+on Linux, and explain themselves in the comments at their beginning:
+.Bl -tag -width "nvmet" -compact
+.It Sy nfs
+Moves an NFS server that exports one file system, with its address.
+.It Sy nvmet
+Moves a namespace of an NVMe over Fabrics target, which hosts are connected
+to by multipath.
+.El
+.
+.Sh EXIT STATUS
+.Bl -tag -width 3 -compact
+.It Sy 0
+The dataset was moved, or the command succeeded.
+.It Sy 1
+The
+.Ar source
+is in service.
+.It Sy 2
+Wrong usage.
+.It Sy 3
+The
+.Ar destination
+may be active, but can't be reached.
+Neither can be written to until
+.Nm zmove Cm recover
+was run.
+.El
+.
+.Sh EXAMPLES
+.Bl -tag -width ""
+.It Sy Example 1 : No Moving a file system to another pool
+.Dl # Nm zmove Cm start Ar tank/home Ar fast/home
+.It Sy Example 2 : No Moving a volume to another machine
+.Dl # Nm zmove Cm start Fl w Fl r Qq ssh root@b Fl H Ar nvmet tank/vol tank/vol
+.Dl # Nm zmove Cm cutover Ar tank/vol
+.El
+.
+.Sh SEE ALSO
+.Xr zfs-receive 8 ,
+.Xr zfs-send 8

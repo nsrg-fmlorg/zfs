@@ -1,0 +1,285 @@
+#!/bin/sh
+# SPDX-License-Identifier: CDDL-1.0
+#
+# Copyright (c) 2026, Showta Ishizaki
+#
+# A hook for zmove(8): move a volume between two machines that export it by
+# the NVMe target of Linux.
+#
+# The subsystem exists on both, and hosts connect to both before the move, by
+# native multipath.  Asymmetric Namespace Access (NVMe Base Specification,
+# "Asymmetric Namespace Access Reporting") then tells them where the
+# namespace is accessible.  While it is so on neither side they queue I/O.
+#
+# The namespace has to have an ANA group of its own, as the state is that of
+# the group.
+#
+# A host that is connected to the source alone would lose the namespace.  If
+# the kernel has CONFIG_NVME_TARGET_DEBUGFS this is checked, and there is no
+# cutover until all hosts are connected to both.  Otherwise it is up to you:
+# use "zmove start -w", connect them, and then "zmove cutover".
+#
+# After a restart of the source, run "zmove recover" before the subsystem is
+# made available on a port again.  A volume that was fenced can't be enabled
+# as a namespace, and hosts give up on one that is missing.
+#
+# Environment, the same for "zmove start" and "zmove recover":
+#
+#	ZMOVE_NVMET_PORT	the port of the destination to use, as named in
+#				its nvmet/ports.  Default: 1
+#
+
+# shellcheck source=cmd/zmove/hooks/common
+. "${0%/*}/common"
+
+nvmet=/sys/kernel/config/nvmet
+phase=$1
+src=$2
+dstvol=$3
+port=${ZMOVE_NVMET_PORT:-1}
+
+# Let the hosts know that a group is, or is not, accessible by this machine.
+# This is a script for either side: state group nqn
+# shellcheck disable=SC2016
+ana_script='
+	cd /sys/kernel/config/nvmet/ports
+	for p in *; do
+		[ -e "$p/subsystems/$3" ] || continue
+		mkdir -p "$p/ana_groups/$2"
+		echo "$1" >"$p/ana_groups/$2/ana_state"
+	done
+'
+
+[ -n "${ZMOVE_RSH:-}" ] || die "volumes within a machine need no hook"
+
+find_namespace() {
+	dev=$(readlink -f "/dev/zvol/$src")
+	for ns in "$nvmet"/subsystems/*/namespaces/*; do
+		[ -e "$ns/device_path" ] || continue
+		read -r path <"$ns/device_path"
+		if [ "$path" = "/dev/zvol/$src" ] ||
+		    { [ -b "$path" ] && [ "$(readlink -f "$path")" = "$dev" ]; }
+		then
+			nsid=${ns##*/}
+			sub=${ns%/namespaces/*}
+			nqn=${sub##*/}
+			read -r group <"$ns/ana_grpid"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Find or create the subsystem and the namespace, which is not enabled.
+prepare() {
+	find_namespace || die "$src is not exported"
+	for other in "$nvmet"/subsystems/*/namespaces/*; do
+		[ "$other" != "$ns" ] || continue
+		read -r g <"$other/ana_grpid"
+		[ "$g" != "$group" ] ||
+		    die "ANA group $group has more than one namespace"
+	done
+	read -r buffered <"$ns/buffered_io"
+	[ "$buffered" = 0 ] || die "$ns uses buffered I/O"
+
+	# Controller IDs have to be unique in a subsystem.
+	read -r min <"$sub/attr_cntlid_min"
+	read -r max <"$sub/attr_cntlid_max"
+	if [ "$min" -ge 32768 ]; then
+		min=1
+		max=32767
+	elif [ "$max" -lt 32768 ]; then
+		min=32768
+		max=65519
+	else
+		die "set attr_cntlid_max of $nqn to 32767 to leave" \
+		    "controller IDs for the destination"
+	fi
+
+	# shellcheck disable=SC2016,SC2046
+	dst '
+		cd /sys/kernel/config/nvmet
+		[ -d "ports/$1" ] || {
+			echo "there is no nvmet port $1" >&2
+			exit 1
+		}
+		s=subsystems/$2
+		if [ ! -d "$s" ]; then
+			mkdir "$s"
+			echo "$5" >"$s/attr_serial"
+			echo "$6" >"$s/attr_model"
+			echo "$7" >"$s/attr_cntlid_max"
+			echo "$8" >"$s/attr_cntlid_min"
+			echo "$9" >"$s/attr_allow_any_host"
+		fi
+		[ "$(cat "$s/attr_serial")" = "$5" ]
+		shift 9
+		n=$s/namespaces/$1
+		path=$2 uuid=$3 nguid=$4 group=$5
+		shift 5
+		for h in "$@"; do
+			mkdir -p "hosts/$h"
+			[ -e "$s/allowed_hosts/$h" ] ||
+			    ln -s "$PWD/hosts/$h" "$s/allowed_hosts/$h"
+		done
+		mkdir -p "$n"
+		if [ "$(cat "$n/enable")" = 1 ]; then
+			[ "$(cat "$n/device_path")" = "$path" ]
+			echo 0 >"$n/enable"
+		fi
+		echo "$path" >"$n/device_path"
+		echo "$uuid" >"$n/device_uuid"
+		echo "$nguid" >"$n/device_nguid"
+		echo "$group" >"$n/ana_grpid"
+	' "$port" "$nqn" - - "$(cat "$sub/attr_serial")" \
+	    "$(cat "$sub/attr_model")" "$max" "$min" \
+	    "$(cat "$sub/attr_allow_any_host")" \
+	    "$nsid" "/dev/zvol/$dstvol" "$(cat "$ns/device_uuid")" \
+	    "$(cat "$ns/device_nguid")" "$group" $(allowed_hosts) ||
+	    die "can't set up $nqn at the destination"
+
+	# Only now can hosts see it, with the group inaccessible.
+	# shellcheck disable=SC2016
+	dst '
+		p=/sys/kernel/config/nvmet/ports/$1
+		mkdir -p "$p/ana_groups/$3"
+		echo inaccessible >"$p/ana_groups/$3/ana_state"
+		[ -e "$p/subsystems/$2" ] ||
+		    ln -s "/sys/kernel/config/nvmet/subsystems/$2" \
+		    "$p/subsystems/$2"
+	' "$port" "$nqn" "$group" || die "can't use port $port"
+}
+
+# The hosts that are connected.  A script for either side: nqn
+# shellcheck disable=SC2016
+hosts_script='
+	cd /sys/kernel/debug/nvmet 2>/dev/null || {
+		echo unknown
+		exit 0
+	}
+	cat "$1"/ctrl*/hostnqn 2>/dev/null || :
+'
+
+# Those which are not connected to the destination.
+missing_hosts() {
+	here=$(sh -ec "$hosts_script" sh "$nqn") || return 1
+	there=$(dst "$hosts_script" "$nqn") || return 1
+	[ "$here" != unknown ] && [ "$there" != unknown ] || return 0
+	printf '%s\n' "$here" | sort -u | while read -r h; do
+		printf '%s\n' "$there" | grep -Fqx -- "$h" ||
+		    printf '%s\n' "$h"
+	done
+}
+
+allowed_hosts() {
+	for h in "$sub"/allowed_hosts/*; do
+		[ -e "$h" ] && echo "${h##*/}"
+	done
+}
+
+#
+# A command that came before the change of state is carried out, and must be
+# done before zmove holds the writes: the host would not try again if it
+# failed.
+#
+quiesce() {
+	find_namespace || die "$src is not exported"
+	missing=$(missing_hosts) || return 1
+	[ -z "$missing" ] ||
+	    die "not connected to the destination:" "$missing"
+	sh -ec "$ana_script" sh inaccessible "$group" "$nqn" || return 1
+	idle=0
+	while [ "$idle" -lt 3 ]; do
+		read -r reads writes <"/sys/block/${dev##*/}/inflight"
+		if [ "$reads" = 0 ] && [ "$writes" = 0 ]; then
+			idle=$((idle + 1))
+		else
+			idle=0
+		fi
+		sleep 0.01
+	done
+}
+
+#
+# Hosts must have found the namespace at the destination before it goes away
+# here, or it is gone for them.  They were told to look when it was enabled.
+#
+finish() {
+	tries=0
+	while missing=$(missing_hosts) || return 1; [ -n "$missing" ]; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 30 ] ||
+		    die "not connected to the destination:" "$missing"
+		sleep 1
+	done
+	sleep 2
+	echo 0 >"$ns/enable" && rmdir "$ns"
+}
+
+# The destination knows all there is to know, for when the source is new.
+# A script for the destination: device path, and whether to enable
+# shellcheck disable=SC2016
+dst_script='
+	cd /sys/kernel/config/nvmet/subsystems
+	for n in */namespaces/*; do
+		[ -e "$n/device_path" ] || continue
+		[ "$(cat "$n/device_path")" = "$1" ] || continue
+		state=inaccessible
+		[ "$2" = 0 ] || state=optimized
+		[ "$(cat "$n/enable")" = "$2" ] || echo "$2" >"$n/enable"
+		set -- "$1" "$2" "${n%%/*}" "$(cat "$n/ana_grpid")"
+		for p in ../ports/*; do
+			[ -e "$p/subsystems/$3" ] || continue
+			echo $state >"$p/ana_groups/$4/ana_state"
+		done
+		exit 0
+	done
+	[ "$2" = 0 ] && exit 0
+	echo "$1 is not set up as a namespace" >&2
+	exit 1
+'
+
+case $phase in
+prepare)
+	prepare
+	;;
+quiesce)
+	quiesce
+	;;
+resume)
+	# There is nothing to resume if it is not exported yet.
+	find_namespace || exit 0
+	# It can't be enabled as long as the volume is read-only.
+	[ "$(cat "$ns/enable")" = 1 ] || echo 1 >"$ns/enable" || exit 1
+	sh -ec "$ana_script" sh optimized "$group" "$nqn"
+	;;
+activate)
+	# It has forgotten what prepare did if it was restarted since.
+	dst "$dst_script" "/dev/zvol/$dstvol" 1 2>/dev/null || {
+		prepare
+		dst "$dst_script" "/dev/zvol/$dstvol" 1
+	}
+	;;
+deactivate)
+	dst "$dst_script" "/dev/zvol/$dstvol" 0
+	;;
+finish)
+	find_namespace || exit 0
+	finish
+	;;
+abort)
+	# shellcheck disable=SC2016
+	dst '
+		cd /sys/kernel/config/nvmet/subsystems
+		for n in */namespaces/*; do
+			[ -e "$n/device_path" ] || continue
+			[ "$(cat "$n/device_path")" = "$1" ] || continue
+			echo 0 >"$n/enable"
+			rmdir "$n"
+		done
+	' "/dev/zvol/$dstvol"
+	;;
+*)
+	die "unknown phase '$phase'"
+	;;
+esac

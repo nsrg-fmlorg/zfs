@@ -60,6 +60,7 @@ include $(srcdir)/%D%/raidz_test/Makefile.am
 include $(srcdir)/%D%/zdb/Makefile.am
 include $(srcdir)/%D%/zfs/Makefile.am
 include $(srcdir)/%D%/zinject/Makefile.am
+include $(srcdir)/%D%/zmove/Makefile.am
 include $(srcdir)/%D%/zpool/Makefile.am
 include $(srcdir)/%D%/zpool_influxdb/Makefile.am
 include $(srcdir)/%D%/zstream/Makefile.am

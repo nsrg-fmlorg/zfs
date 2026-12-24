@@ -1,0 +1,283 @@
+#!/bin/sh
+# SPDX-License-Identifier: CDDL-1.0
+#
+# Copyright (c) 2026, Showta Ishizaki
+#
+# A hook for zmove(8): move a file system between two machines that export it
+# by the NFS server of Linux.
+#
+# Clients keep talking to the same address, which moves along.  To them it
+# looks as if the server had been restarted: they find their files by the
+# same file handles, and reclaim what they had open and locked during the
+# grace period (RFC 8881, 8.4.2).  For that the new server has to know the
+# clients of the old one and has to have the same scope (RFC 8881, 2.10.4),
+# so an NFS server moves as a whole: this file system has to be the only one
+# it exports, and the destination must not have an NFS server running.
+#
+# Environment, the same for "zmove start" and "zmove recover":
+#
+#	ZMOVE_NFS_ADDR		the address of the service, with the length of
+#				the prefix, such as 192.0.2.10/24
+#	ZMOVE_NFS_DEV		the network interface it is on here
+#	ZMOVE_NFS_DST_DEV	and where it goes.  Default: the same name
+#
+
+# shellcheck source=cmd/zmove/hooks/common
+. "${0%/*}/common"
+
+phase=$1
+src=$2
+addr=${ZMOVE_NFS_ADDR:-}
+dev=${ZMOVE_NFS_DEV:-}
+dst_dev=${ZMOVE_NFS_DST_DEV:-$dev}
+state=/var/lib/zmove/${ZMOVE_ID:-}
+exports=/etc/exports.d/zmove-${ZMOVE_ID:-}.exports
+cld=/var/lib/nfs/nfsdcld/main.sqlite
+
+[ -n "${ZMOVE_RSH:-}" ] || die "the destination is this machine"
+{ [ -n "$addr" ] && [ -n "$dev" ]; } ||
+    die "set ZMOVE_NFS_ADDR and ZMOVE_NFS_DEV"
+case $addr in
+*:*)	family=ip6 ;;
+*/*)	family=ip ;;
+*)	die "ZMOVE_NFS_ADDR lacks the length of the prefix" ;;
+esac
+
+#
+# The file handles have the fsid in them.  Unless it is given as an option,
+# mountd uses what statfs(2) says, as if it were the first half of a UUID.
+#
+default_fsid() {
+	id=$(stat -f -c %i "$1") || return 1
+	id=$(printf '%16s' "$id" | tr ' ' 0)
+	printf '%s' "${id}0000000000000000" |
+	    sed 's/^\(.\{8\}\)\(....\)\(....\)\(....\)/\1-\2-\3-\4-/'
+}
+
+# Every line of exportfs is a path, and one client with its options.
+add_fsid() {
+	while read -r path client; do
+		if [ "$path" != "$1" ]; then
+			echo "$path is exported as well" >&2
+			return 1
+		fi
+		case $client in
+		*"(fsid="* | *,fsid=*)
+			;;
+		*)
+			client="${client%)},fsid=$2)"
+			;;
+		esac
+		printf '%s %s\n' "$path" "$client"
+	done
+}
+
+prepare() {
+	mountpoint=$(zfs get -Hpo value mountpoint "$src") || return 1
+	case $mountpoint in
+	/*[!A-Za-z0-9/._-]*|[!/]*)
+		die "can't export '$mountpoint'"
+		;;
+	*)	;;
+	esac
+
+	list=$(exportfs -s) || return 1
+	[ -n "$list" ] || die "$src is not exported"
+	fsid=$(default_fsid "$mountpoint") || return 1
+	line=$(printf '%s\n' "$list" | add_fsid "$mountpoint" "$fsid") ||
+	    die "only a server of one file system can be moved"
+	scope=$(nfsconf --get nfsd scope 2>/dev/null) || scope=$(uname -n)
+
+	# shellcheck disable=SC2016
+	printf '%s\n' "$line" | dst '
+		for c in nft arping rpc.nfsd exportfs rpc.mountd nfsdcld; do
+			command -v $c >/dev/null || {
+				echo "there is no $c" >&2
+				exit 1
+			}
+		done
+		ip link show dev "$3" >/dev/null
+		if [ -e /proc/fs/nfsd/threads ] &&
+		    [ "$(cat /proc/fs/nfsd/threads)" != 0 ]; then
+			echo "an NFS server is running" >&2
+			exit 1
+		fi
+		umask 077
+		mkdir -p "$1"
+		cat >"$1/exports"
+		printf "%s\n" "$2" >"$1/scope"
+	' "$state" "$scope" "$dst_dev" || die "can't set up the destination"
+}
+
+#
+# Requests are no longer let in, but what was received is still replied to:
+# what may pass is an acknowledgment without data, of 80 bytes at most.  No
+# request is as short as that.
+#
+quiesce() {
+	limit=80
+	[ "$family" = ip ] || limit=60	# without the header of 40 bytes
+	nft -f - <<-END || return 1
+		table inet zmove {
+			chain input {
+				type filter hook input priority -300;
+				$family daddr ${addr%/*} tcp dport 2049 \
+				    $family length > $limit drop
+				$family daddr ${addr%/*} tcp dport 2049 \
+				    tcp flags & syn == syn drop
+			}
+		}
+	END
+
+	idle=0
+	while [ "$idle" -lt 3 ]; do
+		if ss -Htn "sport = :2049" |
+		    awk '$2 != 0 || $3 != 0 { busy = 1 } END { exit busy }'
+		then
+			idle=$((idle + 1))
+		else
+			idle=0
+		fi
+		sleep 0.02
+	done
+
+	# The clients that may reclaim what they had.
+	# shellcheck disable=SC2016
+	[ ! -s "$cld" ] ||
+	    dst 'cat >"$1/main.sqlite"' "$state" <"$cld"
+}
+
+unblock() {
+	nft list table inet zmove >/dev/null 2>&1 || return 0
+	nft delete table inet zmove
+}
+
+# A script for either side: address device
+# shellcheck disable=SC2016
+take_address='
+	case $1 in
+	*:*)
+		ip addr replace "$1" dev "$2" nodad
+		;;
+	*)
+		ip addr replace "$1" dev "$2"
+		arping -q -U -c 2 -w 1 -I "$2" "${1%/*}" \
+		    >/dev/null 2>&1 </dev/null &
+		;;
+	esac
+'
+# shellcheck disable=SC2016
+drop_address='
+	! ip addr show dev "$2" | grep -Fq " $1 " || ip addr del "$1" dev "$2"
+'
+
+activate() {
+	# A reply must not tell a client of what fails from now on.
+	nft -f - <<-END || return 1
+		table inet zmove {
+			chain output {
+				type filter hook output priority -300;
+				$family saddr ${addr%/*} tcp sport 2049 drop
+			}
+		}
+	END
+	sh -ec "$drop_address" sh "$addr" "$dev" || return 1
+	# shellcheck disable=SC2016
+	dst '
+		state=$1
+		start() {
+			unit=$1
+			shift
+			if [ -d /run/systemd/system ]; then
+				systemctl start "$unit"
+			elif ! pidof "${1##*/}" >/dev/null; then
+				"$@"
+			fi
+		}
+		mountpoint -q /proc/fs/nfsd || mount -t nfsd nfsd /proc/fs/nfsd
+		if [ "$(cat /proc/fs/nfsd/threads)" = 0 ]; then
+			# nfsdcld looks for the kernel in there.
+			pipefs=$(nfsconf --get general pipefs-directory) || :
+			pipefs=${pipefs:-/var/lib/nfs/rpc_pipefs}
+			mkdir -p "$pipefs"
+			mountpoint -q "$pipefs" ||
+			    mount -t rpc_pipefs sunrpc "$pipefs"
+			if [ -d /run/systemd/system ]; then
+				systemctl stop nfsdcld
+			else
+				while pid=$(pidof nfsdcld); do
+					kill $pid || :
+					sleep 0.05
+				done
+			fi
+			if [ -e "$state/main.sqlite" ]; then
+				mkdir -p "${3%/*}"
+				rm -f "$3-journal"
+				cp "$state/main.sqlite" "$3"
+			fi
+			mkdir -p "${2%/*}"
+			cp "$state/exports" "$2"
+			# For the next restart, or move
+			mkdir -p /etc/nfs.conf.d
+			printf "[nfsd]\nscope=%s\n" "$(cat "$state/scope")" \
+			    >/etc/nfs.conf.d/zmove.conf
+			start nfsdcld nfsdcld
+			start nfs-mountd rpc.mountd
+			exportfs -ra
+			rpc.nfsd --scope "$(cat "$state/scope")" 8
+		fi
+	' "$state" "$exports" "$cld" || return 1
+	# From here on there are clients.
+	dst "$take_address" "$addr" "$dst_dev"
+}
+
+deactivate() {
+	dst "$drop_address" "$addr" "$dst_dev" || return 1
+	# shellcheck disable=SC2016
+	dst '
+		[ ! -e /proc/fs/nfsd/threads ] || echo 0 >/proc/fs/nfsd/threads
+		rm -f "$1"
+		exportfs -ra
+		exportfs -f
+	' "$exports"
+}
+
+case $phase in
+prepare)
+	prepare
+	;;
+quiesce)
+	unblock
+	quiesce
+	;;
+resume)
+	sh -ec "$take_address" sh "$addr" "$dev" && unblock
+	;;
+activate)
+	activate
+	;;
+deactivate)
+	deactivate
+	;;
+finish)
+	mountpoint=$(zfs get -Hpo value mountpoint "$src")
+	[ ! -e /proc/fs/nfsd/threads ] || echo 0 >/proc/fs/nfsd/threads
+	# What a move to this machine has left, of the same file system.
+	rm -f /etc/exports.d/zmove-*.exports
+	exportfs -s | while read -r path client; do
+		[ "$path" != "$mountpoint" ] ||
+		    exportfs -u "${client%%\(*}:$path"
+	done
+	exportfs -f
+	unblock
+	# shellcheck disable=SC2016
+	dst 'rm -rf "$1"' "$state"
+	;;
+abort)
+	# shellcheck disable=SC2016
+	dst 'rm -rf "$1"' "$state"
+	;;
+*)
+	die "unknown phase '$phase'"
+	;;
+esac

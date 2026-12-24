@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: CDDL-1.0
+# shellcheck shell=sh
+#
+# Copyright (c) 2026, Showta Ishizaki
+#
+# What the hooks of zmove(8) have in common.
+#
+
+die() {
+	echo "zmove.d/${0##*/}: $*" >&2
+	exit 1
+}
+
+# Quote a word for a shell.
+quote() {
+	printf '%s\n' "$1" | sed "s/'/'\\\\''/g; 1s/^/'/; \$s/\$/'/"
+}
+
+#
+# Run a script where the destination is, "dst script [argument]...".  It gets
+# our stdin.
+#
+dst() {
+	dst_line=exec
+	for dst_arg in sh -ec "$1" sh; do
+		dst_line="$dst_line $(quote "$dst_arg")"
+	done
+	shift
+	for dst_arg in "$@"; do
+		dst_line="$dst_line $(quote "$dst_arg")"
+	done
+	# It is a command with arguments, as it is to zmove.
+	# shellcheck disable=SC2086,SC2154
+	(set -f; exec $ZMOVE_RSH "$dst_line")
+}
