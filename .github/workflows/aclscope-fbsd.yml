@@ -1,0 +1,83 @@
+name: aclscope-fbsd
+
+on:
+  push:
+    branches: [aclscope-freebsd-v8-ci]
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "linux freebsd style mount (space separated)"
+        default: "linux freebsd style mount"
+
+concurrency:
+  group: aclscope-fbsd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE: 29437630c670fdc3afc2dca2ec284bd1f6d33f77
+  TIP: c634790a6c00b82ddd15b2cc5e7c8d9382500859
+
+jobs:
+  freebsd:
+    if: contains(inputs.jobs || 'linux freebsd style mount', 'freebsd')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Series, warnings, ZTS
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          sh .github/workflows/scripts/aclscope-fbsd-freebsd.sh ${{ env.BASE }} ${{ env.TIP }}
+      - name: Fetch results
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/aclscope-fbsd-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freebsd
+          path: out
+
+  # A pool made on FreeBSD with aclscope=directory, imported on Linux:
+  # the dataset that has it must not mount, the others must.
+  mount:
+    if: contains(inputs.jobs || 'linux freebsd style mount', 'mount')
+    needs: freebsd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        rev: [tip, master]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: freebsd
+          path: ${{ runner.temp }}/fbsd
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) libtool-bin
+      - name: Import on Linux
+        run: |
+          cp .github/workflows/scripts/aclscope-fbsd-mount.sh $RUNNER_TEMP/m.sh
+          r=$TIP; [ ${{ matrix.rev }} = master ] && { r=$BASE; sed -i -e '/^sudo .\/zpool import -d/,/^sudo .\/zpool export xpool/d' $RUNNER_TEMP/m.sh; }
+          git checkout -q $r; grep -q ^fail=0 $RUNNER_TEMP/m.sh || sed -i '2i fail=0' $RUNNER_TEMP/m.sh
+          bash $RUNNER_TEMP/m.sh $RUNNER_TEMP/fbsd/xpool.img
+
