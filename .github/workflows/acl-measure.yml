@@ -1,0 +1,62 @@
+name: acl-measure
+
+on:
+  push:
+    branches: [acl-measure-ci]
+
+concurrency:
+  group: acl-measure
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            sh .github/am/build5.sh
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ko
+          path: out
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        t: [create oldc newc, create newc all, chmod oldo newo, chmod newo all]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ko
+          path: ko
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/am /var/tmp/s; cp -r ko /var/tmp/kos
+            sh /var/tmp/s/pair.sh ${{ matrix.t }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/ && echo "N=$(echo '${{ matrix.t }}' | tr ' ' _)" >> $GITHUB_ENV
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r-${{ env.N }}
+          path: out
