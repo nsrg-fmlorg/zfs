@@ -1,0 +1,134 @@
+name: acl-prs
+
+on:
+  push:
+    branches: [acl-prs-ci]
+  workflow_dispatch:
+
+concurrency:
+  group: acl-prs-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE: 29437630c670fdc3afc2dca2ec284bd1f6d33f77
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { set: create, tip: 5bf90b0af92d43de2e5cf4831138eea071f974da }
+          - { set: write, tip: f4c2815dd3ebcb1becf82f3c4f4da87502c1997f }
+          - { set: owner, tip: 80e379d33fe6040384bf03ed307bf7b49758a34c }
+          - { set: all, tip: c745e275045e8e82dc7fd2d3f355ab89ddddc0c9 }
+    env:
+      TIP: ${{ matrix.tip }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted sparse
+          chmod a+rx $HOME
+      - name: Series, W=1, ZTS
+        run: bash .github/workflows/scripts/acl-prs-linux.sh
+      - name: Kernel log
+        if: always()
+        run: sudo dmesg | tail -60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-${{ matrix.set }}
+          path: ${{ runner.temp }}/out
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { set: create, tip: 5bf90b0af92d43de2e5cf4831138eea071f974da }
+          - { set: write, tip: f4c2815dd3ebcb1becf82f3c4f4da87502c1997f }
+          - { set: owner, tip: 80e379d33fe6040384bf03ed307bf7b49758a34c }
+          - { set: all, tip: c745e275045e8e82dc7fd2d3f355ab89ddddc0c9 }
+    env:
+      TIP: ${{ matrix.tip }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          sync: rsync
+          copyback: false
+      - name: Series, warnings, ZTS
+        shell: freebsd {0}
+        run: |
+          cd $GITHUB_WORKSPACE
+          sh .github/workflows/scripts/acl-prs-freebsd.sh ${{ env.BASE }} ${{ matrix.tip }}
+      - name: Fetch results
+        if: always()
+        run: |
+          mkdir -p out
+          scp -r freebsd:/var/tmp/acl-prs-out/. out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freebsd-${{ matrix.set }}
+          path: out
+
+  # As upstream's checkstyle job: style, lint and ABI on the tip.
+  style:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { set: create, tip: 5bf90b0af92d43de2e5cf4831138eea071f974da }
+          - { set: write, tip: f4c2815dd3ebcb1becf82f3c4f4da87502c1997f }
+          - { set: owner, tip: 80e379d33fe6040384bf03ed307bf7b49758a34c }
+          - { set: all, tip: c745e275045e8e82dc7fd2d3f355ab89ddddc0c9 }
+    env:
+      TIP: ${{ matrix.tip }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          git checkout -q $TIP
+          sudo apt-get purge -y snapd google-chrome-stable firefox
+          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22
+          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck
+          sudo python -m pipx install --quiet flake8
+      - name: Build
+        run: |
+          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
+          ./autogen.sh > /dev/null
+          ./configure > /dev/null
+          make -j$(nproc) --no-print-directory --silent
+          git checkout config/zfs-build.m4
+      - name: Checkstyle
+        run: make -j$(nproc) --no-print-directory --silent checkstyle
+      - name: Lint
+        if: always()
+        run: make -j$(nproc) --no-print-directory --silent lint
+      - name: CheckABI
+        if: always()
+        run: |
+          docker run -v $PWD:/source ghcr.io/openzfs/libabigail \
+            make -j$(nproc) --no-print-directory --silent checkabi
+
