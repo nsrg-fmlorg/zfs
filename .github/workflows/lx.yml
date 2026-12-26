@@ -1,0 +1,77 @@
+name: acl-linux
+
+on:
+  push:
+    branches: [acl-measure-linux-ci]
+
+concurrency:
+  group: acl-linux
+  cancel-in-progress: true
+
+env:
+  MASTER: 29437630c670fdc3afc2dca2ec284bd1f6d33f77
+  # openzfs/zfs#16967 rebased (pr16967-rebase-v3)
+  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
+  CREATE: 5bf90b0af92d43de2e5cf4831138eea071f974da
+  WRITE_BASE: b3f8b0aad
+  WRITE: f4c2815dd3ebcb1becf82f3c4f4da87502c1997f
+  OWNER: 80e379d33fe6040384bf03ed307bf7b49758a34c
+
+jobs:
+  fimg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            sh .github/af/cm-fimg.sh
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/amw-out/. out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fimg
+          path: out
+
+  linux:
+    needs: fimg
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        t: [create, write, owner]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: fimg
+          path: ${{ runner.temp }}/fbsd
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
+            libaio-dev libattr1-dev libblkid-dev libelf-dev libffi-dev libssl-dev \
+            libtirpc-dev libudev-dev uuid-dev zlib1g-dev python3-dev python3-cffi \
+            python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
+            libtool-bin ksh fio acl bc lsscsi parted nfs-kernel-server rpcbind
+          chmod a+rx $HOME
+      - name: Measure
+        run: |
+          cp -r .github/af $RUNNER_TEMP/af; cp .github/af/fu-lx-setacl.c $RUNNER_TEMP/
+          export BASE=$MASTER
+          case ${{ matrix.t }} in
+          create) TIP=$CREATE bash $RUNNER_TEMP/af/cm-lcheck.sh ;;
+          write) BASE=$(git rev-parse $WRITE_BASE) TIP=$WRITE bash $RUNNER_TEMP/af/t3-lcheck.sh ;;
+          owner) TIP=$OWNER bash $RUNNER_TEMP/af/lx.sh ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-${{ matrix.t }}
+          path: ${{ runner.temp }}/out
