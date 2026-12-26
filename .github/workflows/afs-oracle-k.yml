@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZFS_REF: "e9797150890a35961bfa7e8a329c8b479be65f12"
+  ZFS_REF: "c634790a6c00b82ddd15b2cc5e7c8d9382500859"
 
 jobs:
   zfs:
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nsrg-fmlorg/zfs
-          ref: aclscope-freebsd-v1-ci
+          ref: aclscope-freebsd-v8-ci
           fetch-depth: 0
           path: zfs
       - run: cd zfs && git checkout -q ${{ env.ZFS_REF }} && git log -1 --oneline
