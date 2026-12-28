@@ -218,8 +218,10 @@ same_acl(int s, const char *p)
 	 * An ACL that says no more than the mode is flagged as trivial once it
 	 * is written back.  Before that, the stored one is not.
 	 */
-	if (s == 6)
+	if (s == 6) {
+		((uint32_t *)acl0)[0] &= ~htonl(0x10000);
 		((uint32_t *)acl1)[0] &= ~htonl(0x10000);
+	}
 #endif
 	badacl[s] += len0 != len1 || memcmp(acl0, acl1, len0);
 }
