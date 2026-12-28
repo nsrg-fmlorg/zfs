@@ -1,0 +1,24 @@
+#!/bin/bash
+# l16967.sh REV BACK: REV on top of openzfs/zfs#16967, where Linux can set and
+# read NFSv4 ACLs, with dir.sh for acltype=nfsv4 and posix (and back.c).
+set -uo pipefail
+out=$RUNNER_TEMP/out; mkdir -p $out; w=$RUNNER_TEMP/w; af=$PWD/.github/af
+git config --global user.name ci; git config --global user.email ci@localhost
+gcc -Wall -o $RUNNER_TEMP/as $af/as.c && gcc -Wall -o $RUNNER_TEMP/setacl $af/fu-lx-setacl.c && gcc -Wall -O1 -o $RUNNER_TEMP/back $af/back.c || exit 1
+git worktree add -q --detach $w $PR16967 && cd $w && git merge -q --no-edit -X ours $1 || exit 1
+perl -0pi -e 's/(zfs_acl_chmod\(S_ISDIR\(mode\), mode, B_TRUE,\s*[^;]*?,\s*)(\w+\);)/$1B_FALSE, 0, 0, $2/' module/os/linux/zfs/zfs_acl.c
+git diff | head -30
+{ ./autogen.sh && ./configure --enable-debug --with-config=all && make -j$(nproc) -s; } >$out/build.log 2>&1 || { grep -B2 -A8 'error:' $out/build.log | head -60; tail -20 $out/build.log; exit 1; }
+sudo ./scripts/zfs-helpers.sh -i >/dev/null; sudo ./scripts/zfs.sh || exit 1; cat /sys/module/zfs/version
+mkdir -p $RUNNER_TEMP/vd; truncate -s 1G $RUNNER_TEMP/vd/a
+chmod a+rx $HOME
+Z="sudo env PATH=$w:$PATH AS=$RUNNER_TEMP/as SETACL=$RUNNER_TEMP/setacl VD=$RUNNER_TEMP/vd"
+$Z zpool create -f -O mountpoint=/z z $RUNNER_TEMP/vd/a && sudo chmod 755 /z || exit 1
+r=0
+for t in nfsv4 posix; do
+	$Z zfs create z/$t; $Z sh $af/dir.sh z/$t /z/$t $t 2>&1 | tee $out/dir-$t.txt
+	tail -1 $out/dir-$t.txt | grep -q ' 0 bad' || r=1
+done
+if [ "$2" = yes ]; then $Z zfs create -o acltype=nfsv4 -o aclmode=full -o sync=disabled z/b; sudo $RUNNER_TEMP/back /z/b 1 2>&1 | tee $out/back.txt; fi
+$Z zpool destroy z; sudo dmesg | grep -iE 'VERIFY|PANIC|ASSERT|BUG:|WARNING:' | head
+exit $r
