@@ -11,44 +11,99 @@ concurrency:
 env:
   BASE: b06cc7211aae71f061ffdc783aa9240445f6d87e
   TIP: b17fbc638eb100f47e5c7178aa1f4f6688f423b2
-  # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
-  PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
 
 jobs:
-  fbsd:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { n: v7, rev: 981d7419937587a5f5db3b1fa218362e708e33ca, back: "no" }
-          - { n: v8, rev: b17fbc638eb100f47e5c7178aa1f4f6688f423b2, back: "yes" }
+        v: [base, draft]
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
+      - run: |
+          case ${{ matrix.v }} in base) r=$BASE ;; draft) r=$TIP ;; esac
+          git cat-file -e $r || git fetch -q origin $r
+          echo "R=$r" >> $GITHUB_ENV
       - uses: vmactions/freebsd-vm@v1
         with:
           release: "15.2"
           usesh: true
           copyback: false
-          run: sh .github/af/fb.sh ${{ matrix.rev }} ${{ matrix.back }}
+          run: |
+            cp -r .github/af /var/tmp/s
+            sh /var/tmp/s/build.sh ${{ matrix.v }} ${{ env.R }}
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "ko-${{ matrix.v }}", path: out }
 
-  linux16967:
+  fbsd:
+    needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { n: v7, rev: 981d7419937587a5f5db3b1fa218362e708e33ca, back: "no" }
-          - { n: v8, rev: b17fbc638eb100f47e5c7178aa1f4f6688f423b2, back: "yes" }
-          - { n: v8-nomode, rev: b17fbc638eb100f47e5c7178aa1f4f6688f423b2, back: "no", x: nomode }
+        t: [old, healfb]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: ko-*, merge-multiple: true, path: ko }
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r .github/af /var/tmp/s; cp -r ko /var/tmp/ko
+            sh /var/tmp/s/${{ matrix.t }}.sh
+      - run: mkdir -p out && scp -r freebsd:/var/tmp/out/. out/
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "r-${{ matrix.t }}", path: out }
+
+  old22:
+    needs: fbsd
+    if: ${{ !cancelled() && needs.fbsd.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: r-old, path: old }
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.5"
+          usesh: true
+          copyback: false
+          run: |
+            cp -r old /var/tmp/old
+            sh .github/af/old22.sh
+
+  lxold:
+    needs: fbsd
+    if: ${{ !cancelled() && needs.fbsd.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: r-old, path: "${{ runner.temp }}/fold" }
+      - run: bash .github/af/lxold.sh
+
+  heallx:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: git cat-file -e $PR16967 || git fetch -q origin $PR16967
-      - &pkg
+      - run: git cat-file -e $TIP || git fetch -q origin $TIP
+      - name: Packages
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential autoconf automake libtool gawk \
@@ -57,49 +112,4 @@ jobs:
             python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
             libtool-bin ksh fio acl bc lsscsi parted >/dev/null
           chmod a+rx $HOME
-      - run: bash .github/af/l16967.sh ${{ matrix.rev }} ${{ matrix.back }} ${{ matrix.x }}
-
-  linuxzts:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - *pkg
-      - run: bash .github/af/lx.sh
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: linuxzts, path: "${{ runner.temp }}/out" }
-
-  fbsdzts:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: vmactions/freebsd-vm@v1
-        with:
-          release: "15.2"
-          usesh: true
-          copyback: false
-          run: sh .github/af/zts-freebsd.sh b06cc7211aae71f061ffdc783aa9240445f6d87e b17fbc638eb100f47e5c7178aa1f4f6688f423b2
-
-  style:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: "b17fbc638eb100f47e5c7178aa1f4f6688f423b2" }
-      - run: |
-          sudo apt-get purge -y snapd google-chrome-stable firefox >/dev/null
-          ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22 >/dev/null
-          sudo apt-get install -y cppcheck devscripts mandoc pax-utils shellcheck >/dev/null
-          sudo python -m pipx install --quiet flake8
-          sed -i '/DEBUG_CFLAGS="-Werror"/s/^/#/' config/zfs-build.m4
-          ./autogen.sh >/dev/null && ./configure >/dev/null
-          make -j$(nproc) --no-print-directory --silent
-      - run: make -j$(nproc) --no-print-directory --silent checkstyle
-      - run: make -j$(nproc) --no-print-directory --silent lint
-        if: ${{ !cancelled() }}
-      - run: docker run -v $PWD:/source ghcr.io/openzfs/libabigail make -j$(nproc) --no-print-directory --silent checkabi
-        if: ${{ !cancelled() }}
+      - run: bash .github/af/heallx.sh
