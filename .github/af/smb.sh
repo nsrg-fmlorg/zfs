@@ -7,7 +7,7 @@ export ASSUME_ALWAYS_YES=YES MAKE=gmake
 pkg install -y autoconf automake autotools gettext-runtime git gmake ksh libtool pkgconf python3 bash >/dev/null 2>&1
 p=$(pkg search -q '^samba4[0-9]*-' | sort | tail -1); pkg install -y $p >/dev/null 2>&1 || exit 1; echo "package $p"
 wait
-git config --global --add safe.directory '*'; cc -o /var/tmp/as .github/af/as.c || exit 1
+git config --global --add safe.directory '*'; cc -o /var/tmp/as .github/af/as.c && cc -O1 -o /var/tmp/back .github/af/back.c || exit 1
 git worktree add -q --detach $w $1 && cd $w || exit 1
 { ./autogen.sh && ./configure --prefix=/usr/local --with-libintl-prefix=/usr/local --enable-debug &&
     gmake -j$(sysctl -n hw.ncpu) && gmake install; } >$out/build.log 2>&1 || { tail -40 $out/build.log; exit 1; }
@@ -48,6 +48,20 @@ getfacl -qn $f; ck "hana: hana" $(acc 2103 3101) rw; ck "hana: sato" $(acc 2102 
 echo "mode $(stat -f %Lp $f)"
 new none
 chmod 660 $f; ck "none: sato, not saved, chmod 660" $(acc 2102 3101) rw
+echo "-- the ACL is saved as it is shown, other modes"
+all() { echo "owner=$(acc 2101 3100) group=$(acc 2109 3100) sato=$(acc 2102 3101) other=$(acc 2110 3101)"; }
+for m in 600 640 660 604 460 406 644 666 440 060 006 620; do
+	new m$m >/dev/null; chmod $m $f; b=$(all); s=$(getfacl -qn $f | tr -s ' \n' ' ')
+	l=$($X m$m | sed -n 's/^ACL:/ACL:/p' | tr '\n' ',' | sed 's/,$//'); $X m$m --set "$l"; r=$?
+	a=$(all); echo "mode $m, set returned $r, mode now $(stat -f %Lp $f)"; echo "   shown:  $s"; echo "   before: $b"; echo "   after:  $a"
+	for i in $b; do k=${i%%=*}; v=${i#*=}; n=$(echo "$a" | tr ' ' '\n' | sed -n "s/^$k=//p")
+		[ $v = none ] && v=; [ $n = none ] && n=
+		case $n in *r*) case $v in *r*) ;; *) echo "BAD  $m $k gained r"; bad=$((bad + 1));; esac;; esac
+		case $n in *w*) case $v in *w*) ;; *) echo "BAD  $m $k gained w"; bad=$((bad + 1));; esac;; esac
+		[ "$v" = "$n" ] || echo "     $k: '$v' became '$n'"
+	done
+done
+echo "-- keepdeny, every mode"; zfs create -o aclmode=keepdeny -o sync=disabled z/b; /var/tmp/back /z/b 1
 echo "smb: $bad bad"
 } 2>&1 | tee $out/smb.txt
 grep -q '^smb: 0 bad' $out/smb.txt
