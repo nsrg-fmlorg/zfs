@@ -36,6 +36,7 @@ rmv() { # who dir owner-of-file
 mkdir -p $D/$T; chmod 755 $D/$T; B=$D/$T
 zfs set acltype=nfsv4 $P 2>/dev/null; zfs set aclmode=full $P
 for d in grp plain sticky; do mkdir $B/$d; chown 0:3100 $B/$d; done
+mkdir $B/ctl; chown 0:3101 $B/ctl; chmod 770 $B/ctl; deny $B/ctl g3100:wD; [ $os = Linux ] && zfs set aclmode=passthrough $P; chmod 770 $B/ctl; zfs set aclmode=full $P
 deny $B/grp g3100:wD; deny $B/sticky g3100:D
 mkdir $B/own; chown 2101:3100 $B/own; deny $B/own u2101:D; : > $B/own/f; deny $B/own/f u2101:d
 for f in sid sid2 off; do : > $B/$f; chown 2101:3100 $B/$f; deny $B/$f u2101:r g3100:r; done
@@ -49,7 +50,10 @@ ck "member creates" "$(yn as member touch $B/grp/a)" yes
 ck "member deletes root's file" "$(rmv member $B/grp 0)" yes
 chgrp 3101 $B/grp
 ck "after chgrp, mode" "$(mode $B/grp)" 770
-ck "after chgrp, a member of both groups creates" "$(yn as both touch $B/grp/b)" no
+# With acltype=posix the mode lets one create whatever the ACL says, so
+# compare with a DENY ACE that was first all along.
+ck "after chgrp, a member of both groups creates" "$(yn as both touch $B/grp/b)" "$(yn as both touch $B/ctl/b)"
+ck "  deletes, DENY first all along" "$(rmv both $B/ctl 0)" no
 ck "after chgrp, a member of both groups deletes" "$(rmv both $B/grp 0)" no
 ck "after chgrp, a member of the new group creates" "$(yn as new touch $B/grp/c)" yes
 chgrp 3100 $B/grp; chmod 770 $B/grp

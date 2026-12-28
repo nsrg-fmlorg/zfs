@@ -10,7 +10,7 @@ concurrency:
 
 env:
   BASE: b06cc7211aae71f061ffdc783aa9240445f6d87e
-  TIP: 333e3abbf793dcd73705b0460a88fd45a79165ee
+  TIP: b17fbc638eb100f47e5c7178aa1f4f6688f423b2
   # openzfs/zfs#16967 rebased (nsrg-fmlorg pr16967-rebase-v3)
   PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
 
@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - { n: v7, rev: 981d7419937587a5f5db3b1fa218362e708e33ca, back: "no" }
-          - { n: v8, rev: 333e3abbf793dcd73705b0460a88fd45a79165ee, back: "yes" }
+          - { n: v8, rev: b17fbc638eb100f47e5c7178aa1f4f6688f423b2, back: "yes" }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
@@ -42,7 +42,8 @@ jobs:
       matrix:
         include:
           - { n: v7, rev: 981d7419937587a5f5db3b1fa218362e708e33ca, back: "no" }
-          - { n: v8, rev: 333e3abbf793dcd73705b0460a88fd45a79165ee, back: "yes" }
+          - { n: v8, rev: b17fbc638eb100f47e5c7178aa1f4f6688f423b2, back: "yes" }
+          - { n: v8-nomode, rev: b17fbc638eb100f47e5c7178aa1f4f6688f423b2, back: "no", x: nomode }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
@@ -56,7 +57,7 @@ jobs:
             python3-setuptools linux-headers-$(uname -r) nfs4-acl-tools attr rsync \
             libtool-bin ksh fio acl bc lsscsi parted >/dev/null
           chmod a+rx $HOME
-      - run: bash .github/af/l16967.sh ${{ matrix.rev }} ${{ matrix.back }}
+      - run: bash .github/af/l16967.sh ${{ matrix.rev }} ${{ matrix.back }} ${{ matrix.x }}
 
   linuxzts:
     runs-on: ubuntu-24.04
@@ -81,14 +82,14 @@ jobs:
           release: "15.2"
           usesh: true
           copyback: false
-          run: sh .github/af/zts-freebsd.sh b06cc7211aae71f061ffdc783aa9240445f6d87e 333e3abbf793dcd73705b0460a88fd45a79165ee
+          run: sh .github/af/zts-freebsd.sh b06cc7211aae71f061ffdc783aa9240445f6d87e b17fbc638eb100f47e5c7178aa1f4f6688f423b2
 
   style:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with: { ref: "333e3abbf793dcd73705b0460a88fd45a79165ee" }
+        with: { ref: "b17fbc638eb100f47e5c7178aa1f4f6688f423b2" }
       - run: |
           sudo apt-get purge -y snapd google-chrome-stable firefox >/dev/null
           ONLY_DEPS=1 .github/workflows/scripts/qemu-3-deps-vm.sh ubuntu22 >/dev/null

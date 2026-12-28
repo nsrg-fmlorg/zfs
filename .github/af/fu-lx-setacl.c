@@ -16,7 +16,7 @@
 #include <string.h>
 
 #define	NAME	"system.nfs4_acl_xdr"
-static uint32_t buf[1024];
+static uint32_t buf[8192];
 
 int
 main(int argc, char **argv)

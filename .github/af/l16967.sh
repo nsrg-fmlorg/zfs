@@ -7,7 +7,9 @@ git config --global user.name ci; git config --global user.email ci@localhost
 gcc -Wall -o $RUNNER_TEMP/as $af/as.c && gcc -Wall -o $RUNNER_TEMP/setacl $af/fu-lx-setacl.c && gcc -Wall -O1 -o $RUNNER_TEMP/back $af/back.c || exit 1
 git worktree add -q --detach $w $PR16967 && cd $w && git merge -q --no-edit -X ours $1 || exit 1
 perl -0pi -e 's/(zfs_acl_chmod\(S_ISDIR\(mode\), mode, B_TRUE,\s*[^;]*?,\s*)(\w+\);)/$1B_FALSE, 0, 0, $2/' module/os/linux/zfs/zfs_acl.c
-git diff | head -30
+# without the hunk that keeps the mode, to see that it is needed
+[ "${3-}" = nomode ] && perl -0pi -e 's/zfsvfs->z_acl_type == ZFS_ACLTYPE_POSIX\)\s*zp->z_mode = ZTOI\(zp\)->i_mode = new_mode;/B_FALSE)\n\t\t\t(void) new_mode;/' module/os/linux/zfs/zfs_vnops_os.c
+git diff | grep '^[+-]'
 { ./autogen.sh && ./configure --enable-debug --with-config=all && make -j$(nproc) -s; } >$out/build.log 2>&1 || { grep -B2 -A8 'error:' $out/build.log | head -60; tail -20 $out/build.log; exit 1; }
 sudo ./scripts/zfs-helpers.sh -i >/dev/null; sudo ./scripts/zfs.sh || exit 1; cat /sys/module/zfs/version
 mkdir -p $RUNNER_TEMP/vd; truncate -s 1G $RUNNER_TEMP/vd/a
