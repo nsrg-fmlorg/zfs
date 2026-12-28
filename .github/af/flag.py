@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """flag.py set|keep IN OUT: set DMU_BACKUP_FEATURE_ACLMODE_FULL in the BEGIN
 record of a send stream and compute its checksums again.  keep changes nothing
-and has to give the same bytes, which shows that the records are read right."""
+and has to give the same bytes, which shows that the records are read right.
+flag.py data IN -: a digest of what the stream writes, whatever its name."""
+import hashlib
 import struct
 import sys
 
@@ -46,6 +48,15 @@ def payload(r):
 mode, src, dst = sys.argv[1:]
 data = open(src, "rb").read()
 out, pos, z = bytearray(), 0, (0, 0, 0, 0)
+if mode == "data":
+	h = hashlib.sha256()
+	while pos < len(data):
+		r = data[pos:pos + RECORD]
+		pos += RECORD + payload(r)
+		if struct.unpack_from("<I", r)[0] == WRITE:
+			h.update(r[8:16] + r[24:32] + data[pos - payload(r):pos])
+	print(h.hexdigest()[:16])
+	sys.exit(0)
 while pos < len(data):
 	r = bytearray(data[pos:pos + RECORD])
 	pos += RECORD
