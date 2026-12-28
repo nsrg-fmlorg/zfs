@@ -61,6 +61,9 @@ for m in 600 640 660 604 460 406 644 666 440 060 006 620; do
 		[ "$v" = "$n" ] || echo "     $k: '$v' became '$n'"
 	done
 done
+echo "-- a DENY that an earlier ALLOW had overridden"
+f=/z/over; echo a > $f; chown 2101:3100 $f; setfacl -b $f; chmod 644 $f; setfacl -a 3 user:2102:r:deny $f; getfacl -qn $f
+ck "over: sato, ACL set" $(acc 2102 3101) r; chmod 644 $f; getfacl -qn $f; ck "over: sato, chmod 644" $(acc 2102 3101) none; ck "over: other" $(acc 2110 3101) r
 echo "-- keepdeny, every mode"; zfs create -o aclmode=keepdeny -o sync=disabled z/b; /var/tmp/back /z/b 1
 echo "smb: $bad bad"
 } 2>&1 | tee $out/smb.txt
