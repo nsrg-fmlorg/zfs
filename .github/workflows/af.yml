@@ -2,7 +2,7 @@ name: aclmode-full
 
 on:
   push:
-    branches: [aclmode-full-limit-ci1]
+    branches: [aclmode-full-limit-ci2]
 
 concurrency:
   group: af-${{ github.ref }}
@@ -15,7 +15,7 @@ env:
   PR16967: ce2e893d69e970f630a9eb5bd32538ad853902b8
 
 jobs:
-  dirfb:
+  smb:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -31,16 +31,16 @@ jobs:
           release: "15.2"
           usesh: true
           copyback: false
-          run: sh .github/af/fb.sh ${{ matrix.rev }} ${{ matrix.back }}
+          run: sh .github/af/smb.sh ${{ matrix.rev }} ${{ matrix.back }}
 
-  linux16967:
+  stored:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { n: limit, rev: e7cb879bc75a92c2c09f0dfc1e7423a45df7db3a, back: "yes" }
+          - { n: limit, rev: e7cb879bc75a92c2c09f0dfc1e7423a45df7db3a, back: "no", x: stored }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }

@@ -13,6 +13,7 @@ perl -0pi -e 's/(zfs_acl_chmod\(S_ISDIR\(mode\), mode, B_TRUE,\s*[^;]*?,\s*)(\w+
 for h in dmu_objset dsl_dataset spa zfeature; do
 	grep -q "sys/$h.h" module/os/linux/zfs/zfs_acl.c || sed -i "0,/#include <sys\/dmu.h>/s//&\n#include <sys\/$h.h>/" module/os/linux/zfs/zfs_acl.c
 done
+[ "${3-}" = stored ] && { python3 $af/stored-patch.py || exit 1; }
 git diff $1 HEAD -- module/os/linux/zfs/zfs_acl.c > $out/merge.diff
 git diff | grep '^[+-]'
 { ./autogen.sh && ./configure --enable-debug --with-config=all && make -j$(nproc) -s; } >$out/build.log 2>&1 || { grep -B2 -A8 'error:' $out/build.log | head -60; tail -20 $out/build.log; exit 1; }
@@ -21,6 +22,12 @@ mkdir -p $RUNNER_TEMP/vd; truncate -s 1G $RUNNER_TEMP/vd/a
 chmod a+rx $HOME
 Z="sudo env PATH=$w:$PATH AS=$RUNNER_TEMP/as SETACL=$RUNNER_TEMP/setacl VD=$RUNNER_TEMP/vd"
 $Z zpool create -f -O mountpoint=/z z $RUNNER_TEMP/vd/a && sudo chmod 755 /z || exit 1
+if [ "${3-}" = stored ]; then
+	$Z zfs create -o acltype=nfsv4 -o aclmode=full z/s; sudo chmod 755 /z/s
+	sudo python3 $af/stored.py /z/s $RUNNER_TEMP/as; r=$?
+	$Z zpool destroy z; sudo dmesg | grep -iE 'VERIFY|PANIC|ASSERT|BUG:|WARNING:' | head
+	exit $r
+fi
 r=0
 for m in keepdeny full; do for t in nfsv4 posix; do
 	$Z zfs create z/$m-$t; $Z sh $af/dir.sh z/$m-$t /z/$m-$t $t $m 2>&1 | tee $out/dir-$m-$t.txt
