@@ -35,6 +35,7 @@
 #include <sys/zfs_context.h>
 
 #ifdef _KERNEL
+#include <sys/zfs_acl_impl.h>
 #include <sys/zfs_znode.h>
 #endif
 
@@ -1582,10 +1583,15 @@ sa_add_projid(sa_handle_t *hdl, dmu_tx_t *tx, uint64_t projid)
 	char scanstamp[AV_SCANSTAMP_SZ];
 	char *dxattr_obj = NULL;
 	int dxattr_size = 0;
+	zfs_acl_t *aclp = NULL, *stored = NULL;
 
-	if (zp->z_acl_cached == NULL) {
-		zfs_acl_t *aclp;
-
+	if (zp->z_pflags & ZFS_ACL_LIMITED) {
+		mutex_enter(&zp->z_acl_lock);
+		err = zfs_acl_node_read_stored(zp, &stored);
+		mutex_exit(&zp->z_acl_lock);
+		if (err != 0)
+			return (err);
+	} else if (zp->z_acl_cached == NULL) {
 		mutex_enter(&zp->z_acl_lock);
 		err = zfs_acl_node_read(zp, B_FALSE, &aclp, B_FALSE);
 		mutex_exit(&zp->z_acl_lock);
@@ -1701,15 +1707,15 @@ sa_add_projid(sa_handle_t *hdl, dmu_tx_t *tx, uint64_t projid)
 		SA_ADD_BULK_ATTR(attrs, count, SA_ZPL_RDEV(zfsvfs), NULL,
 		    &rdev, 8);
 
-	if (zp->z_acl_cached != NULL) {
+	aclp = (stored != NULL) ? stored : zp->z_acl_cached;
+	if (aclp != NULL) {
 		SA_ADD_BULK_ATTR(attrs, count, SA_ZPL_DACL_COUNT(zfsvfs), NULL,
-		    &zp->z_acl_cached->z_acl_count, 8);
-		if (zp->z_acl_cached->z_version < ZFS_ACL_VERSION_FUID)
-			zfs_acl_xform(zp, zp->z_acl_cached, CRED());
-		locate.cb_aclp = zp->z_acl_cached;
+		    &aclp->z_acl_count, 8);
+		if (aclp->z_version < ZFS_ACL_VERSION_FUID)
+			zfs_acl_xform(zp, aclp, CRED());
+		locate.cb_aclp = aclp;
 		SA_ADD_BULK_ATTR(attrs, count, SA_ZPL_DACL_ACES(zfsvfs),
-		    zfs_acl_data_locator, &locate,
-		    zp->z_acl_cached->z_acl_bytes);
+		    zfs_acl_data_locator, &locate, aclp->z_acl_bytes);
 	}
 
 	if (xattr)
@@ -1746,6 +1752,8 @@ out:
 	kmem_free(bulk, sizeof (sa_bulk_attr_t) * ZPL_END);
 	if (dxattr_obj)
 		vmem_free(dxattr_obj, dxattr_size);
+	if (stored != NULL)
+		zfs_acl_free(stored);
 	return (err);
 }
 #endif

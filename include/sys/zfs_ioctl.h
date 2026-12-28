@@ -141,11 +141,14 @@ typedef enum drr_headertype {
 #define	DMU_BACKUP_FEATURE_LARGE_MICROZAP	(1 << 29)
 #define	DMU_BACKUP_FEATURE_TINYZAP		(1 << 30)
 /*
- * The file system had aclmode=keepdeny when it was sent.  Whoever receives it
- * must not change its ACLs in another way, so it is given that value or refused.
+ * The file system had aclmode=keepdeny or full when it was sent.  Whoever
+ * receives it must not drop its DENY ACEs, so it is given keepdeny, unless
+ * the stream has the property as well, or refused.
  * Before DMU_GET_FEATUREFLAGS() had 56 bits, it did not see this flag.
  */
 #define	DMU_BACKUP_FEATURE_ACLMODE_KEEPDENY	(1ULL << 31)
+/* Some ACLs may be limited by the mode (ZFS_ACL_LIMITED). */
+#define	DMU_BACKUP_FEATURE_ACL_LIMIT		(1ULL << 32)
 
 /*
  * Mask of all supported backup features
@@ -158,7 +161,8 @@ typedef enum drr_headertype {
     DMU_BACKUP_FEATURE_REDACTED | DMU_BACKUP_FEATURE_SWITCH_TO_LARGE_BLOCKS | \
     DMU_BACKUP_FEATURE_ZSTD | DMU_BACKUP_FEATURE_LONGNAME | \
     DMU_BACKUP_FEATURE_LARGE_MICROZAP | \
-    DMU_BACKUP_FEATURE_TINYZAP | DMU_BACKUP_FEATURE_ACLMODE_KEEPDENY)
+    DMU_BACKUP_FEATURE_TINYZAP | DMU_BACKUP_FEATURE_ACLMODE_KEEPDENY | \
+    DMU_BACKUP_FEATURE_ACL_LIMIT)
 
 /* Are all features in the given flag word currently supported? */
 #define	DMU_STREAM_SUPPORTED(x)	(!((x) & ~DMU_BACKUP_FEATURE_MASK))

@@ -333,12 +333,33 @@ are destroyed.
 .Sh FEATURES
 The following features are supported on this system:
 .Bl -tag -width Ds
+.feature org.openzfs acl_limit no extensible_dataset aclmode_keepdeny
+This feature allows the
+.Sy aclmode
+property to be set to
+.Sy full .
+The mode then limits what an
+.Sy ACL
+allows.
+An implementation without it does not know this limit, and would allow more,
+so it can not import the pool at all.
+.Pp
+This feature becomes
+.Sy active
+once
+.Xr chmod 2
+has set such a limit, and returns to being
+.Sy enabled
+once all file systems that ever had one are destroyed.
+.
 .feature org.openzfs aclmode_keepdeny yes
 This feature allows the
 .Sy aclmode
 property to be set to
 .Sy keepdeny .
-An implementation without it does not know this value, and would have
+An implementation without it does not know this value or
+.Sy full ,
+and would have
 .Xr chmod 2
 change ACLs in another way, so it can import the pool read-only only.
 .Pp
@@ -348,6 +369,8 @@ when
 .Sy aclmode
 is set to
 .Sy keepdeny
+or
+.Sy full
 on a file system, or received with that value, and returns to being
 .Sy enabled
 once no file system has it any more.

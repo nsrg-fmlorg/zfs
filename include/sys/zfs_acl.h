@@ -194,6 +194,7 @@ typedef struct zfs_acl_ids {
 #define	ZFS_ACL_PASSTHROUGH_X	5
 /* aclmode only */
 #define	ZFS_ACL_KEEPDENY	6
+#define	ZFS_ACL_FULL		7
 
 struct znode;
 struct zfsvfs;
@@ -211,6 +212,8 @@ void zfs_acl_data_locator(void **, uint32_t *, uint32_t, boolean_t, void *);
 uint64_t zfs_mode_compute(uint64_t, zfs_acl_t *,
     uint64_t *, uint64_t, uint64_t);
 int zfs_acl_node_read(struct znode *, boolean_t, zfs_acl_t **, boolean_t);
+int zfs_acl_node_read_stored(struct znode *, zfs_acl_t **);
+void zfs_acl_limit_changed(struct znode *);
 int zfs_acl_chown_setattr(struct znode *);
 
 /* Shared core implementations. */

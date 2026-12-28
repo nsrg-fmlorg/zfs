@@ -1109,7 +1109,10 @@ zpl_set_posix_acl_mode(struct inode *ip, umode_t mode, const zidmap_t *idmap)
 	mode = (ip->i_mode & ~S_IRWXUGO) | (mode & S_IRWXUGO);
 
 	if (!(zp->z_pflags & ZFS_ACL_TRIVIAL)) {
+		mutex_enter(&zp->z_acl_lock);
 		zp->z_mode = ip->i_mode = mode;
+		zfs_acl_limit_changed(zp);
+		mutex_exit(&zp->z_acl_lock);
 		zpl_inode_set_ctime_to_ts(ip, current_time(ip));
 		atomic_inc_64(&zp->z_seq);
 		zfs_mark_inode_dirty(ip);

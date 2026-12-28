@@ -683,7 +683,7 @@ The
 property does not apply to POSIX ACLs.
 .It Xo
 .Sy aclmode Ns = Ns Sy discard Ns | Ns Sy groupmask Ns | Ns
-.Sy passthrough Ns | Ns Sy restricted Ns | Ns Sy keepdeny
+.Sy passthrough Ns | Ns Sy restricted Ns | Ns Sy keepdeny Ns | Ns Sy full
 .Xc
 Controls how an ACL is modified during chmod(2) and how inherited ACEs
 are modified by the file creation mode:
@@ -773,6 +773,50 @@ permission with
 .Xr zfs-allow 8
 does not need the one for
 .Sy aclmode .
+.It Sy full
+keeps the whole
+.Sy ACL
+as it was set.
+.Xr chmod 2
+only sets the mode, and from then on the mode is the limit of what the
+.Sy ACL
+allows.
+The owner, the owning group and everyone else have what the mode gives them.
+Entries that allow access to other named users and groups give them no more
+than the group permissions of the mode, and entries that deny access to them
+still do.
+Another
+.Xr chmod 2
+that raises the limit gives back what the
+.Sy ACL
+allows.
+An entry that names the owner or the owning group has no effect on them, and
+has one again once the file belongs to somebody else.
+.Pp
+The limit is part of the
+.Sy ACL
+that is shown, so a client that reads the
+.Sy ACL ,
+changes it and sets it again stores it with the limit applied, and what was
+above that is gone.
+An
+.Sy ACL
+that is set has no limit until the next
+.Xr chmod 2 .
+The limit stays if the property is changed.
+With another value the next
+.Xr chmod 2
+changes the
+.Sy ACL
+that is shown.
+.Pp
+This value requires the
+.Sy acl_limit
+feature, see
+.Xr zpool-features 7 .
+A file system that is sent without its properties is received with
+.Sy keepdeny .
+Limits that are set stay.
 .El
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.

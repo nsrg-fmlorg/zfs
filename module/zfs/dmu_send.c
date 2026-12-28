@@ -2022,7 +2022,7 @@ setup_featureflags(struct dmu_send_params *dspp, objset_t *os,
 		    zfs_prop_to_name(ZFS_PROP_ACLMODE), &aclmode);
 		if (err != 0)
 			return (err);
-		if (aclmode == ZFS_ACL_KEEPDENY)
+		if (aclmode == ZFS_ACL_KEEPDENY || aclmode == ZFS_ACL_FULL)
 			*featureflags |= DMU_BACKUP_FEATURE_ACLMODE_KEEPDENY;
 	}
 
@@ -2077,6 +2077,10 @@ setup_featureflags(struct dmu_send_params *dspp, objset_t *os,
 
 	if (dsl_dataset_feature_is_active(to_ds, SPA_FEATURE_LONGNAME)) {
 		*featureflags |= DMU_BACKUP_FEATURE_LONGNAME;
+	}
+
+	if (dsl_dataset_feature_is_active(to_ds, SPA_FEATURE_ACL_LIMIT)) {
+		*featureflags |= DMU_BACKUP_FEATURE_ACL_LIMIT;
 	}
 
 	if (dsl_dataset_feature_is_active(to_ds, SPA_FEATURE_LARGE_MICROZAP)) {

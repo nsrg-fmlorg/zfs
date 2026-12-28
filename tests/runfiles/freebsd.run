@@ -23,7 +23,8 @@ failsafe = callbacks/zfs_failsafe
 tags = ['functional']
 
 [tests/functional/acl/nfsv4:FreeBSD]
-tests = ['nfsv4_aclmode_keepdeny']
+tests = ['nfsv4_aclmode_full', 'nfsv4_aclmode_full_send',
+    'nfsv4_aclmode_keepdeny']
 tags = ['functional', 'acl', 'nfsv4']
 
 [tests/functional/block_cloning:FreeBSD]
