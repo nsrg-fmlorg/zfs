@@ -63,7 +63,8 @@ log_onexit cleanup
 
 log_must truncate -s $MINVDEVSIZE $base.src $base.old $base.new
 log_must zpool create $src $base.src
-log_must zpool create -o feature@aclmode_keepdeny=disabled $old $base.old
+log_must zpool create -o feature@aclmode_keepdeny=disabled \
+    -o feature@acl_limit=disabled $old $base.old
 log_must zpool create $new $base.new
 
 log_must zfs create -o aclmode=keepdeny $src/dir

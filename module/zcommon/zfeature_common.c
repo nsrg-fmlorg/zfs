@@ -831,6 +831,20 @@ zpool_feature_init(void)
 	    ZFEATURE_FLAG_READONLY_COMPAT, ZFEATURE_TYPE_BOOLEAN, NULL,
 	    sfeatures);
 
+	{
+		static const spa_feature_t acl_limit_deps[] = {
+			SPA_FEATURE_EXTENSIBLE_DATASET,
+			SPA_FEATURE_ACLMODE_KEEPDENY,
+			SPA_FEATURE_NONE
+		};
+		zfeature_register(SPA_FEATURE_ACL_LIMIT,
+		    "org.openzfs:acl_limit", "acl_limit",
+		    "ACLs that chmod limits and does not change "
+		    "(aclmode=full).",
+		    ZFEATURE_FLAG_PER_DATASET, ZFEATURE_TYPE_BOOLEAN,
+		    acl_limit_deps, sfeatures);
+	}
+
 	zfs_mod_list_supported_free(sfeatures);
 }
 

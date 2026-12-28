@@ -40,6 +40,10 @@
 #include <sys/zfs_quota.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/dmu.h>
+#include <sys/dmu_objset.h>
+#include <sys/dsl_dataset.h>
+#include <sys/spa.h>
+#include <sys/zfeature.h>
 #include <sys/dnode.h>
 #include <sys/zap.h>
 #include <sys/sa.h>
@@ -86,7 +90,7 @@
     ZFS_ACL_PROTECTED)
 
 #define	ZFS_ACL_WIDE_FLAGS (V4_ACL_WIDE_FLAGS|ZFS_ACL_TRIVIAL|ZFS_INHERIT_ACE|\
-    ZFS_ACL_OBJ_ACE)
+    ZFS_ACL_OBJ_ACE|ZFS_ACL_LIMITED)
 
 #define	ALL_MODE_EXECS (S_IXUSR | S_IXGRP | S_IXOTH)
 
@@ -1039,13 +1043,25 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 	return (mode);
 }
 
+static void zfs_acl_chmod(vtype_t, uint64_t, boolean_t, boolean_t, boolean_t,
+    boolean_t, uint64_t, uint64_t, zfs_acl_t *);
+
 /*
- * Read an external acl object.  If the intent is to modify, always
- * create a new acl and leave any cached acl in place.
+ * With "aclmode" set to "full", chmod leaves the ACL as it is and sets
+ * ZFS_ACL_LIMITED.  The ACL then only allows what the mode does as well.  Make
+ * the ACL that says so.  Everything but chmod works with this one, so what is
+ * shown is what is enforced.
  */
-int
-zfs_acl_node_read(znode_t *zp, boolean_t have_lock, zfs_acl_t **aclpp,
-    boolean_t will_modify)
+static void
+zfs_acl_limit(znode_t *zp, zfs_acl_t *aclp)
+{
+	zfs_acl_chmod(ZTOV(zp)->v_type, zp->z_mode, B_TRUE, B_FALSE, B_TRUE,
+	    B_TRUE, zp->z_uid, zp->z_gid, aclp);
+}
+
+static int
+zfs_acl_node_read_impl(znode_t *zp, boolean_t have_lock, zfs_acl_t **aclpp,
+    boolean_t will_modify, boolean_t stored)
 {
 	zfs_acl_t	*aclp;
 	int		aclsize;
@@ -1105,11 +1121,50 @@ zfs_acl_node_read(znode_t *zp, boolean_t have_lock, zfs_acl_t **aclpp,
 
 	list_insert_head(&aclp->z_acl, aclnode);
 
+	if ((zp->z_pflags & ZFS_ACL_LIMITED) && !stored)
+		zfs_acl_limit(zp, aclp);
+
 	*aclpp = aclp;
 	if (!will_modify)
 		zp->z_acl_cached = aclp;
 done:
 	return (error);
+}
+
+/*
+ * Read an external acl object.  If the intent is to modify, always
+ * create a new acl and leave any cached acl in place.
+ */
+int
+zfs_acl_node_read(znode_t *zp, boolean_t have_lock, zfs_acl_t **aclpp,
+    boolean_t will_modify)
+{
+	return (zfs_acl_node_read_impl(zp, have_lock, aclpp, will_modify,
+	    B_FALSE));
+}
+
+/*
+ * Get a copy of the ACL as it is stored, whether or not the mode limits it.
+ */
+int
+zfs_acl_node_read_stored(znode_t *zp, zfs_acl_t **aclpp)
+{
+	return (zfs_acl_node_read_impl(zp, B_TRUE, aclpp, B_TRUE, B_TRUE));
+}
+
+/*
+ * The mode, the owner or the group is about to change or just has, and the
+ * cached ACL may depend on them.
+ */
+void
+zfs_acl_limit_changed(znode_t *zp)
+{
+	ASSERT(MUTEX_HELD(&zp->z_acl_lock));
+
+	if ((zp->z_pflags & ZFS_ACL_LIMITED) && zp->z_acl_cached != NULL) {
+		zfs_acl_free(zp->z_acl_cached);
+		zp->z_acl_cached = NULL;
+	}
 }
 
 void
@@ -1142,10 +1197,35 @@ zfs_acl_chown_setattr(znode_t *zp)
 	}
 	ASSERT(MUTEX_HELD(&zp->z_acl_lock));
 
+	zfs_acl_limit_changed(zp);
 	if ((error = zfs_acl_node_read(zp, B_TRUE, &aclp, B_FALSE)) == 0)
 		zp->z_mode = zfs_mode_compute(zp->z_mode, aclp,
 		    &zp->z_pflags, zp->z_uid, zp->z_gid);
 	return (error);
+}
+
+static zfs_acl_t *
+zfs_acl_copy(zfs_acl_t *aclp)
+{
+	zfs_acl_t	*newp = zfs_acl_alloc(aclp->z_version);
+	zfs_acl_node_t	*newnode = zfs_acl_node_alloc(aclp->z_acl_bytes);
+	zfs_acl_node_t	*aclnode;
+	char		*data = newnode->z_acldata;
+
+	for (aclnode = list_head(&aclp->z_acl); aclnode;
+	    aclnode = list_next(&aclp->z_acl, aclnode)) {
+		if (aclnode->z_ace_count == 0)
+			continue;
+		memcpy(data, aclnode->z_acldata, aclnode->z_size);
+		data += aclnode->z_size;
+	}
+	newnode->z_ace_count = aclp->z_acl_count;
+	newnode->z_size = aclp->z_acl_bytes;
+	newp->z_acl_count = aclp->z_acl_count;
+	newp->z_acl_bytes = aclp->z_acl_bytes;
+	list_insert_tail(&newp->z_acl, newnode);
+
+	return (newp);
 }
 
 /*
@@ -1174,8 +1254,20 @@ zfs_aclset_common(znode_t *zp, zfs_acl_t *aclp, cred_t *cr, dmu_tx_t *tx)
 
 	mode = zp->z_mode;
 
-	mode = zfs_mode_compute(mode, aclp, &zp->z_pflags,
-	    zp->z_uid, zp->z_gid);
+	if (aclp->z_hints & ZFS_ACL_LIMITED) {
+		zfs_acl_t *limited = zfs_acl_copy(aclp);
+
+		/* The mode stays, but who may execute depends on this. */
+		zfs_acl_limit(zp, limited);
+		mode = zfs_mode_compute(mode, limited, &zp->z_pflags,
+		    zp->z_uid, zp->z_gid);
+		zfs_acl_free(limited);
+		dmu_objset_ds(zfsvfs->z_os)->ds_feature_activation[
+		    SPA_FEATURE_ACL_LIMIT] = (void *)B_TRUE;
+	} else {
+		mode = zfs_mode_compute(mode, aclp, &zp->z_pflags,
+		    zp->z_uid, zp->z_gid);
+	}
 
 	zp->z_mode = mode;
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MODE(zfsvfs), NULL,
@@ -1367,6 +1459,22 @@ zfs_ace_mode_replaces(uint16_t type, int entry_type, uint64_t who,
 }
 
 /*
+ * With "aclmode" set to "full", whether this is an ACE of a named user or
+ * group that allows as much as the mode gives the group.  One that names the
+ * owner or the owning group says nothing that the mode does not.
+ */
+static boolean_t
+zfs_ace_mode_limits(uint16_t type, uint16_t iflags, uint64_t who,
+    uint64_t fuid, uint64_t fgid)
+{
+	if (type != ALLOW || (iflags & ACE_INHERIT_ONLY_ACE))
+		return (B_FALSE);
+	if ((iflags & ACE_TYPE_FLAGS) == ACE_IDENTIFIER_GROUP)
+		return (who != fgid);
+	return ((iflags & ACE_TYPE_FLAGS) == 0 && who != fuid);
+}
+
+/*
  * With "aclmode" set to "keepdeny", what the mode does about a DENY ACE of a
  * named user or group.  The mode is for the owner and the owning group, so one
  * that names either of them must not count now, but has to once the file
@@ -1431,7 +1539,8 @@ zfs_acl_chmod_deny(zfs_acl_t *aclp, void *zacep, int id_type, uint64_t id,
 
 static void
 zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
-    boolean_t keepdeny, uint64_t fuid, uint64_t fgid, zfs_acl_t *aclp)
+    boolean_t keepdeny, boolean_t limit, uint64_t fuid, uint64_t fgid,
+    zfs_acl_t *aclp)
 {
 	void		*acep = NULL;
 	uint64_t	who;
@@ -1445,6 +1554,7 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 	void 		*zacep;
 	boolean_t	isdir;
 	trivial_acl_t	masks;
+	uint32_t	named;
 
 	new_count = new_bytes = 0;
 
@@ -1461,9 +1571,53 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 		zacep = zfs_acl_chmod_head(aclp, zacep, &masks, &new_count,
 		    &new_bytes);
 
+	/* What ACEs of named users and groups may allow. */
+	named = masks.group;
+	if (keepdeny && isdir) {
+		uint32_t deny = zfs_acl_deny_mask(aclp, ACE_IDENTIFIER_GROUP,
+		    fgid);
+
+		/*
+		 * Write and execute on a directory let one delete what is in
+		 * it, unless ACE_DELETE_CHILD is denied.  With the sticky bit
+		 * they do not let the group delete everything, as an ALLOW
+		 * ACE would, so there the DENY ACE still counts.
+		 */
+		if ((mode & (S_IWGRP|S_IXGRP)) == (S_IWGRP|S_IXGRP) &&
+		    !(mode & S_ISVTX))
+			masks.group |= deny & ACE_DELETE_CHILD;
+		deny |= zfs_acl_deny_mask(aclp, 0, fuid);
+		if ((mode & (S_IWUSR|S_IXUSR)) == (S_IWUSR|S_IXUSR))
+			masks.owner |= deny & ACE_DELETE_CHILD;
+		else
+			masks.deny1 |= masks.group & ACE_DELETE_CHILD;
+	}
+	/*
+	 * If the mode limits the ACL, those ACEs stay, and one of them may
+	 * mean the owner.  Deny the owner first what the mode does not give.
+	 */
+	if (limit && masks.deny1) {
+		zfs_set_ace(aclp, zacep, masks.deny1, DENY, -1, ACE_OWNER);
+		zacep = (void *)((uintptr_t)zacep + abstract_size);
+		new_count++;
+		new_bytes += abstract_size;
+		masks.deny1 = 0;
+	}
+
 	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
 	    &iflags, &type))) {
 		entry_type = (iflags & ACE_TYPE_FLAGS);
+		/* What the ACE passes on is kept below. */
+		if (limit && zfs_ace_mode_limits(type, iflags, who, fuid,
+		    fgid) && (access_mask & named) != 0) {
+			zfs_set_ace(aclp, zacep, access_mask & named, type,
+			    who, iflags & ~INHERIT_FLAGS);
+			ace_size = aclp->z_ops->ace_size(acep);
+			zacep = (void *)((uintptr_t)zacep + ace_size);
+			new_count++;
+			new_bytes += ace_size;
+		}
+
 		/*
 		 * ACEs used to represent the file mode may be divided
 		 * into an equivalent pair of inherit-only and regular
@@ -1525,25 +1679,6 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 		new_count++;
 		new_bytes += ace_size;
 	}
-	if (keepdeny && isdir) {
-		uint32_t deny = zfs_acl_deny_mask(aclp, ACE_IDENTIFIER_GROUP,
-		    fgid);
-
-		/*
-		 * Write and execute on a directory let one delete what is in
-		 * it, unless ACE_DELETE_CHILD is denied.  With the sticky bit
-		 * they do not let the group delete everything, as an ALLOW
-		 * ACE would, so there the DENY ACE still counts.
-		 */
-		if ((mode & (S_IWGRP|S_IXGRP)) == (S_IWGRP|S_IXGRP) &&
-		    !(mode & S_ISVTX))
-			masks.group |= deny & ACE_DELETE_CHILD;
-		deny |= zfs_acl_deny_mask(aclp, 0, fuid);
-		if ((mode & (S_IWUSR|S_IXUSR)) == (S_IWUSR|S_IXUSR))
-			masks.owner |= deny & ACE_DELETE_CHILD;
-		else
-			masks.deny1 |= masks.group & ACE_DELETE_CHILD;
-	}
 	if (keepdeny)
 		zacep = zfs_acl_chmod_head(aclp, zacep, &masks, &new_count,
 		    &new_bytes);
@@ -1594,6 +1729,9 @@ zfs_acl_chgrp_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t fgid)
 	boolean_t	behind = B_FALSE, moved;
 
 	*aclp = NULL;
+	/* The ACL is stored as it was set, and there is nothing to move. */
+	if (zp->z_pflags & ZFS_ACL_LIMITED)
+		return (0);
 	mutex_enter(&zp->z_acl_lock);
 	error = zfs_acl_node_read(zp, B_TRUE, &curp, B_TRUE);
 	mutex_exit(&zp->z_acl_lock);
@@ -1665,6 +1803,19 @@ zfs_acl_chgrp_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t fgid)
 }
 
 /*
+ * Does this mode only drop the setuid or setgid bit?  A write, a truncate and
+ * a chown do that on their own, and it takes no access away.
+ */
+static boolean_t
+zfs_mode_drops_setid(uint64_t omode, uint64_t nmode)
+{
+	uint64_t dropped = omode & ~nmode;
+
+	return (dropped != 0 && (dropped & ~(S_ISUID|S_ISGID)) == 0 &&
+	    (nmode & ~omode) == 0);
+}
+
+/*
  * The ACL for a new mode.  fuid and fgid are the owner and the group the
  * file has afterwards, as one setattr may change them along with the mode.
  */
@@ -1673,21 +1824,38 @@ zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode,
     uint64_t fuid, uint64_t fgid)
 {
 	int error = 0;
+	uint64_t aclmode = zp->z_zfsvfs->z_acl_mode;
+	boolean_t limit;
 
 	mutex_enter(&zp->z_acl_lock);
 	if (zp->z_zfsvfs->z_replay == B_FALSE)
 		ASSERT_VOP_ELOCKED(ZTOV(zp), __func__);
-	if (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_DISCARD)
+	/*
+	 * A trivial ACL holds nothing that the mode does not say.  One in an
+	 * old znode is rewritten when that is upgraded.
+	 */
+	limit = aclmode == ZFS_ACL_FULL &&
+	    !(zp->z_pflags & ZFS_ACL_TRIVIAL) && zp->z_is_sa &&
+	    spa_feature_is_enabled(dmu_objset_spa(zp->z_zfsvfs->z_os),
+	    SPA_FEATURE_ACL_LIMIT);
+	if (limit)
+		error = zfs_acl_node_read_stored(zp, aclp);
+	else if (aclmode == ZFS_ACL_DISCARD)
 		*aclp = zfs_acl_alloc(zfs_acl_version_zp(zp));
 	else
 		error = zfs_acl_node_read(zp, B_TRUE, aclp, B_TRUE);
 
-	if (error == 0) {
+	if (error == 0 && limit) {
+		(*aclp)->z_hints = zp->z_pflags & (V4_ACL_WIDE_FLAGS|
+		    ZFS_INHERIT_ACE|ZFS_ACL_OBJ_ACE|ZFS_ACL_LIMITED);
+		if (!zfs_mode_drops_setid(zp->z_mode, mode))
+			(*aclp)->z_hints |= ZFS_ACL_LIMITED;
+	} else if (error == 0) {
 		(*aclp)->z_hints = zp->z_pflags & V4_ACL_WIDE_FLAGS;
 		zfs_acl_chmod(ZTOV(zp)->v_type, mode, B_TRUE,
-		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK),
-		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_KEEPDENY), fuid, fgid,
-		    *aclp);
+		    aclmode == ZFS_ACL_GROUPMASK,
+		    aclmode == ZFS_ACL_KEEPDENY || aclmode == ZFS_ACL_FULL,
+		    B_FALSE, fuid, fgid, *aclp);
 	}
 	mutex_exit(&zp->z_acl_lock);
 
@@ -1964,7 +2132,7 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH_X)
 				trim = B_TRUE;
 			zfs_acl_chmod(vap->va_type, acl_ids->z_mode, B_FALSE,
-			    trim, B_FALSE, 0, 0, acl_ids->z_aclp);
+			    trim, B_FALSE, B_FALSE, 0, 0, acl_ids->z_aclp);
 		}
 	}
 

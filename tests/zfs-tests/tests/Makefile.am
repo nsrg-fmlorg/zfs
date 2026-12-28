@@ -520,6 +520,8 @@ ZTS_DATA_FILES = \
 
 ZTS_SCRIPT_FILES = \
 	functional/acl/nfsv4/cleanup.ksh \
+	functional/acl/nfsv4/nfsv4_aclmode_full.ksh \
+	functional/acl/nfsv4/nfsv4_aclmode_full_send.ksh \
 	functional/acl/nfsv4/nfsv4_aclmode_keepdeny.ksh \
 	functional/acl/nfsv4/setup.ksh \
 	functional/acl/off/cleanup.ksh \

@@ -52,7 +52,9 @@ log_assert "the feature is active while aclmode=keepdeny is in use"
 log_onexit cleanup
 
 log_must truncate -s $MINVDEVSIZE $base.vdev
-log_must zpool create -o feature@aclmode_keepdeny=disabled $pool $base.vdev
+# acl_limit would enable it as well.
+log_must zpool create -o feature@aclmode_keepdeny=disabled \
+    -o feature@acl_limit=disabled $pool $base.vdev
 log_must zfs create $pool/a
 log_mustnot zfs set aclmode=keepdeny $pool/a
 log_mustnot zfs create -o aclmode=keepdeny $pool/b

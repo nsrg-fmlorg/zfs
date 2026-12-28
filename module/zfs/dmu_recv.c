@@ -672,6 +672,14 @@ recv_begin_check_feature_flags_impl(uint64_t featureflags, spa_t *spa)
 	    !spa_feature_is_enabled(spa, SPA_FEATURE_ACLMODE_KEEPDENY))
 		return (SET_ERROR(ENOTSUP));
 
+	/*
+	 * Without this feature the limits would be lost, and the ACLs allow
+	 * more than they did.
+	 */
+	if ((featureflags & DMU_BACKUP_FEATURE_ACL_LIMIT) &&
+	    !spa_feature_is_enabled(spa, SPA_FEATURE_ACL_LIMIT))
+		return (SET_ERROR(ENOTSUP));
+
 	return (0);
 }
 
@@ -892,10 +900,10 @@ dmu_recv_begin_check(void *arg, dmu_tx_t *tx)
 }
 
 /*
- * The stream is of a file system that had aclmode=keepdeny.  Properties may be
- * missing from it, or not include an inherited one, so give ds the value unless
- * it inherits it.  It is a received value, which zfs receive -o and -x go
- * before.
+ * The stream is of a file system that had aclmode=keepdeny or full.  Properties
+ * may be missing from it, or not include an inherited one, so give ds the
+ * value keepdeny unless it has or inherits one of them.  It is a received
+ * value, which zfs receive -o and -x go before.
  *
  * A volume has no such property.  It could not be inherited again, so the flag
  * is ignored if the stream is not of a file system.
@@ -912,7 +920,7 @@ dmu_recv_aclmode_keepdeny_sync(dmu_recv_cookie_t *drc, dsl_dataset_t *ds,
 		return;
 
 	VERIFY0(dsl_prop_get_int_ds(ds, name, &value));
-	if (value == ZFS_ACL_KEEPDENY)
+	if (value == ZFS_ACL_KEEPDENY || value == ZFS_ACL_FULL)
 		return;
 	value = ZFS_ACL_KEEPDENY;
 	dsl_prop_set_sync_impl(ds, name, ZPROP_SRC_RECEIVED,
@@ -1119,6 +1127,13 @@ dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 		dsl_dataset_activate_feature(newds->ds_object,
 		    SPA_FEATURE_LONGNAME, (void *)B_TRUE, tx);
 		newds->ds_feature[SPA_FEATURE_LONGNAME] = (void *)B_TRUE;
+	}
+
+	if (featureflags & DMU_BACKUP_FEATURE_ACL_LIMIT &&
+	    !dsl_dataset_feature_is_active(newds, SPA_FEATURE_ACL_LIMIT)) {
+		dsl_dataset_activate_feature(newds->ds_object,
+		    SPA_FEATURE_ACL_LIMIT, (void *)B_TRUE, tx);
+		newds->ds_feature[SPA_FEATURE_ACL_LIMIT] = (void *)B_TRUE;
 	}
 
 	if (featureflags & DMU_BACKUP_FEATURE_LARGE_MICROZAP &&

@@ -2620,7 +2620,12 @@ top:
 		ASSERT0(err);
 		if (zp->z_acl_cached)
 			zfs_acl_free(zp->z_acl_cached);
-		zp->z_acl_cached = aclp;
+		zp->z_acl_cached = NULL;
+		/* A limited ACL is not cached the way it is stored. */
+		if (zp->z_pflags & ZFS_ACL_LIMITED)
+			zfs_acl_free(aclp);
+		else
+			zp->z_acl_cached = aclp;
 		aclp = NULL;
 
 		/*

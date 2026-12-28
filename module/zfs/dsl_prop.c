@@ -740,11 +740,17 @@ dsl_prop_set_iuv(objset_t *mos, uint64_t zapobj, const char *propname,
 }
 
 /*
- * An implementation that does not know aclmode=keepdeny would change ACLs in
- * another way, so SPA_FEATURE_ACLMODE_KEEPDENY keeps it from writing to the
- * pool.  The feature counts the dsl_dirs that have the value themselves, set
- * or received.  Whatever inherits it does so from one of them.
+ * An implementation that does not know aclmode=keepdeny or full would change
+ * ACLs in another way, so SPA_FEATURE_ACLMODE_KEEPDENY keeps it from writing to
+ * the pool.  The feature counts the dsl_dirs that have such a value themselves,
+ * set or received.  Whatever inherits it does so from one of them.
  */
+static boolean_t
+dsl_prop_aclmode_counts(uint64_t value)
+{
+	return (value == ZFS_ACL_KEEPDENY || value == ZFS_ACL_FULL);
+}
+
 static boolean_t
 dsl_prop_dir_aclmode_keepdeny(dsl_dir_t *dd)
 {
@@ -756,14 +762,14 @@ dsl_prop_dir_aclmode_keepdeny(dsl_dir_t *dd)
 	int		err;
 
 	err = zap_lookup(mos, zapobj, propname, 8, 1, &value);
-	if (err == 0 && value == ZFS_ACL_KEEPDENY)
+	if (err == 0 && dsl_prop_aclmode_counts(value))
 		return (B_TRUE);
 
 	recvdstr = kmem_asprintf("%s%s", propname, ZPROP_RECVD_SUFFIX);
 	err = zap_lookup(mos, zapobj, recvdstr, 8, 1, &value);
 	kmem_strfree(recvdstr);
 
-	return (err == 0 && value == ZFS_ACL_KEEPDENY);
+	return (err == 0 && dsl_prop_aclmode_counts(value));
 }
 
 static void
@@ -1030,13 +1036,16 @@ dsl_prop_inherit(const char *dsname, const char *propname,
 	return (error);
 }
 
-static boolean_t
-dsl_prop_is_aclmode_keepdeny(nvpair_t *pair)
+/*
+ * The feature that has to be enabled for this value of aclmode.
+ */
+static spa_feature_t
+dsl_prop_aclmode_feature(nvpair_t *pair)
 {
 	uint64_t	value;
 
 	if (zfs_name_to_prop(nvpair_name(pair)) != ZFS_PROP_ACLMODE)
-		return (B_FALSE);
+		return (SPA_FEATURE_NONE);
 
 	/* As in dsl_props_set_sync_impl(). */
 	if (nvpair_type(pair) == DATA_TYPE_NVLIST) {
@@ -1044,9 +1053,13 @@ dsl_prop_is_aclmode_keepdeny(nvpair_t *pair)
 		    ZPROP_VALUE);
 	}
 
-	return (nvpair_type(pair) == DATA_TYPE_UINT64 &&
-	    nvpair_value_uint64(pair, &value) == 0 &&
-	    value == ZFS_ACL_KEEPDENY);
+	if (nvpair_type(pair) != DATA_TYPE_UINT64 ||
+	    nvpair_value_uint64(pair, &value) != 0)
+		return (SPA_FEATURE_NONE);
+	if (value == ZFS_ACL_KEEPDENY)
+		return (SPA_FEATURE_ACLMODE_KEEPDENY);
+	return (value == ZFS_ACL_FULL ? SPA_FEATURE_ACL_LIMIT :
+	    SPA_FEATURE_NONE);
 }
 
 int
@@ -1065,9 +1078,10 @@ dsl_props_set_check(void *arg, dmu_tx_t *tx)
 
 	version = spa_version(ds->ds_dir->dd_pool->dp_spa);
 	while ((elem = nvlist_next_nvpair(dpsa->dpsa_props, elem)) != NULL) {
-		if (dsl_prop_is_aclmode_keepdeny(elem) &&
-		    !spa_feature_is_enabled(dp->dp_spa,
-		    SPA_FEATURE_ACLMODE_KEEPDENY)) {
+		spa_feature_t feature = dsl_prop_aclmode_feature(elem);
+
+		if (feature != SPA_FEATURE_NONE &&
+		    !spa_feature_is_enabled(dp->dp_spa, feature)) {
 			dsl_dataset_rele(ds, FTAG);
 			return (SET_ERROR(ENOTSUP));
 		}
