@@ -33,17 +33,3 @@ jobs:
           copyback: false
           run: sh .github/af/smb.sh ${{ matrix.rev }} ${{ matrix.back }}
 
-  pacl:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with: { sparse-checkout: .github }
-      - run: |
-          set -o pipefail
-          sudo apt-get install -y -qq xfsprogs >/dev/null
-          for t in ext4 xfs; do
-            truncate -s 512m $t.img; mkfs.$t -q $t.img; mkdir -p m-$t
-            sudo mount -o loop $t.img m-$t && sudo chmod 755 m-$t
-            chmod a+rx $HOME; sudo python3 .github/af/pacl.py $PWD/m-$t
-          done

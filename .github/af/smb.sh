@@ -64,6 +64,11 @@ done
 echo "-- a DENY that an earlier ALLOW had overridden"
 f=/z/over; echo a > $f; chown 2101:3100 $f; setfacl -b $f; chmod 644 $f; setfacl -a 3 user:2102:r:deny $f; getfacl -qn $f
 ck "over: sato, ACL set" $(acc 2102 3101) r; chmod 644 $f; getfacl -qn $f; ck "over: sato, chmod 644" $(acc 2102 3101) none; ck "over: other" $(acc 2110 3101) r
+echo "-- a DENY that an ALLOW for the same user had overridden"
+for m in full keepdeny; do
+	zfs create -o aclmode=$m z/n$m; f=/z/n$m/f; echo a > $f; chown 2101:3100 $f; chmod 640 $f; setfacl -a 0 user:2102:r:deny $f; setfacl -a 0 user:2102:rwp:allow $f; getfacl -qn $f
+	ck "$m named: sato, ACL set" $(acc 2102 3101) rw; chmod 640 $f; getfacl -qn $f; echo "$m named: sato, chmod 640: $(acc 2102 3101)"
+done
 echo "-- keepdeny, every mode"; zfs create -o aclmode=keepdeny -o sync=disabled z/b; /var/tmp/back /z/b 1
 echo "smb: $bad bad"
 } 2>&1 | tee $out/smb.txt
