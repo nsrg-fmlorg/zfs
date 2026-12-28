@@ -1929,6 +1929,8 @@ ZTS_SCRIPT_FILES = \
 	functional/fault/write_reexecute_no_errlog.ksh \
 	functional/fault/setup.ksh \
 	functional/fault/zpool_status_-s.ksh \
+	functional/features/aclmode_keepdeny/aclmode_keepdeny_001_pos.ksh \
+	functional/features/aclmode_keepdeny/aclmode_keepdeny_002_pos.ksh \
 	functional/features/async_destroy/async_destroy_001_pos.ksh \
 	functional/features/async_destroy/cleanup.ksh \
 	functional/features/async_destroy/setup.ksh \

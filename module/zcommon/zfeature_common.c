@@ -825,6 +825,12 @@ zpool_feature_init(void)
 	    ZFEATURE_FLAG_NO_UPGRADE,
 	    ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
+	zfeature_register(SPA_FEATURE_ACLMODE_KEEPDENY,
+	    "org.openzfs:aclmode_keepdeny", "aclmode_keepdeny",
+	    "chmod that keeps DENY ACEs and inheritance (aclmode=keepdeny).",
+	    ZFEATURE_FLAG_READONLY_COMPAT, ZFEATURE_TYPE_BOOLEAN, NULL,
+	    sfeatures);
+
 	zfs_mod_list_supported_free(sfeatures);
 }
 
